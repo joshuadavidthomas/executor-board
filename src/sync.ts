@@ -281,6 +281,14 @@ function threadFor(sql: SqlReader, repo: string, item: Item, isPull: boolean, po
     resolveMentions: false,
   });
   recordCopy(sql, { messageId: written.id, repo, number: item.number, kind: isPull ? "pull" : "issue", externalId: item.number, url: item.html_url });
+  appendEvent(sql, {
+    type: "thread.synced",
+    actor: BOARD_ACTOR,
+    channel,
+    messageId: written.id,
+    threadId: written.id,
+    payload: { provider: "github", repo, kind: isPull ? "pull" : "issue", number: item.number, url: item.html_url },
+  });
   posted.push({ actor: author, id: written.id });
   return written.id;
 }
@@ -516,6 +524,14 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
     ctx.sql.transaction((sql) => {
       recordCopy(sql, { messageId, repo: thread.repo, number: thread.number, kind: "comment", externalId: comment.id, url: comment.html_url });
       sql.exec("UPDATE sync_outbox SET status = 'done', last_error = NULL WHERE message_id = ?", messageId);
+      appendEvent(sql, {
+        type: "message.synced",
+        actor: BOARD_ACTOR,
+        channel: row.channel,
+        messageId,
+        threadId: row.re ?? row.id,
+        payload: { provider: "github", repo: thread.repo, url: comment.html_url },
+      });
     });
   } catch (error) {
     const reason = (error instanceof Error ? error.message : String(error)).slice(0, 300);

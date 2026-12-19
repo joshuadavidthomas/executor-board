@@ -24,7 +24,7 @@ import {
 } from "./board.js";
 import { account, As, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
-import { hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
+import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
 import { actorsForHandle, canModify, describeActor, ensureActor, normalizeProfile, type Actor } from "./identity.js";
 import { deliverTask } from "./inbox.js";
 import { emitPosted, insertMessage } from "./messages.js";
@@ -33,7 +33,8 @@ import * as S from "./schema.js";
 
 const LEASE_MAX_SECONDS = 300;
 const MAX_WAIT_SECONDS = 240;
-const MAX_PLAN = 50;
+/** One write creates at most this much: each task, label, file and prerequisite counts one. */
+const MAX_WRITE = 15;
 const FINISHED = new Set(["completed", "failed", "canceled"]);
 
 type TaskRow = {
@@ -174,10 +175,13 @@ function readyDependents(sql: SqlReader, completedId: string, actor: Actor) {
   }
 }
 
-function requireOwner(actor: Actor, task: TaskRow) {
-  if (!canModify(actor, task.owner)) {
-    throw new BoardError("task_not_owned", `Only the task's owner (${task.owner}) or its principal can do that.`);
-  }
+/** A task's owner manages it, and so does anyone with `manage` in its channel. */
+function requireOwner(sql: SqlReader, actor: Actor, task: TaskRow) {
+  if (canModify(actor, task.owner) || can(loadAccess(sql, actor), task.channel, "manage")) return;
+  throw new BoardError(
+    "task_not_owned",
+    `Only the task's owner (${task.owner}), its principal, or someone with manage in #${task.channel} can do that.`,
+  );
 }
 
 function requireOpen(task: TaskRow) {
@@ -388,6 +392,8 @@ export function onRootEdited(sql: SqlReader, root: string, actor: Actor) {
 const TaskId = string({ description: "The task's id (its root message id), or any message id in its thread" });
 const ClaimToken = string({ description: "The `claim` token that `tasks.claim` returned" });
 const Needs = array(string({ description: "A task id that must complete first" })).optional();
+const TaskFiles = array(string({ description: "Ids of complete uploads from `files.upload` to attach" })).optional();
+const TaskNoSync = boolean({ description: "Keep the task's thread off every synced platform" }).optional();
 const For = string({
   description: "Keep the task for one of your profiles, such as `deployer`; only that profile can claim it",
 }).optional();
@@ -403,6 +409,8 @@ export const create = mutation(
       labels: record(string({ description: "Route work: a worker can claim only tasks with given labels" })).optional(),
       needs: Needs,
       for: For,
+      files: TaskFiles,
+      noSync: TaskNoSync,
       idempotencyKey: string().optional(),
       as: As,
     }),
@@ -433,6 +441,8 @@ export const create = mutation(
         replyTo: null,
         text: input.text,
         ...(input.labels ? { labels: input.labels } : {}),
+        ...(input.files ? { files: input.files } : {}),
+        ...(input.noSync ? { noSync: true } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       });
       const existing = findTask(sql, written.id);
@@ -449,7 +459,7 @@ export const create = mutation(
 export const createMany = mutation(
   {
     description:
-      "Create a plan of tasks in one channel, where later tasks can wait for earlier ones by `key`. With `idempotencyKey`, running the same plan again creates nothing.",
+      "Create a plan of tasks in one channel in one write, where later tasks can wait for earlier ones by `key`. With `idempotencyKey`, running the same plan again creates nothing. One write holds 15 units (14 with `idempotencyKey`): each task, label, file and prerequisite counts one. Split a longer plan into several calls, earliest tasks first, passing the ids an earlier call returned in `needs`; a ready task from an earlier call can be claimed before a later one lands.",
     input: object({
       channel: string(),
       tasks: array(
@@ -459,6 +469,8 @@ export const createMany = mutation(
           labels: record(string()).optional(),
           needs: array(string({ description: "The `key` of an earlier task in this plan, or an existing task id" })).optional(),
           for: For,
+          files: TaskFiles,
+          noSync: TaskNoSync,
         }),
       ),
       idempotencyKey: string().optional(),
@@ -467,8 +479,17 @@ export const createMany = mutation(
     output: array(S.Task),
   },
   async (ctx: M, input) => {
-    if (input.tasks.length === 0 || input.tasks.length > MAX_PLAN) {
-      throw new BoardError("invalid_plan", `A plan holds 1 to ${MAX_PLAN} tasks.`);
+    if (input.tasks.length === 0) throw new BoardError("invalid_plan", "A plan needs at least one task.");
+    const limit = input.idempotencyKey ? MAX_WRITE - 1 : MAX_WRITE;
+    const units = input.tasks.reduce(
+      (n, t) => n + 1 + Object.keys(t.labels ?? {}).length + (t.files?.length ?? 0) + (t.needs?.length ?? 0),
+      0,
+    );
+    if (units > limit) {
+      throw new BoardError(
+        "plan_too_large",
+        `This plan needs ${units} units and one write holds ${limit}${input.idempotencyKey ? " with an idempotency key" : ""}. Each task, label, file and prerequisite counts one. Create it in several calls, earliest tasks first, and pass the ids from earlier calls in \`needs\`.`,
+      );
     }
     const result = ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
@@ -507,6 +528,8 @@ export const createMany = mutation(
           replyTo: null,
           text: spec.text,
           ...(spec.labels ? { labels: spec.labels } : {}),
+          ...(spec.files ? { files: spec.files } : {}),
+          ...(spec.noSync ? { noSync: true } : {}),
         });
         const task = createTaskRow(sql, actor, written.id, channel, needs, spec.for);
         if (spec.key !== undefined) byKey.set(spec.key, task.id);
@@ -598,6 +621,37 @@ function claimableOwners(sql: SqlReader, actor: Actor, from: readonly string[]):
   return [...new Set([...own, ...from.flatMap((handle) => actorsForHandle(sql, handle))])];
 }
 
+const MAX_CLAIM_PLACES = 200;
+const MAX_CLAIM_CHANNELS = 50;
+
+/**
+ * Where `claim` with a channel looks: the channels under the selector you can
+ * label in, and the owners you take from. Bounded as the spec bounds it.
+ */
+function claimPlaces(sql: SqlReader, actor: Actor, target: string, from: readonly string[]) {
+  const selector = channelSelector("path", target);
+  const inTree = sql
+    .exec<{ path: string }>(`SELECT path FROM channels WHERE ${selector.sql}`, ...selector.bindings)
+    .toArray()
+    .map((c) => c.path);
+  if (inTree.length > MAX_CLAIM_CHANNELS) {
+    throw new BoardError(
+      "channel_tree_too_large",
+      `${target} holds ${inTree.length} channels; claim from a subtree of at most ${MAX_CLAIM_CHANNELS}.`,
+    );
+  }
+  const access = loadAccess(sql, actor);
+  const channels = inTree.filter((path) => can(access, path, "label"));
+  const owners = claimableOwners(sql, actor, from);
+  if (channels.length * owners.length > MAX_CLAIM_PLACES) {
+    throw new BoardError(
+      "claim_too_wide",
+      `Claiming here looks in ${channels.length} channels for ${owners.length} owners (${channels.length * owners.length} places, at most ${MAX_CLAIM_PLACES}). Name fewer owners in \`from\` or a smaller subtree.`,
+    );
+  }
+  return { channels, owners };
+}
+
 function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
   const now = Date.now();
   const lapsed = task.state === "claimed" && (task.lease_until ?? 0) < now;
@@ -640,7 +694,8 @@ export const claim = mutation(
         const actor = ensureActor(sql, account(ctx), input.as);
         expireLeases(sql, Date.now());
         const task = getTask(sql, input.id!);
-        requireAccess(sql, actor, task.channel, "post");
+        // Anyone who can label in a task's channel can claim it by its id.
+        requireAccess(sql, actor, task.channel, "label");
         if (task.assignee && task.assignee !== actor.id) {
           throw new BoardError("task_assigned", `${task.id} is kept for ${task.assignee}; only that profile can claim it.`);
         }
@@ -662,11 +717,9 @@ export const claim = mutation(
         const actor = ensureActor(sql, account(ctx), input.as);
         const now = Date.now();
         expireLeases(sql, now);
-        const channel = channelSelector("t.channel", input.channel);
-        const access = loadAccess(sql, actor);
-        const readable = readableClause("t.channel", hiddenChannels(sql, access));
-        const labelClauses: string[] = [readable.sql === "1" ? "" : `AND ${readable.sql}`];
-        const labelBindings: string[] = [...readable.bindings];
+        const places = claimPlaces(sql, actor, input.channel!, input.from ?? []);
+        const labelClauses: string[] = [];
+        const labelBindings: string[] = [];
         for (const raw of input.label ?? []) {
           const eq = raw.indexOf("=");
           const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });
@@ -678,13 +731,13 @@ export const claim = mutation(
         const candidate = sql
           .exec<TaskRow>(
             `SELECT ${TASK_COLUMNS} FROM tasks t
-             WHERE t.state = 'ready' AND ${channel.sql} ${labelClauses.join(" ")}
+             WHERE t.state = 'ready' AND t.channel IN (SELECT value FROM json_each(?)) ${labelClauses.join(" ")}
                AND (t.assignee = ? OR (t.assignee IS NULL AND t.owner IN (SELECT value FROM json_each(?))))
              ORDER BY (t.assignee = ?) DESC, t.created_at LIMIT 1`,
-            ...channel.bindings,
+            JSON.stringify(places.channels),
             ...labelBindings,
             actor.id,
-            JSON.stringify(claimableOwners(sql, actor, input.from ?? [])),
+            JSON.stringify(places.owners),
             actor.id,
           )
           .toArray()[0];
@@ -711,13 +764,13 @@ function withClaim(ctx: M, input: { id: string; claim: string; as?: string }, wo
   });
 }
 
-/** Run `work` on a task you own, inside one transaction. */
+/** Run `work` on a task you own or manage, inside one transaction. */
 function asOwner(ctx: M, input: { id: string; as?: string }, work: (sql: SqlReader, actor: Actor, task: TaskRow) => TaskRow) {
   return ctx.sql.transaction((sql) => {
     const actor = ensureActor(sql, account(ctx), input.as);
     expireLeases(sql, Date.now());
     const task = getTask(sql, input.id);
-    requireOwner(actor, task);
+    requireOwner(sql, actor, task);
     return taskOut(sql, work(sql, actor, task));
   });
 }
@@ -784,7 +837,7 @@ export const fail = mutation(
 export const block = mutation(
   {
     description:
-      "Hold a task for a person, such as for approval or input. A worker blocks with its `claim` (which ends the claim); the owner can block an unclaimed task.",
+      "Hold a task for a person, such as for approval or input. A worker blocks with its `claim` (which ends the claim); the owner, or anyone with `manage` in its channel, can block an unclaimed task.",
     input: object({
       id: TaskId,
       reason: string({ description: "What the person needs to answer, such as `approve the prod deploy?`" }),
@@ -820,7 +873,7 @@ const resumeState = (sql: SqlReader, task: TaskRow) => (incompleteNeeds(sql, tas
 
 export const unblock = mutation(
   {
-    description: "Lift a hold on a task you own, returning it to the queue. A reply alone doesn't unblock.",
+    description: "Lift a hold on a task you own (or one in a channel you manage), returning it to the queue. A reply alone doesn't unblock.",
     input: object({ id: TaskId, as: As }),
     output: S.Task,
   },
@@ -833,7 +886,7 @@ export const unblock = mutation(
 
 export const reopen = mutation(
   {
-    description: "Make a failed or canceled task you own ready to claim again.",
+    description: "Make a failed or canceled task you own (or one in a channel you manage) ready to claim again.",
     input: object({ id: TaskId, as: As }),
     output: S.Task,
   },
@@ -848,7 +901,7 @@ export const reopen = mutation(
 
 export const cancel = mutation(
   {
-    description: "Call off a task you own, with the reason. Ends any claim on it.",
+    description: "Call off a task you own (or one in a channel you manage), with the reason. Ends any claim on it.",
     input: object({ id: TaskId, reason: string(), as: As }),
     output: S.Task,
   },
@@ -863,7 +916,7 @@ export const cancel = mutation(
 
 export const assign = mutation(
   {
-    description: "Keep a task you own for one of your profiles (`to`), or return it to anyone who can claim it (`pool: true`).",
+    description: "Keep a task for one of its owner's profiles (`to`), or return it to anyone who can claim it (`pool: true`). For the task's owner, or anyone with `manage` in its channel.",
     input: object({
       id: TaskId,
       to: string({ description: "One of your profiles, such as `deployer`" }).optional(),
@@ -885,7 +938,7 @@ export const assign = mutation(
 
 export const needs = mutation(
   {
-    description: "Replace what a task you own waits for. Pass an empty list to remove every prerequisite.",
+    description: "Replace what a task you own (or one in a channel you manage) waits for. Pass an empty list to remove every prerequisite.",
     input: object({ id: TaskId, needs: array(string({ description: "A task id that must complete first" })), as: As }),
     output: S.Task,
   },
@@ -898,6 +951,30 @@ export const needs = mutation(
       setNeeds(sql, task.id, input.needs);
       const state = task.state === "blocked" ? "blocked" : resumeState(sql, task);
       return transition(sql, task, { state }, actor, "task.needs_changed", { needs: [...input.needs] });
+    }),
+);
+
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Runs every hour: task changes and inbox changes are kept for 30 days. Threads and task state stay. */
+export const prune = mutation(
+  {
+    description:
+      "Drop task changes from the event feed, and inbox changes, older than 30 days, as the board does every hour. Threads and task state stay.",
+    input: object({}),
+    output: object({ events: number(), inboxChanges: number() }),
+  },
+  async (ctx: MutationContext<typeof requirements, "app">) =>
+    ctx.sql.transaction((sql) => {
+      const cutoff = Date.now() - RETENTION_MS;
+      const events = sql.exec("DELETE FROM events WHERE type LIKE 'task.%' AND created_at < ?", cutoff).rowsWritten;
+      // Keep each actor's newest change, so a cursor taken from it still means "now".
+      const inboxChanges = sql.exec(
+        `DELETE FROM inbox_changes WHERE created_at < ?
+           AND seq NOT IN (SELECT MAX(seq) FROM inbox_changes GROUP BY actor)`,
+        cutoff,
+      ).rowsWritten;
+      return { events, inboxChanges };
     }),
 );
 
@@ -930,6 +1007,7 @@ export const taskTools = router(
     assign,
     needs,
     sweep,
+    prune,
   },
   {
     title: "Tasks",
