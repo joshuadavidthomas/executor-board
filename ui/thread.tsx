@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { attempt, m, mutate, navigate, q, schemas, useLive, type Actor, type Task } from "./api.js";
 import { Button, Composer, Empty, ErrorLine, Loading, MessageView, PageHeader } from "./components.js";
-import { TaskBadge, Who, ago } from "./format.js";
+import { TaskBadge, Who, ago, plain } from "./format.js";
 
 export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
   const { data, pending, error } = useLive("read", q.read, { target: id }, schemas.read);
@@ -27,7 +27,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
               #{root.channel}
             </button>
             <span className="text-stone-300">/</span>
-            <span className="truncate">{root.deleted ? "Deleted thread" : root.text.split("\n")[0]}</span>
+            <span className="truncate">{root.deleted ? "Deleted thread" : plain(root.text)}</span>
           </span>
         }
         subtitle={`${messages.length - 1} ${messages.length === 2 ? "reply" : "replies"}`}

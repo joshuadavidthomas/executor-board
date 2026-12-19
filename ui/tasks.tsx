@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { attempt, m, mutate, navigate, q, schemas, useLive, type Task } from "./api.js";
 import { Button, ErrorLine, Loading, PageHeader } from "./components.js";
-import { Labels, TaskBadge, Who, ago } from "./format.js";
+import { Labels, TaskBadge, Who, ago, plain } from "./format.js";
 
 const COLUMNS: { title: string; states: string[] }[] = [
   { title: "Ready", states: ["ready"] },
@@ -77,7 +77,7 @@ function Card({ task }: { task: Task }) {
         <TaskBadge state={task.state} />
       </div>
       <p className="mt-1.5 line-clamp-3 text-[13px] leading-snug text-stone-800">
-        {task.message.deleted ? "Deleted task" : task.message.text}
+        {task.message.deleted ? "Deleted task" : plain(task.message.text)}
       </p>
       <div className="mt-2">
         <Labels labels={task.message.labels} />

@@ -189,3 +189,13 @@ export function Chip({ children, tone = "stone" }: { children: ReactNode; tone?:
   };
   return <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tones[tone]}`}>{children}</span>;
 }
+
+/** One line of message text with markdown markers removed, for titles. */
+export function plain(text: string): string {
+  const line = text.replace(/```[\s\S]*?(```|$)/g, " ").trim().split("\n")[0] ?? "";
+  return line
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .trim();
+}

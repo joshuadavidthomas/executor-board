@@ -10,6 +10,13 @@ import "./style.css";
 function App() {
   const path = usePath();
   const me = useLive("whoami", q.whoami, {}, schemas.whoami);
+  const [menu, setMenu] = useState(false);
+  // Close the drawer whenever the page changes.
+  const [lastPath, setLastPath] = useState(path);
+  if (lastPath !== path) {
+    setLastPath(path);
+    setMenu(false);
+  }
   let view;
   if (path.startsWith("/c/")) view = <ChannelView key={path} channel={decodeURIComponent(path.slice(3))} me={me.data} />;
   else if (path.startsWith("/t/")) view = <ThreadView key={path} id={path.slice(3)} me={me.data} />;
@@ -17,8 +24,22 @@ function App() {
   else view = <InboxView />;
   return (
     <div className="flex min-h-dvh bg-stone-50 text-stone-900">
-      <Sidebar path={path} me={me.data} />
-      <main className="min-w-0 flex-1">{view}</main>
+      <Sidebar path={path} me={me.data} open={menu} />
+      {menu && <div className="fixed inset-0 z-30 bg-stone-900/30 md:hidden" onClick={() => setMenu(false)} aria-hidden="true" />}
+      <main className="min-w-0 flex-1">
+        <div className="sticky top-0 z-20 flex h-12 items-center gap-3 border-b border-stone-200 bg-stone-100 px-3 md:hidden">
+          <button
+            className="grid size-8 place-items-center rounded-md text-[18px] text-stone-600 hover:bg-stone-200"
+            onClick={() => setMenu((v) => !v)}
+            aria-label="Menu"
+            aria-expanded={menu}
+          >
+            ☰
+          </button>
+          <span className="text-[14px] font-semibold">Board</span>
+        </div>
+        {view}
+      </main>
       <Toasts />
     </div>
   );
@@ -26,10 +47,10 @@ function App() {
 
 type Node = { path: string; name: string; depth: number; threads: number };
 
-function Sidebar({ path, me }: { path: string; me: Actor | undefined }) {
+function Sidebar({ path, me, open }: { path: string; me: Actor | undefined; open: boolean }) {
   const channels = useLive("channels", q.channels, {}, schemas.channels);
   const unread = useLive("inbox", q.inbox, { unread: true, limit: 500 }, schemas.inbox);
-  const open = useLive("tasks", q.tasks, { state: "open" }, schemas.tasks);
+  const openTasks = useLive("tasks", q.tasks, { state: "open" }, schemas.tasks);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
 
@@ -48,7 +69,7 @@ function Sidebar({ path, me }: { path: string; me: Actor | undefined }) {
     });
   }
   const unreadCount = unread.data?.items.length ?? 0;
-  const readyCount = (open.data ?? []).filter((t) => t.state === "ready" || t.state === "blocked").length;
+  const readyCount = (openTasks.data ?? []).filter((t) => t.state === "ready" || t.state === "blocked").length;
 
   const link = (to: string, label: React.ReactNode, badge?: number) => {
     const active = path === to || (to === "/" && path === "");
@@ -68,7 +89,11 @@ function Sidebar({ path, me }: { path: string; me: Actor | undefined }) {
   };
 
   return (
-    <nav className="sticky top-0 flex h-dvh w-60 shrink-0 flex-col border-r border-stone-200 bg-stone-100/70 max-md:hidden">
+    <nav
+      className={`top-0 flex h-dvh w-60 shrink-0 flex-col border-r border-stone-200 bg-stone-100 md:sticky md:bg-stone-100/70 max-md:fixed max-md:left-0 max-md:z-40 max-md:shadow-xl ${
+        open ? "" : "max-md:hidden"
+      }`}
+    >
       <div className="flex h-16 items-center gap-2.5 border-b border-stone-200 px-4">
         <span className="grid size-7 place-items-center rounded-lg bg-stone-900 text-[13px] font-bold text-white" aria-hidden="true">
           B

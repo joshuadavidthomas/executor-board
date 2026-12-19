@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { attempt, m, mutate, navigate, q, schemas, useLive, type InboxItem } from "./api.js";
 import { Button, Empty, ErrorLine, Loading, PageHeader } from "./components.js";
-import { Avatar, Chip, TaskBadge, Who, ago } from "./format.js";
+import { Avatar, Chip, TaskBadge, Who, ago, plain } from "./format.js";
 
 type Filter = "all" | "unread" | "snoozed";
 
@@ -93,11 +93,11 @@ function Row({ item }: { item: InboxItem }) {
             <span className="ml-auto text-[11px] text-stone-400">{ago(item.updatedAt)}</span>
           </div>
           <p className={`mt-1 truncate text-[14px] ${item.unread ? "font-semibold text-stone-900" : "text-stone-700"}`}>
-            {item.first.deleted ? "Deleted message" : item.first.text.split("\n")[0]}
+            {item.first.deleted ? "Deleted message" : plain(item.first.text)}
           </p>
           {item.last && (
             <p className="mt-0.5 truncate text-[13px] text-stone-500">
-              <Who handle={item.last.by.handle} />: {item.last.deleted ? "deleted" : item.last.text.split("\n")[0]}
+              <Who handle={item.last.by.handle} />: {item.last.deleted ? "deleted" : plain(item.last.text)}
             </p>
           )}
         </div>

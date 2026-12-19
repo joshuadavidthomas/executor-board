@@ -4,7 +4,7 @@ import { Avatar, Labels, QUICK_REACTIONS, Text, Who, ago, emoji } from "./format
 
 export function PageHeader({ title, subtitle, actions }: { title: ReactNode; subtitle?: ReactNode; actions?: ReactNode }) {
   return (
-    <header className="sticky top-0 z-10 flex min-h-16 items-center justify-between gap-4 border-b border-stone-200 bg-stone-50/90 px-8 backdrop-blur max-md:px-4">
+    <header className="sticky top-0 z-10 flex min-h-16 max-md:top-12 items-center justify-between gap-4 border-b border-stone-200 bg-stone-50/90 px-8 backdrop-blur max-md:px-4">
       <div className="min-w-0">
         <h1 className="truncate text-[17px] font-semibold tracking-tight text-stone-900">{title}</h1>
         {subtitle && <p className="truncate text-[12px] text-stone-500">{subtitle}</p>}
