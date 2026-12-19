@@ -181,7 +181,13 @@ export const download = query(
 );
 
 /** Remove uploads nobody attached within a day. Runs on a schedule. */
-export const sweepFiles = mutation({ input: object({}) }, async (ctx: MutationContext<typeof requirements, "app">) =>
+export const sweepFiles = mutation(
+  {
+    description: "Remove uploads nobody attached within a day now. The board also does this every hour.",
+    input: object({}),
+    output: object({ removed: number() }),
+  },
+  async (ctx: MutationContext<typeof requirements, "app">) =>
   ctx.sql.transaction((sql) => {
     const cutoff = Date.now() - PENDING_TTL_MS;
     sql.exec(
@@ -194,6 +200,6 @@ export const sweepFiles = mutation({ input: object({}) }, async (ctx: MutationCo
 );
 
 export const fileTools = router(
-  { upload, download },
+  { upload, download, sweep: sweepFiles },
   { title: "Files", description: "Upload files to attach to messages, and download attachments." },
 );
