@@ -37,8 +37,8 @@ import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
 
 import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./common.js";
-import { onRootDeleted, onRootEdited, taskForThread, taskTools } from "./tasks.js";
-import { inboxTools } from "./inbox.js";
+import { onRootDeleted, onRootEdited, taskCounts, taskForThread, taskTools } from "./tasks.js";
+import { inboxTools, unreadItems } from "./inbox.js";
 import { emitPosted, insertMessage } from "./messages.js";
 
 // ---------------------------------------------------------------------------
@@ -615,28 +615,48 @@ export const wait = query(
 // ---------------------------------------------------------------------------
 // Channels and actors
 
+function channelList(sql: SqlReader, prefix?: string) {
+  const channel = channelSelector("c.path", prefix);
+  return sql
+    .exec<{ path: string; threads: number; last: number | null }>(
+      `SELECT c.path,
+         (SELECT COUNT(*) FROM messages m WHERE m.channel = c.path AND m.re IS NULL) AS threads,
+         (SELECT MAX(e.created_at) FROM events e WHERE e.channel = c.path) AS last
+       FROM channels c WHERE ${channel.sql} ORDER BY c.path`,
+      ...channel.bindings,
+    )
+    .toArray()
+    .map((c) => ({
+      path: c.path,
+      threads: c.threads,
+      ...(c.last ? { lastActivityAt: new Date(c.last).toISOString() } : {}),
+    }));
+}
+
 export const listChannels = query(
   {
     description: "List the board's channels, optionally under a prefix such as `www/`.",
     input: object({ prefix: string().optional() }),
     output: array(S.Channel),
   },
+  async (ctx: Q, input) => channelList(ctx.sql, input.prefix),
+);
+
+export const overview = query(
+  {
+    description:
+      "The board at a glance in one call: who you are, every channel, how many inbox items you have unread, and how many tasks are in each state.",
+    input: object({ as: As }),
+    output: S.Overview,
+  },
   async (ctx: Q, input) => {
-    const channel = channelSelector("c.path", input.prefix);
-    return ctx.sql
-      .exec<{ path: string; threads: number; last: number | null }>(
-        `SELECT c.path,
-           (SELECT COUNT(*) FROM messages m WHERE m.channel = c.path AND m.re IS NULL) AS threads,
-           (SELECT MAX(e.created_at) FROM events e WHERE e.channel = c.path) AS last
-         FROM channels c WHERE ${channel.sql} ORDER BY c.path`,
-        ...channel.bindings,
-      )
-      .toArray()
-      .map((c) => ({
-        path: c.path,
-        threads: c.threads,
-        ...(c.last ? { lastActivityAt: new Date(c.last).toISOString() } : {}),
-      }));
+    const me = describeActor(account(ctx), input.as);
+    return {
+      me: actorOut(me),
+      channels: channelList(ctx.sql),
+      unread: unreadItems(ctx.sql, me.id),
+      tasks: taskCounts(ctx.sql),
+    };
   },
 );
 
@@ -724,6 +744,7 @@ export const tools = router(
     events,
     wait,
     whoami,
+    overview,
     actors,
     channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
     tasks: taskTools,

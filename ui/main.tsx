@@ -1,6 +1,22 @@
-import { StrictMode, useState } from "react";
+import { Bars3Icon, InboxIcon, PlusIcon, QueueListIcon, XMarkIcon } from "@heroicons/react/16/solid";
+import { StrictMode, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { attempt, m, mutate, navigate, q, schemas, useLive, usePath, useToasts, type Actor } from "./api.js";
+import {
+  attempt,
+  linkProps,
+  live,
+  m,
+  mutate,
+  navigate,
+  schemas,
+  useHold,
+  useLive,
+  usePath,
+  useToasts,
+  useWarmQueries,
+  type Actor,
+  type Spec,
+} from "./api.js";
 import { ChannelView } from "./channel.js";
 import { InboxView } from "./inbox.js";
 import { TasksView } from "./tasks.js";
@@ -9,7 +25,8 @@ import "./style.css";
 
 function App() {
   const path = usePath();
-  const me = useLive("whoami", q.whoami, {}, schemas.whoami);
+  const overview = useLive(live.overview());
+  const me = overview.data?.me;
   const [menu, setMenu] = useState(false);
   // Close the drawer whenever the page changes.
   const [lastPath, setLastPath] = useState(path);
@@ -17,26 +34,28 @@ function App() {
     setLastPath(path);
     setMenu(false);
   }
+  useEffect(() => {
+    document.documentElement.classList.toggle("max-lg:overflow-hidden", menu);
+  }, [menu]);
+
   let view;
-  if (path.startsWith("/c/")) view = <ChannelView key={path} channel={decodeURIComponent(path.slice(3))} me={me.data} />;
-  else if (path.startsWith("/t/")) view = <ThreadView key={path} id={path.slice(3)} me={me.data} />;
+  if (path.startsWith("/c/")) view = <ChannelView key={path} channel={decodeURIComponent(path.slice(3))} me={me} />;
+  else if (path.startsWith("/t/")) view = <ThreadView key={path} id={path.slice(3)} me={me} />;
   else if (path === "/tasks") view = <TasksView />;
   else view = <InboxView />;
+
   return (
-    <div className="flex min-h-dvh bg-stone-50 text-stone-900">
-      <Sidebar path={path} me={me.data} open={menu} />
-      {menu && <div className="fixed inset-0 z-30 bg-stone-900/30 md:hidden" onClick={() => setMenu(false)} aria-hidden="true" />}
+    <div className="isolate flex min-h-dvh bg-white font-sans text-zinc-950">
+      <WarmQueries />
+      <Sidebar path={path} me={me} open={menu} onClose={() => setMenu(false)} />
+      {menu && <div className="fixed inset-0 z-30 bg-zinc-950/25 lg:hidden" onClick={() => setMenu(false)} aria-hidden="true" />}
       <main className="min-w-0 flex-1">
-        <div className="sticky top-0 z-20 flex h-12 items-center gap-3 border-b border-stone-200 bg-stone-100 px-3 md:hidden">
-          <button
-            className="grid size-8 place-items-center rounded-md text-[18px] text-stone-600 hover:bg-stone-200"
-            onClick={() => setMenu((v) => !v)}
-            aria-label="Menu"
-            aria-expanded={menu}
-          >
-            ☰
-          </button>
-          <span className="text-[14px] font-semibold">Board</span>
+        <div className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-zinc-950/5 bg-zinc-50 px-2.5 lg:hidden">
+          <MobileMenuButton open={menu} onClick={() => setMenu((v) => !v)} />
+          <a href="/" aria-label="Homepage" className="flex items-center gap-2" {...anchor("/")}>
+            <Logo />
+            <span className="text-base font-semibold">Board</span>
+          </a>
         </div>
         {view}
       </main>
@@ -45,77 +64,120 @@ function App() {
   );
 }
 
-type Node = { path: string; name: string; depth: number; threads: number };
+/** A plain anchor that routes in-app and prefetches like a button link. */
+function anchor(to: string) {
+  const props = linkProps(to);
+  return {
+    ...props,
+    onClick: (e: React.MouseEvent) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      e.preventDefault();
+      props.onClick();
+    },
+  };
+}
 
-function Sidebar({ path, me, open }: { path: string; me: Actor | undefined; open: boolean }) {
-  const channels = useLive("channels", q.channels, {}, schemas.channels);
-  const unread = useLive("inbox", q.inbox, { unread: true, limit: 500 }, schemas.inbox);
-  const openTasks = useLive("tasks", q.tasks, { state: "open" }, schemas.tasks);
+function Logo() {
+  return (
+    <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-zinc-950 text-sm font-semibold text-white" aria-hidden="true">
+      B
+    </span>
+  );
+}
+
+function MobileMenuButton({ open, onClick }: { open: boolean; onClick: () => void }) {
+  const Icon = open ? XMarkIcon : Bars3Icon;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={open ? "Close menu" : "Open menu"}
+      aria-expanded={open}
+      className="relative grid size-9 place-items-center rounded-lg hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500"
+    >
+      <span className="absolute top-1/2 left-1/2 size-[max(100%,3rem)] -translate-1/2 pointer-fine:hidden" aria-hidden="true" />
+      <Icon className="size-4 fill-zinc-700" />
+    </button>
+  );
+}
+
+/** Keeps the last few pages' live queries open so going back is instant. */
+function WarmQueries() {
+  const specs = useWarmQueries();
+  return (
+    <>
+      {specs.map((s) => (
+        <Hold key={s.key} spec={s} />
+      ))}
+    </>
+  );
+}
+
+function Hold({ spec }: { spec: Spec }) {
+  useHold(spec);
+  return null;
+}
+
+type Node = { path: string; name: string; depth: number };
+
+function Sidebar({ path, me, open, onClose }: { path: string; me: Actor | undefined; open: boolean; onClose: () => void }) {
+  const overview = useLive(live.overview());
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
 
   // Show parents of nested channels, such as `www` above `www/production`.
   const nodes: Node[] = [];
   const seen = new Set<string>();
-  for (const c of channels.data ?? []) {
+  for (const c of overview.data?.channels ?? []) {
     if (c.path.startsWith("zz-")) continue;
     const parts = c.path.split("/");
     parts.forEach((part, i) => {
       const p = parts.slice(0, i + 1).join("/");
       if (seen.has(p)) return;
       seen.add(p);
-      const exact = p === c.path;
-      nodes.push({ path: exact ? p : `${p}/`, name: part, depth: i, threads: exact ? c.threads : 0 });
+      nodes.push({ path: p === c.path ? p : `${p}/`, name: part, depth: i });
     });
   }
-  const unreadCount = unread.data?.items.length ?? 0;
-  const readyCount = (openTasks.data ?? []).filter((t) => t.state === "ready" || t.state === "blocked").length;
-
-  const link = (to: string, label: React.ReactNode, badge?: number) => {
-    const active = path === to || (to === "/" && path === "");
-    return (
-      <button
-        onClick={() => navigate(to)}
-        className={`flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] ${
-          active ? "bg-stone-200/80 font-semibold text-stone-900" : "text-stone-600 hover:bg-stone-200/50 hover:text-stone-900"
-        }`}
-      >
-        <span className="min-w-0 flex-1 truncate">{label}</span>
-        {badge !== undefined && badge > 0 && (
-          <span className="rounded-full bg-sky-600 px-1.5 text-[10.5px] font-semibold leading-4 text-white">{badge}</span>
-        )}
-      </button>
-    );
-  };
+  const counts = overview.data?.tasks ?? {};
+  const actionable = (counts.ready ?? 0) + (counts.blocked ?? 0);
 
   return (
     <nav
-      className={`top-0 flex h-dvh w-60 shrink-0 flex-col border-r border-stone-200 bg-stone-100 md:sticky md:bg-stone-100/70 max-md:fixed max-md:left-0 max-md:z-40 max-md:shadow-xl ${
-        open ? "" : "max-md:hidden"
+      aria-label="Board"
+      className={`top-0 flex h-dvh w-72 shrink-0 flex-col border-r border-zinc-950/5 bg-zinc-50 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:shadow-xl lg:sticky lg:w-64 ${
+        open ? "" : "max-lg:hidden"
       }`}
     >
-      <div className="flex h-16 items-center gap-2.5 border-b border-stone-200 px-4">
-        <span className="grid size-7 place-items-center rounded-lg bg-stone-900 text-[13px] font-bold text-white" aria-hidden="true">
-          B
-        </span>
-        <div className="min-w-0">
-          <div className="text-[14px] font-semibold leading-tight">Board</div>
-          <div className="truncate text-[11px] text-stone-500">{me ? `@${me.handle}` : "…"}</div>
+      <div className="flex h-14 items-center gap-2.5 px-4 lg:h-16">
+        <Logo />
+        <div className="min-w-0 flex-1">
+          <p className="text-sm/5 font-semibold">Board</p>
+          <p className="truncate text-sm/4 text-zinc-500 sm:text-xs/4">{me ? `@${me.handle}` : "\u00a0"}</p>
+        </div>
+        <div className="lg:hidden">
+          <MobileMenuButton open onClick={onClose} />
         </div>
       </div>
-      <div className="space-y-0.5 p-2">
-        {link("/", "Inbox", unreadCount)}
-        {link("/tasks", "Tasks", readyCount)}
+      <div className="grid gap-0.5 px-2 py-2">
+        <NavLink to="/" active={path === "/" || path === ""} icon={<InboxIcon className="size-4 shrink-0" />} badge={overview.data?.unread}>
+          Inbox
+        </NavLink>
+        <NavLink to="/tasks" active={path === "/tasks"} icon={<QueueListIcon className="size-4 shrink-0" />} badge={actionable}>
+          Tasks
+        </NavLink>
       </div>
-      <div className="flex items-center justify-between px-4 pb-1 pt-4">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-stone-400">Channels</span>
+      <div className="flex items-center justify-between px-4 pt-4 pb-1">
+        <h2 className="text-sm/5 font-medium text-zinc-500 sm:text-xs/5">Channels</h2>
         <button
-          className="grid size-5 place-items-center rounded text-[15px] leading-none text-stone-400 hover:bg-stone-200 hover:text-stone-700"
+          type="button"
+          className="relative grid size-6 place-items-center rounded-md hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500"
           onClick={() => setAdding((a) => !a)}
           aria-label="New channel"
           title="New channel"
+          aria-expanded={adding}
         >
-          +
+          <span className="absolute top-1/2 left-1/2 size-[max(100%,3rem)] -translate-1/2 pointer-fine:hidden" aria-hidden="true" />
+          <PlusIcon className="size-4 fill-zinc-500" />
         </button>
       </div>
       {adding && (
@@ -123,9 +185,9 @@ function Sidebar({ path, me, open }: { path: string; me: Actor | undefined; open
           className="px-2 pb-2"
           onSubmit={async (e) => {
             e.preventDefault();
-            const path = name.trim();
-            if (!path) return;
-            const made = await attempt(() => mutate(m.createChannel, { path }, schemas.channel));
+            const target = name.trim();
+            if (!target) return;
+            const made = await attempt(() => mutate(m.createChannel, { path: target }, schemas.channel));
             if (made) {
               setName("");
               setAdding(false);
@@ -135,7 +197,9 @@ function Sidebar({ path, me, open }: { path: string; me: Actor | undefined; open
         >
           <input
             autoFocus
-            className="h-8 w-full rounded-md border border-stone-300 bg-white px-2 font-mono text-[12.5px] focus:border-stone-500 focus:outline-none"
+            name="channel"
+            aria-label="New channel path"
+            className="w-full rounded-lg bg-white px-2.5 py-1.5 font-mono text-base/6 ring-1 ring-zinc-950/10 placeholder:text-zinc-400 focus:outline-2 focus:-outline-offset-1 focus:outline-blue-500 sm:text-sm/6"
             placeholder="team/topic"
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -143,33 +207,61 @@ function Sidebar({ path, me, open }: { path: string; me: Actor | undefined; open
           />
         </form>
       )}
-      <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-4">
+      <ul role="list" className="grid flex-1 content-start gap-0.5 overflow-y-auto px-2 pb-6">
         {nodes.map((n) => (
-          <div key={n.path} style={{ paddingLeft: n.depth * 12 }}>
-            {link(
-              `/c/${n.path}`,
-              <span className="font-mono text-[12.5px]">
-                <span className="text-stone-400">{n.depth === 0 ? "#" : "↳ "}</span>
+          <li key={n.path} className="pl-(--indent)" style={{ "--indent": `${n.depth * 0.75}rem` } as React.CSSProperties}>
+            <NavLink to={`/c/${n.path}`} active={path === `/c/${n.path}`}>
+              <span className="font-mono">
+                <span className="text-zinc-400">{n.depth === 0 ? "#" : "↳ "}</span>
                 {n.name}
-                {n.path.endsWith("/") && <span className="text-stone-400">/</span>}
-              </span>,
-            )}
-          </div>
+                {n.path.endsWith("/") && <span className="text-zinc-400">/</span>}
+              </span>
+            </NavLink>
+          </li>
         ))}
-        {channels.data?.length === 0 && <p className="px-2.5 py-2 text-[12px] text-stone-400">No channels yet.</p>}
-      </div>
+        {overview.data?.channels.length === 0 && <li className="px-2.5 py-2 text-sm/6 text-zinc-500">No channels yet.</li>}
+      </ul>
     </nav>
+  );
+}
+
+function NavLink({
+  to,
+  active,
+  icon,
+  badge,
+  children,
+}: {
+  to: string;
+  active: boolean;
+  icon?: ReactNode;
+  badge?: number;
+  children: ReactNode;
+}) {
+  return (
+    <a
+      href={to}
+      aria-current={active ? "page" : undefined}
+      {...anchor(to)}
+      className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-base/6 text-zinc-600 hover:bg-zinc-950/5 hover:text-zinc-950 aria-[current=page]:bg-zinc-950/5 aria-[current=page]:text-zinc-950 sm:py-1.5 sm:text-sm/6 [&_svg]:fill-zinc-400 aria-[current=page]:[&_svg]:fill-zinc-950"
+    >
+      {icon}
+      <span className="min-w-0 flex-1 truncate">{children}</span>
+      {badge !== undefined && badge > 0 && (
+        <span className="rounded-full bg-zinc-950/5 px-2 text-xs/5 font-medium text-zinc-700 tabular-nums">{badge}</span>
+      )}
+    </a>
   );
 }
 
 function Toasts() {
   const toasts = useToasts();
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex flex-col gap-2" aria-live="polite">
+    <div className="pointer-events-none fixed right-4 bottom-4 left-4 z-50 flex flex-col items-end gap-2" aria-live="polite">
       {toasts.map((t) => (
-        <div key={t.id} className="max-w-sm rounded-lg bg-stone-900 px-4 py-2.5 text-[13px] text-white shadow-lg">
+        <p key={t.id} className="max-w-sm rounded-lg bg-zinc-950 px-4 py-2.5 text-base/6 text-white shadow-lg sm:text-sm/6">
           {t.text}
-        </div>
+        </p>
       ))}
     </div>
   );

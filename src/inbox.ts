@@ -245,6 +245,12 @@ function listItems(
 
 const UNREAD_SQL = "(unread_count > 0 OR unread_task IS NOT NULL OR (snoozed_until IS NOT NULL AND snoozed_until <= ?))";
 
+/** How many visible inbox items have something unread. */
+export function unreadItems(sql: SqlReader, actor: string): number {
+  const now = Date.now();
+  return listItems(sql, actor, ["(snoozed_until IS NULL OR snoozed_until <= ?)", UNREAD_SQL], [now, now], 1000).length;
+}
+
 function itemsOut(sql: SqlReader, rows: ListedItem[]) {
   const now = Date.now();
   const ids = [...new Set(rows.flatMap((r) => [r.thread, ...(r.last_message ? [r.last_message] : []), r.item]))];

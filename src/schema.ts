@@ -88,6 +88,13 @@ export const Channel = object({
   lastActivityAt: string().optional(),
 });
 
+export const Overview = object({
+  me: Actor,
+  channels: array(Channel),
+  unread: number(),
+  tasks: record(number()),
+});
+
 export const Event = object({
   cursor: string(),
   type: string(),

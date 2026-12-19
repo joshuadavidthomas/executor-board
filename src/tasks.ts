@@ -58,6 +58,16 @@ const TASK_COLUMNS =
 // recorded it yet.
 const EFFECTIVE_STATE = "(CASE WHEN t.state = 'claimed' AND t.lease_until < ? THEN 'ready' ELSE t.state END)";
 
+/** Count tasks by effective state; a lapsed claim counts as ready. */
+export function taskCounts(sql: SqlReader): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const r of sql
+    .exec<{ state: string; n: number }>(`SELECT ${EFFECTIVE_STATE} AS state, COUNT(*) AS n FROM tasks t GROUP BY 1`, Date.now())
+    .toArray())
+    counts[r.state] = (counts[r.state] ?? 0) + r.n;
+  return counts;
+}
+
 function effectiveState(task: TaskRow, now: number): string {
   return task.state === "claimed" && (task.lease_until ?? 0) < now ? "ready" : task.state;
 }

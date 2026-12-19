@@ -1,99 +1,112 @@
-import { attempt, m, mutate, navigate, q, schemas, useLive, type Actor, type ThreadSummary } from "./api.js";
-import { Button, Composer, Empty, ErrorLine, Loading, PageHeader } from "./components.js";
-import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji } from "./format.js";
+import { attempt, linkProps, live, m, mutate, navigate, schemas, useLive, type Actor, type ThreadSummary } from "./api.js";
+import { Button, Column, Composer, Empty, ErrorLine, Loading, PageHeader } from "./components.js";
+import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji, plain } from "./format.js";
 
 export function ChannelView({ channel, me }: { channel: string; me: Actor | undefined }) {
-  const { data, pending, error } = useLive("read", q.read, { target: channel, limit: 50 }, schemas.read);
-  const follows = useLive("follows", q.follows, {}, schemas.follows);
+  const { data, pending, error } = useLive(live.channel(channel));
+  const follows = useLive(live.follows());
   const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
   const threads = data?.threads ?? [];
+  const subtree = channel.endsWith("/");
   return (
     <>
       <PageHeader
         title={<span className="font-mono">#{channel}</span>}
-        subtitle={`${threads.length} thread${threads.length === 1 ? "" : "s"}${channel.endsWith("/") ? " in this subtree" : ""}`}
+        subtitle={
+          data ? `${threads.length} thread${threads.length === 1 ? "" : "s"}${subtree ? " in this subtree" : ""}` : "\u00a0"
+        }
         actions={
-          <Button
-            kind={following ? "secondary" : "primary"}
-            onClick={() =>
-              void attempt(() => mutate(following ? m.unfollow : m.follow, { channel }, schemas.followed))
-            }
-          >
+          <Button onClick={() => void attempt(() => mutate(following ? m.unfollow : m.follow, { channel }, schemas.followed))}>
             {following ? "Following" : "Follow"}
           </Button>
         }
       />
-      <div className="mx-auto max-w-3xl px-8 pb-16 pt-6 max-md:px-4">
-        {!channel.endsWith("/") && (
+      <Column>
+        {!subtree && (
           <Composer
+            name="message"
             placeholder={`Start a thread in #${channel}`}
             submitLabel="Post"
             onSubmit={async (text) => Boolean(await attempt(() => mutate(m.post, { channel, text }, schemas.write)))}
           />
         )}
         <ErrorLine error={error} />
-        {pending && !data ? (
-          <Loading />
-        ) : threads.length === 0 ? (
-          <Empty icon="#" title="No threads yet">
-            Post the first one above, or have an agent post here with the board tools.
-          </Empty>
-        ) : (
-          <ul className="mt-6 space-y-3">
-            {threads.map((t) => (
-              <ThreadCard key={t.root.id} summary={t} me={me} />
-            ))}
-          </ul>
-        )}
-      </div>
+        <div className="mt-4">
+          {pending ? (
+            <Loading />
+          ) : threads.length === 0 ? (
+            <Empty title="No threads yet">Post the first one above, or have an agent post here with the board tools.</Empty>
+          ) : (
+            <ul role="list" className="-mx-4 divide-y divide-zinc-950/5 sm:-mx-3">
+              {threads.map((t) => (
+                <ThreadRow key={t.root.id} summary={t} showChannel={subtree} />
+              ))}
+            </ul>
+          )}
+        </div>
+      </Column>
     </>
   );
 }
 
-function ThreadCard({ summary, me }: { summary: ThreadSummary; me: Actor | undefined }) {
+function ThreadRow({ summary, showChannel }: { summary: ThreadSummary; showChannel: boolean }) {
   const { root, replyCount, latestReply } = summary;
   const task = root.labels["board.task"];
-  const open = () => navigate(`/t/${root.id}`);
+  const to = `/t/${root.id}`;
+  const link = linkProps(to);
+  const hasLabels = Object.keys(root.labels).some((k) => k !== "board.task");
   return (
     <li
-      role="button"
+      role="link"
       tabIndex={0}
-      onClick={open}
-      onKeyDown={(e) => e.key === "Enter" && open()}
-      className="cursor-pointer rounded-xl border border-stone-200 bg-white p-4 shadow-sm transition hover:border-stone-300 hover:shadow focus-visible:outline-2 focus-visible:outline-stone-400"
+      onClick={() => navigate(to)}
+      onPointerDown={link.onPointerDown}
+      onPointerEnter={link.onPointerEnter}
+      onPointerLeave={link.onPointerLeave}
+      onKeyDown={(e) => e.key === "Enter" && navigate(to)}
+      className="flex cursor-pointer gap-3 px-4 py-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-none sm:rounded-lg sm:px-3"
     >
-      <div className="flex gap-3">
-        <Avatar handle={root.by.handle} />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2 text-[13px]">
-            <Who handle={root.by.handle} me={me?.handle} />
-            <span className="text-[11px] text-stone-400">{ago(root.createdAt)}</span>
-            {root.channel !== undefined && <span className="font-mono text-[11px] text-stone-400">#{root.channel}</span>}
-            {task && <TaskBadge state={task} />}
-          </div>
-          <div className="mt-1">
-            {root.deleted ? <p className="text-[13px] italic text-stone-400">Deleted message</p> : <Text text={root.text} clamp />}
-          </div>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
+      <Avatar handle={root.by.handle} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <p className="min-w-0 truncate text-sm/7 sm:text-sm/6">
+            <Who handle={root.by.handle} />
+            <span className="text-zinc-400 tabular-nums"> · {ago(root.createdAt)}</span>
+            {showChannel && <span className="font-mono text-zinc-400"> · #{root.channel}</span>}
+          </p>
+          {task && (
+            <span className="ml-auto">
+              <TaskBadge state={task} />
+            </span>
+          )}
+        </div>
+        {root.deleted ? (
+          <p className="text-base/7 text-zinc-400 italic sm:text-sm/6">Deleted message</p>
+        ) : (
+          <Text text={root.text} clamp />
+        )}
+        {(hasLabels || root.reactions.length > 0) && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
             <Labels labels={root.labels} />
             {root.reactions.map((r) => (
-              <span key={r.emoji} className="text-[12px] text-stone-500">
-                {emoji(r.emoji)} {r.by.length}
+              <span key={r.emoji} className="rounded-full px-2 py-0.5 text-sm/6 text-zinc-600 ring-1 ring-zinc-950/10 sm:text-xs/5">
+                {emoji(r.emoji)} <span className="tabular-nums">{r.by.length}</span>
               </span>
             ))}
           </div>
-          {replyCount > 0 && latestReply && (
-            <div className="mt-3 flex items-center gap-2 border-t border-stone-100 pt-3 text-[12.5px] text-stone-500">
-              <span className="font-medium text-sky-700">
-                {replyCount} {replyCount === 1 ? "reply" : "replies"}
-              </span>
-              <span className="truncate">
-                · <Who handle={latestReply.by.handle} />: {latestReply.deleted ? "deleted" : latestReply.text.split("\n")[0]}
-              </span>
-              <span className="ml-auto shrink-0 text-[11px] text-stone-400">{ago(latestReply.createdAt)}</span>
-            </div>
-          )}
-        </div>
+        )}
+        {replyCount > 0 && latestReply && (
+          <p className="mt-2 truncate text-sm/6 text-zinc-500">
+            <span className="font-medium text-sky-700 tabular-nums">
+              {replyCount} {replyCount === 1 ? "reply" : "replies"}
+            </span>
+            <span className="max-sm:hidden">
+              {" · "}
+              <Who handle={latestReply.by.handle} />: {latestReply.deleted ? "deleted" : plain(latestReply.text)}
+            </span>
+            <span className="tabular-nums"> · {ago(latestReply.createdAt)}</span>
+          </p>
+        )}
       </div>
     </li>
   );

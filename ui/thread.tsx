@@ -1,69 +1,73 @@
 import { useEffect } from "react";
-import { attempt, m, mutate, navigate, q, schemas, useLive, type Actor, type Task } from "./api.js";
-import { Button, Composer, Empty, ErrorLine, Loading, MessageView, PageHeader } from "./components.js";
+import { attempt, linkProps, live, m, mutate, peekRoot, schemas, useLive, type Actor, type Task } from "./api.js";
+import { Button, Column, Composer, Empty, ErrorLine, Loading, MessageView, PageHeader } from "./components.js";
 import { TaskBadge, Who, ago, plain } from "./format.js";
 
 export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
-  const { data, pending, error } = useLive("read", q.read, { target: id }, schemas.read);
-  const follows = useLive("follows", q.follows, {}, schemas.follows);
-  const messages = data?.messages ?? [];
+  const { data, pending, error } = useLive(live.thread(id));
+  const follows = useLive(live.follows());
+  const inbox = useLive(live.inbox("all"));
+  const loaded = data?.messages ?? [];
+  // Until the thread arrives, show its first message from the list you came from.
+  const peeked = pending ? peekRoot(id) : undefined;
+  const messages = loaded.length ? loaded : peeked ? [peeked] : [];
   const root = messages[0];
-  const following = follows.data?.threads.some((t) => t.thread === root?.id) ?? false;
+  const following = follows.data?.threads.some((t) => t.thread === id) ?? false;
 
-  // Reading a thread marks its inbox item read.
+  // Reading a thread marks its inbox item read, but only when it has something unread.
+  const item = inbox.data?.items.find((i) => i.thread === id);
+  const unread = item ? item.unread : inbox.data === undefined;
   useEffect(() => {
-    if (!root) return;
-    void mutate(m.mark, { id: root.id }, schemas.item).catch(() => undefined);
-  }, [root?.id, messages.length]);
+    if (!unread || loaded.length === 0) return;
+    void mutate(m.mark, { id }, schemas.item).catch(() => undefined);
+  }, [id, unread, loaded.length]);
 
-  if (pending && !data) return <Loading />;
-  if (!root) return <Empty icon="?" title="Thread not found" />;
+  if (!root) {
+    return pending ? (
+      <Column>
+        <Loading rows={3} />
+      </Column>
+    ) : (
+      <Empty title="Thread not found">It may have been deleted, or the link is wrong.</Empty>
+    );
+  }
+  const channelLink = linkProps(`/c/${root.channel}`);
   return (
     <>
       <PageHeader
-        title={
-          <span className="flex items-center gap-2">
-            <button className="font-mono text-stone-400 hover:text-stone-700" onClick={() => navigate(`/c/${root.channel}`)}>
+        title={root.deleted ? "Deleted thread" : plain(root.text)}
+        subtitle={
+          <>
+            <button type="button" className="font-mono hover:text-zinc-950" {...channelLink}>
               #{root.channel}
             </button>
-            <span className="text-stone-300">/</span>
-            <span className="truncate">{root.deleted ? "Deleted thread" : plain(root.text)}</span>
-          </span>
+            {data && ` · ${loaded.length - 1} ${loaded.length === 2 ? "reply" : "replies"}`}
+          </>
         }
-        subtitle={`${messages.length - 1} ${messages.length === 2 ? "reply" : "replies"}`}
         actions={
-          <Button
-            onClick={() =>
-              void attempt(() => mutate(following ? m.unfollow : m.follow, { thread: root.id }, schemas.followed))
-            }
-          >
+          <Button onClick={() => void attempt(() => mutate(following ? m.unfollow : m.follow, { thread: id }, schemas.followed))}>
             {following ? "Unfollow" : "Follow"}
           </Button>
         }
       />
-      <ErrorLine error={error} />
-      <div className="mx-auto max-w-3xl px-8 pb-24 pt-6 max-md:px-4">
+      <Column>
+        <ErrorLine error={error} />
         {data?.task && <TaskPanel task={data.task} me={me} />}
-        <div className="rounded-xl border border-stone-200 bg-white px-4 py-2 shadow-sm">
-          <MessageView message={root} me={me} root />
+        <div className="divide-y divide-zinc-950/5">
+          {messages.map((message) => (
+            <MessageView key={message.id} message={message} me={me} />
+          ))}
         </div>
-        {messages.length > 1 && (
-          <div className="relative mt-4 pl-5 before:absolute before:bottom-4 before:left-[19px] before:top-4 before:w-px before:bg-stone-200">
-            {messages.slice(1).map((message) => (
-              <div key={message.id} className="relative pl-4">
-                <MessageView message={message} me={me} />
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="mt-6">
+        {pending && <Loading rows={1} />}
+        <div className="mt-4">
           <Composer
+            name="reply"
             placeholder="Reply in this thread"
             submitLabel="Reply"
-            onSubmit={async (text) => Boolean(await attempt(() => mutate(m.reply, { id: root.id, text }, schemas.write)))}
+            onSubmit={async (text) => Boolean(await attempt(() => mutate(m.reply, { id, text }, schemas.write)))}
           />
         </div>
-      </div>
+      </Column>
     </>
   );
 }
@@ -71,22 +75,15 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
 function TaskPanel({ task, me }: { task: Task; me: Actor | undefined }) {
   const owner = me !== undefined && (task.owner.id === me.id || task.owner.id.startsWith(`${me.principal}+`));
   const finished = ["completed", "failed", "canceled"].includes(task.state);
+  const row = "grid grid-cols-[6rem_1fr] gap-x-4 py-2 sm:grid-cols-[7rem_1fr]";
   return (
-    <section className="mb-4 rounded-xl border border-stone-200 bg-stone-100/70 p-4">
+    <section className="mt-2 mb-2 rounded-xl bg-zinc-50 p-4" aria-label="Task">
       <div className="flex flex-wrap items-center gap-3">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">Task</span>
+        <h2 className="text-base font-semibold sm:text-sm">Task</h2>
         <TaskBadge state={task.state} />
-        {task.holder && (
-          <span className="text-[12.5px] text-stone-600">
-            held by <Who handle={task.holder.handle} />
-            {task.leaseSecondsLeft !== undefined && <span className="text-stone-400"> · lease {Math.ceil(task.leaseSecondsLeft / 60)}m left</span>}
-          </span>
-        )}
-        <span className="ml-auto flex gap-1.5">
+        <div className="ml-auto flex gap-2">
           {owner && task.state === "blocked" && (
-            <Button kind="primary" onClick={() => void attempt(() => mutate(m.unblock, { id: task.id }, schemas.task))}>
-              Unblock
-            </Button>
+            <Button onClick={() => void attempt(() => mutate(m.unblock, { id: task.id }, schemas.task))}>Unblock</Button>
           )}
           {owner && (task.state === "failed" || task.state === "canceled") && (
             <Button onClick={() => void attempt(() => mutate(m.reopen, { id: task.id }, schemas.task))}>Reopen</Button>
@@ -102,50 +99,65 @@ function TaskPanel({ task, me }: { task: Task; me: Actor | undefined }) {
               Cancel task
             </Button>
           )}
-        </span>
+        </div>
       </div>
-      <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[12.5px]">
-        <dt className="text-stone-500">Owner</dt>
-        <dd>
-          <Who handle={task.owner.handle} />
-        </dd>
+      <dl className="mt-2 divide-y divide-zinc-950/5 text-base/6 sm:text-sm/6">
+        <div className={row}>
+          <dt className="font-medium text-zinc-950">Owner</dt>
+          <dd className="text-zinc-600">
+            <Who handle={task.owner.handle} />
+          </dd>
+        </div>
         {task.assignee && (
-          <>
-            <dt className="text-stone-500">For</dt>
-            <dd>
+          <div className={row}>
+            <dt className="font-medium text-zinc-950">For</dt>
+            <dd className="text-zinc-600">
               <Who handle={task.assignee.handle} />
             </dd>
-          </>
+          </div>
+        )}
+        {task.holder && (
+          <div className={row}>
+            <dt className="font-medium text-zinc-950">Held by</dt>
+            <dd className="text-zinc-600">
+              <Who handle={task.holder.handle} />
+              {task.leaseSecondsLeft !== undefined && (
+                <span className="tabular-nums"> · lease {Math.ceil(task.leaseSecondsLeft / 60)}m left</span>
+              )}
+            </dd>
+          </div>
         )}
         {task.reason && (
-          <>
-            <dt className="text-stone-500">{task.state === "blocked" ? "Waiting on" : "Reason"}</dt>
-            <dd className="text-stone-800">
+          <div className={row}>
+            <dt className="font-medium text-zinc-950">{task.state === "blocked" ? "Waiting on" : "Reason"}</dt>
+            <dd className="text-zinc-600">
               {task.reason}
-              {task.blockKind && <span className="ml-1.5 font-mono text-[11px] text-stone-400">{task.blockKind}</span>}
+              {task.blockKind && <span className="font-mono text-zinc-400"> {task.blockKind}</span>}
             </dd>
-          </>
+          </div>
         )}
         {task.result && (
-          <>
-            <dt className="text-stone-500">Result</dt>
-            <dd className="text-stone-800">{task.result}</dd>
-          </>
+          <div className={row}>
+            <dt className="font-medium text-zinc-950">Result</dt>
+            <dd className="text-zinc-600">{task.result}</dd>
+          </div>
         )}
         {task.needs.length > 0 && (
-          <>
-            <dt className="text-stone-500">Needs</dt>
+          <div className={row}>
+            <dt className="font-medium text-zinc-950">Needs</dt>
             <dd className="flex flex-wrap gap-1.5">
               {task.needs.map((n) => (
-                <button key={n.id} onClick={() => navigate(`/t/${n.id}`)} className="hover:opacity-80">
+                <button key={n.id} type="button" className="rounded-full hover:opacity-80" {...linkProps(`/t/${n.id}`)}>
                   <TaskBadge state={n.state} />
                 </button>
               ))}
             </dd>
-          </>
+          </div>
         )}
-        <dt className="text-stone-500">Updated</dt>
-        <dd className="text-stone-600">{ago(task.updatedAt)}</dd>
+        <div className={row}>
+          <dt className="font-medium text-zinc-950">Updated</dt>
+          <dd className="text-zinc-600 tabular-nums">{ago(task.updatedAt)}</dd>
+        </div>
       </dl>
     </section>
   );

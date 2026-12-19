@@ -1,60 +1,64 @@
-import { useState } from "react";
-import { attempt, m, mutate, navigate, q, schemas, useLive, type InboxItem } from "./api.js";
-import { Button, Empty, ErrorLine, Loading, PageHeader } from "./components.js";
+import { attempt, linkProps, live, m, mutate, navigate, schemas, useLive, type InboxFilter, type InboxItem } from "./api.js";
+import { Column, Empty, ErrorLine, Loading, Menu, PageHeader, type MenuItem } from "./components.js";
 import { Avatar, Chip, TaskBadge, Who, ago, plain } from "./format.js";
+import { useState } from "react";
 
-type Filter = "all" | "unread" | "snoozed";
-
-const REASONS: Record<string, { label: string; tone: "amber" | "sky" | "violet" | "stone" }> = {
+const REASONS: Record<string, { label: string; tone: "amber" | "sky" | "violet" | "zinc" }> = {
   mention: { label: "mention", tone: "amber" },
   task: { label: "task", tone: "violet" },
-  thread: { label: "following", tone: "stone" },
+  thread: { label: "following", tone: "zinc" },
   channel: { label: "channel", tone: "sky" },
-  added: { label: "saved", tone: "stone" },
+  added: { label: "saved", tone: "zinc" },
 };
 
+const FILTERS: { id: InboxFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "unread", label: "Unread" },
+  { id: "snoozed", label: "Snoozed" },
+];
+
 export function InboxView() {
-  const [filter, setFilter] = useState<Filter>("all");
-  const input = filter === "unread" ? { unread: true } : filter === "snoozed" ? { snoozed: true } : {};
-  const { data, pending, error } = useLive("inbox", q.inbox, input, schemas.inbox);
+  const [filter, setFilter] = useState<InboxFilter>("all");
+  const { data, pending, error } = useLive(live.inbox(filter));
   const items = data?.items ?? [];
   return (
     <>
       <PageHeader
         title="Inbox"
-        subtitle="Mentions, your tasks, and the threads and channels you follow"
-        actions={
-          <div className="flex rounded-lg bg-stone-200/70 p-0.5" role="tablist">
-            {(["all", "unread", "snoozed"] as const).map((f) => (
+        subtitle="Mentions, your tasks, and the threads and channels you follow."
+        below={
+          <div className="flex gap-1 overflow-x-auto" role="tablist" aria-label="Inbox filter">
+            {FILTERS.map((f) => (
               <button
-                key={f}
+                key={f.id}
+                type="button"
                 role="tab"
-                aria-selected={filter === f}
-                onClick={() => setFilter(f)}
-                className={`h-7 rounded-md px-3 text-[12.5px] font-medium capitalize ${
-                  filter === f ? "bg-white text-stone-900 shadow-sm" : "text-stone-500 hover:text-stone-800"
-                }`}
+                aria-selected={filter === f.id}
+                onClick={() => setFilter(f.id)}
+                className="shrink-0 rounded-lg px-3 py-1.5 text-base/6 text-zinc-600 hover:bg-zinc-950/5 hover:text-zinc-950 aria-selected:bg-zinc-950/5 aria-selected:text-zinc-950 sm:py-1 sm:text-sm/6"
               >
-                {f}
+                {f.label}
               </button>
             ))}
           </div>
         }
       />
-      <ErrorLine error={error} />
-      {pending && !data ? (
-        <Loading />
-      ) : items.length === 0 ? (
-        <Empty icon="✓" title={filter === "unread" ? "All caught up" : filter === "snoozed" ? "Nothing snoozed" : "Your inbox is empty"}>
-          Threads arrive here when someone mentions you, assigns you a task, or posts where you follow.
-        </Empty>
-      ) : (
-        <ul className="divide-y divide-stone-200/80 px-4 max-md:px-0">
-          {items.map((item) => (
-            <Row key={item.item} item={item} />
-          ))}
-        </ul>
-      )}
+      <Column>
+        <ErrorLine error={error} />
+        {pending ? (
+          <Loading />
+        ) : items.length === 0 ? (
+          <Empty title={filter === "unread" ? "All caught up" : filter === "snoozed" ? "Nothing snoozed" : "Your inbox is empty"}>
+            Threads arrive here when someone mentions you, assigns you a task, or posts where you follow.
+          </Empty>
+        ) : (
+          <ul role="list" className="-mx-4 divide-y divide-zinc-950/5 sm:-mx-3">
+            {items.map((item) => (
+              <Row key={item.item} item={item} />
+            ))}
+          </ul>
+        )}
+      </Column>
     </>
   );
 }
@@ -62,72 +66,70 @@ export function InboxView() {
 function Row({ item }: { item: InboxItem }) {
   const latest = item.last ?? item.first;
   const task = item.first.labels["board.task"];
+  const to = `/t/${item.thread}`;
+  const link = linkProps(to);
   const open = () => {
-    navigate(`/t/${item.thread}`);
+    navigate(to);
     if (item.unread) void attempt(() => mutate(m.mark, { id: item.item }, schemas.item));
   };
+  const actions: MenuItem[] = item.snoozedUntil
+    ? [{ label: "Unsnooze", onSelect: () => void attempt(() => mutate(m.unsnooze, { id: item.item }, schemas.item)) }]
+    : [
+        {
+          label: item.unread ? "Mark as read" : "Mark as unread",
+          onSelect: () =>
+            void attempt(() => mutate(m.mark, { id: item.item, ...(item.unread ? {} : { unread: true }) }, schemas.item)),
+        },
+        { label: "Snooze for 3 hours", onSelect: () => void attempt(() => mutate(m.snooze, { id: item.item, until: "3h" }, schemas.item)) },
+      ];
+  actions.push({
+    label: "Remove from inbox",
+    danger: true,
+    onSelect: () => void attempt(() => mutate(m.removeItem, { id: item.item }, schemas.removed)),
+  });
   return (
-    <li className="group relative">
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={open}
-        onKeyDown={(e) => e.key === "Enter" && open()}
-        className="flex cursor-pointer gap-3 rounded-lg px-4 py-3.5 hover:bg-white focus-visible:bg-white focus-visible:outline-none"
-      >
-        <span
-          className={`mt-3 size-2 shrink-0 rounded-full ${item.unread ? "bg-sky-500" : "bg-transparent"}`}
-          aria-label={item.unread ? "Unread" : undefined}
-        />
+    <li
+      role="link"
+      tabIndex={0}
+      onClick={open}
+      onPointerDown={link.onPointerDown}
+      onPointerEnter={link.onPointerEnter}
+      onPointerLeave={link.onPointerLeave}
+      onKeyDown={(e) => e.key === "Enter" && open()}
+      className="flex cursor-pointer gap-3 px-4 py-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-none sm:rounded-lg sm:px-3"
+    >
+      <div className="relative">
         <Avatar handle={latest.by.handle} />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-stone-500">
-            <span className="font-mono text-[11.5px] text-stone-500">#{item.channel}</span>
-            {item.reasons.map((r) => (
-              <Chip key={r} tone={REASONS[r]?.tone ?? "stone"}>
-                {REASONS[r]?.label ?? r}
-              </Chip>
-            ))}
-            {item.unreadTask && <Chip tone="violet">{item.unreadTask === "assigned" ? "assigned to you" : "now ready"}</Chip>}
-            {task && <TaskBadge state={task} />}
-            <span className="ml-auto text-[11px] text-stone-400">{ago(item.updatedAt)}</span>
-          </div>
-          <p className={`mt-1 truncate text-[14px] ${item.unread ? "font-semibold text-stone-900" : "text-stone-700"}`}>
-            {item.first.deleted ? "Deleted message" : plain(item.first.text)}
-          </p>
-          {item.last && (
-            <p className="mt-0.5 truncate text-[13px] text-stone-500">
-              <Who handle={item.last.by.handle} />: {item.last.deleted ? "deleted" : plain(item.last.text)}
-            </p>
-          )}
-        </div>
-        {item.unreadCount > 1 && (
-          <span className="mt-1 h-5 min-w-5 shrink-0 rounded-full bg-sky-100 px-1.5 text-center text-[11px] font-semibold leading-5 text-sky-800">
-            {item.unreadCount}
-          </span>
+        {item.unread && (
+          <span className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full bg-sky-500 ring-2 ring-white" aria-label="Unread" />
         )}
       </div>
-      <div className="absolute right-4 top-3 hidden gap-1 rounded-lg bg-white p-0.5 shadow-sm ring-1 ring-stone-200 group-hover:flex group-focus-within:flex">
-        {item.snoozedUntil ? (
-          <Button kind="ghost" onClick={() => void attempt(() => mutate(m.unsnooze, { id: item.item }, schemas.item))}>
-            Unsnooze
-          </Button>
-        ) : (
-          <>
-            <Button
-              kind="ghost"
-              onClick={() => void attempt(() => mutate(m.mark, { id: item.item, ...(item.unread ? {} : { unread: true }) }, schemas.item))}
-            >
-              {item.unread ? "Mark read" : "Mark unread"}
-            </Button>
-            <Button kind="ghost" title="Snooze 3 hours" onClick={() => void attempt(() => mutate(m.snooze, { id: item.item, until: "3h" }, schemas.item))}>
-              Snooze
-            </Button>
-          </>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <p className="min-w-0 truncate font-mono text-sm/6 text-zinc-500 sm:text-xs/5">#{item.channel}</p>
+          <p className="ml-auto shrink-0 text-sm/6 text-zinc-400 tabular-nums sm:text-xs/5">{ago(item.updatedAt)}</p>
+        </div>
+        <p className={`truncate text-base/7 sm:text-sm/6 ${item.unread ? "font-medium text-zinc-950" : "text-zinc-700"}`}>
+          {item.first.deleted ? "Deleted message" : plain(item.first.text)}
+        </p>
+        {item.last && (
+          <p className="truncate text-base/7 text-zinc-500 sm:text-sm/6">
+            <Who handle={item.last.by.handle} />: {item.last.deleted ? "deleted" : plain(item.last.text)}
+          </p>
         )}
-        <Button kind="ghost" title="Remove from inbox" onClick={() => void attempt(() => mutate(m.removeItem, { id: item.item }, schemas.removed))}>
-          ✕
-        </Button>
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {item.reasons.map((r) => (
+            <Chip key={r} tone={REASONS[r]?.tone ?? "zinc"}>
+              {REASONS[r]?.label ?? r}
+            </Chip>
+          ))}
+          {item.unreadTask && <Chip tone="violet">{item.unreadTask === "assigned" ? "assigned to you" : "now ready"}</Chip>}
+          {task && <TaskBadge state={task} />}
+          {item.unreadCount > 1 && <Chip tone="sky">{item.unreadCount} new</Chip>}
+        </div>
+      </div>
+      <div className="-mr-1 self-start">
+        <Menu label="Inbox item actions" items={actions} />
       </div>
     </li>
   );

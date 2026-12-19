@@ -1,3 +1,4 @@
+import { CpuChipIcon } from "@heroicons/react/16/solid";
 import { Fragment, type ReactNode } from "react";
 
 // ---------------------------------------------------------------------------
@@ -18,33 +19,42 @@ export function ago(iso: string): string {
 // ---------------------------------------------------------------------------
 // Actors: "josh/fx" is the fx profile acting for josh.
 
-export function Who({ handle, me }: { handle: string; me?: string }) {
+export function Who({ handle }: { handle: string; me?: string }) {
   const [person, profile] = handle.split("/");
-  const mine = me !== undefined && (handle === me || person === me);
   return (
-    <span className="inline-flex items-baseline gap-1">
-      <span className={`font-semibold ${mine ? "text-stone-900" : "text-stone-800"}`}>{profile ?? person}</span>
-      {profile && <span className="text-[11px] text-stone-400">via {person}</span>}
+    <span>
+      <span className="font-medium text-zinc-950">{profile ?? person}</span>
+      {profile && <span className="text-zinc-500"> via {person}</span>}
     </span>
   );
 }
 
-const AVATAR_COLORS = ["bg-amber-200", "bg-sky-200", "bg-emerald-200", "bg-rose-200", "bg-violet-200", "bg-lime-200", "bg-orange-200"];
+const AVATAR_COLORS = [
+  "bg-amber-100 text-amber-900",
+  "bg-sky-100 text-sky-900",
+  "bg-emerald-100 text-emerald-900",
+  "bg-rose-100 text-rose-900",
+  "bg-violet-100 text-violet-900",
+  "bg-lime-100 text-lime-900",
+  "bg-orange-100 text-orange-900",
+];
 
-export function Avatar({ handle }: { handle: string }) {
+/** People get a round initial; agent profiles get a square chip mark. */
+export function Avatar({ handle, size = "md" }: { handle: string; size?: "sm" | "md" }) {
   const [person, profile] = handle.split("/");
   const name = profile ?? person ?? "?";
   let hash = 0;
   for (const c of handle) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
+  const box = size === "sm" ? "size-6 text-xs/4" : "size-8 text-sm/5";
   return (
     <span
-      className={`grid size-8 shrink-0 place-items-center text-[13px] font-semibold text-stone-700 ${
+      className={`grid shrink-0 place-items-center font-semibold outline-1 -outline-offset-1 outline-black/5 ${box} ${
         AVATAR_COLORS[hash % AVATAR_COLORS.length]
-      } ${profile ? "rounded-lg" : "rounded-full"}`}
+      } ${profile ? "rounded-md" : "rounded-full"}`}
       title={profile ? `${profile}, an agent acting for ${person}` : person}
       aria-hidden="true"
     >
-      {profile ? "⚙" : name.slice(0, 1).toUpperCase()}
+      {profile ? <CpuChipIcon className="size-4 fill-current opacity-70" /> : name.slice(0, 1).toUpperCase()}
     </span>
   );
 }
@@ -89,21 +99,25 @@ function inline(text: string, key: string): ReactNode[] {
     const k = `${key}-${index++}`;
     if (token.startsWith("`")) {
       out.push(
-        <code key={k} className="rounded bg-stone-100 px-1 py-0.5 font-mono text-[0.85em] text-stone-800">
+        <code key={k} className="rounded-sm bg-zinc-950/5 px-1 py-0.5 font-mono text-[0.875em] text-zinc-950">
           {token.slice(1, -1)}
         </code>,
       );
     } else if (token.startsWith("**")) {
-      out.push(<strong key={k}>{token.slice(2, -2)}</strong>);
+      out.push(
+        <strong key={k} className="font-semibold text-zinc-950">
+          {token.slice(2, -2)}
+        </strong>,
+      );
     } else if (token.startsWith("http")) {
       out.push(
-        <a key={k} href={token} target="_blank" rel="noreferrer" className="text-sky-700 underline decoration-sky-300 underline-offset-2">
+        <a key={k} href={token} target="_blank" rel="noreferrer" className="text-sky-700 underline decoration-sky-700/30 underline-offset-2 hover:decoration-sky-700">
           {token}
         </a>,
       );
     } else {
       out.push(
-        <span key={k} className="rounded bg-amber-100 px-1 font-medium text-amber-900">
+        <span key={k} className="rounded-sm bg-sky-50 px-0.5 font-medium text-sky-800">
           {token}
         </span>,
       );
@@ -117,10 +131,10 @@ function inline(text: string, key: string): ReactNode[] {
 export function Text({ text, clamp }: { text: string; clamp?: boolean }) {
   const parts = text.split(/(```[\s\S]*?```)/);
   return (
-    <div className={`text-[14px] leading-relaxed text-stone-800 ${clamp ? "line-clamp-3" : ""}`}>
+    <div className={`text-base/7 text-pretty break-words text-zinc-800 sm:text-sm/6 ${clamp ? "line-clamp-3" : ""}`}>
       {parts.map((part, i) =>
         i % 2 === 1 ? (
-          <pre key={i} className="my-2 overflow-x-auto rounded-md bg-stone-900 p-3 font-mono text-[12.5px] leading-snug text-stone-100">
+          <pre key={i} className="my-2 overflow-x-auto rounded-lg bg-zinc-950 p-3 font-mono text-sm/6 text-zinc-100 sm:text-xs/5">
             {part.replace(/^```[^\n]*\n?/, "").replace(/```$/, "")}
           </pre>
         ) : (
@@ -142,24 +156,26 @@ export function Text({ text, clamp }: { text: string; clamp?: boolean }) {
 // Labels and task state
 
 export const TASK_STYLES: Record<string, string> = {
-  waiting: "bg-stone-100 text-stone-600 ring-stone-200",
-  ready: "bg-sky-50 text-sky-700 ring-sky-200",
-  claimed: "bg-violet-50 text-violet-700 ring-violet-200",
-  blocked: "bg-amber-50 text-amber-800 ring-amber-200",
-  completed: "bg-emerald-50 text-emerald-700 ring-emerald-200",
-  failed: "bg-rose-50 text-rose-700 ring-rose-200",
-  canceled: "bg-stone-100 text-stone-500 ring-stone-200",
+  waiting: "bg-zinc-950/5 text-zinc-700 [--dot:var(--color-zinc-400)]",
+  ready: "bg-sky-50 text-sky-800 [--dot:var(--color-sky-500)]",
+  claimed: "bg-violet-50 text-violet-800 [--dot:var(--color-violet-500)]",
+  blocked: "bg-amber-50 text-amber-900 [--dot:var(--color-amber-500)]",
+  completed: "bg-emerald-50 text-emerald-800 [--dot:var(--color-emerald-500)]",
+  failed: "bg-rose-50 text-rose-800 [--dot:var(--color-rose-500)]",
+  canceled: "bg-zinc-950/5 text-zinc-500 [--dot:var(--color-zinc-400)]",
 };
+
+const TASK_NAMES: Record<string, string> = { claimed: "in progress" };
 
 export function TaskBadge({ state }: { state: string }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
-        TASK_STYLES[state] ?? TASK_STYLES.waiting
-      }`}
+      className={`inline-flex shrink-0 items-center rounded-full py-0.5 pr-2 pl-0.5 text-xs/5 font-medium ${TASK_STYLES[state] ?? TASK_STYLES.waiting}`}
     >
-      <span className="size-1.5 rounded-full bg-current opacity-70" />
-      {state}
+      <span className="grid size-5 place-items-center" aria-hidden="true">
+        <span className="size-1.5 rounded-full bg-(--dot)" />
+      </span>
+      {TASK_NAMES[state] ?? state}
     </span>
   );
 }
@@ -168,26 +184,26 @@ export function Labels({ labels }: { labels: Readonly<Record<string, string>> })
   const entries = Object.entries(labels).filter(([key]) => key !== "board.task");
   if (entries.length === 0) return null;
   return (
-    <span className="inline-flex flex-wrap gap-1">
+    <>
       {entries.map(([key, value]) => (
-        <span key={key} className="rounded-md bg-stone-100 px-1.5 py-0.5 font-mono text-[11px] text-stone-600">
+        <span key={key} className="rounded-md bg-zinc-950/5 px-1.5 py-0.5 font-mono text-xs/5 text-zinc-700">
           {key}
-          <span className="text-stone-400">=</span>
+          <span className="text-zinc-400">=</span>
           {value}
         </span>
       ))}
-    </span>
+    </>
   );
 }
 
-export function Chip({ children, tone = "stone" }: { children: ReactNode; tone?: "stone" | "amber" | "sky" | "violet" }) {
+export function Chip({ children, tone = "zinc" }: { children: ReactNode; tone?: "zinc" | "amber" | "sky" | "violet" }) {
   const tones = {
-    stone: "bg-stone-100 text-stone-600",
-    amber: "bg-amber-100 text-amber-800",
-    sky: "bg-sky-100 text-sky-800",
-    violet: "bg-violet-100 text-violet-800",
+    zinc: "bg-zinc-950/5 text-zinc-700",
+    amber: "bg-amber-50 text-amber-900",
+    sky: "bg-sky-50 text-sky-800",
+    violet: "bg-violet-50 text-violet-800",
   };
-  return <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${tones[tone]}`}>{children}</span>;
+  return <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-xs/5 font-medium ${tones[tone]}`}>{children}</span>;
 }
 
 /** One line of message text with markdown markers removed, for titles. */
