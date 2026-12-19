@@ -144,7 +144,8 @@ function emitPosted(ctx: M, actor: Actor, message: Message) {
 
 const post = mutation(
   {
-    description: "Start a thread in a channel; creates the channel on its first post.",
+    description:
+      "Start a NEW thread in a channel (creates the channel on its first post). To answer in an existing thread, use `reply` instead.",
     input: object({
       channel: string({ description: "Channel path, such as `dev` or `www/production`" }),
       text: string({ description: "GitHub-flavored Markdown, up to 10,000 characters. `@handle` mentions an actor." }),
@@ -317,7 +318,8 @@ const remove = mutation(
 
 const label = mutation(
   {
-    description: "Set or remove key=value labels on a message, optionally only if they are as you read them.",
+    description:
+      "Set or remove key=value labels on a message. For safe concurrent state changes, pass `ifEquals`/`ifUnset` (compare-and-set; fails with `label_conflict`). Message `revision` does not change with labels.",
     input: object({
       id: string(),
       set: record(string()).optional(),
