@@ -64,7 +64,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
             name="reply"
             placeholder="Reply in this thread"
             submitLabel="Reply"
-            onSubmit={async (text) => Boolean(await attempt(() => mutate(m.reply, { id, text }, schemas.write)))}
+            onSubmit={async (text, files) => Boolean(await attempt(() => mutate(m.reply, { id, text, files }, schemas.write)))}
           />
         </div>
       </Column>

@@ -11,6 +11,7 @@ import {
 import type { M } from "./common.js";
 import type { Actor } from "./identity.js";
 import { deliverMessage } from "./inbox.js";
+import { attachFiles } from "./files.js";
 import { isPrivate, loadAccess } from "./access.js";
 
 export type PostInput = {
@@ -20,6 +21,7 @@ export type PostInput = {
   text: string;
   labels?: Readonly<Record<string, string>>;
   blocks?: readonly unknown[];
+  files?: readonly string[];
   idempotencyKey?: string;
 };
 
@@ -54,6 +56,7 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
     input.idempotencyKey ?? null,
     now,
   );
+  if (input.files?.length) attachFiles(sql, actor, id, input.files);
   for (const [key, value] of labels) {
     sql.exec("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, key, value);
   }

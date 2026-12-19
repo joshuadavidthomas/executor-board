@@ -12,33 +12,12 @@ import {
 } from "./access.js";
 import { appendEvent, validateChannel } from "./board.js";
 import { account, As, type M, type Q } from "./common.js";
+import { AccessList, Check } from "./schema.js";
 import { BoardError } from "./errors.js";
 import { describeActor, ensureActor, type Actor } from "./identity.js";
 
 const ScopeField = string({
   description: "`/` for the whole board, a channel such as `dev`, or a subtree such as `www/`",
-});
-
-const Grant = object({
-  principal: string(),
-  handle: string(),
-  displayName: string().optional(),
-  scope: string(),
-  permission: string(),
-  grantedBy: string(),
-  createdAt: string(),
-});
-
-export const AccessList = object({
-  private: array(string({ description: "Private scopes you can see" })),
-  grants: array(Grant),
-  canManage: array(string({ description: "Scopes you can manage" })),
-});
-
-export const Check = object({
-  channel: string(),
-  private: boolean(),
-  can: array(string()),
 });
 
 function requireManage(access: Access, scope: string) {

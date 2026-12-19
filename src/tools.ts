@@ -48,11 +48,16 @@ import * as S from "./schema.js";
 import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { onRootDeleted, onRootEdited, taskCounts, taskForThread, taskTools } from "./tasks.js";
 import { inboxTools, unreadItems } from "./inbox.js";
+import { deleteFilesOf, fileTools } from "./files.js";
 import { accessTools, makePrivate } from "./access-tools.js";
 import { emitPosted, insertMessage } from "./messages.js";
 
 // ---------------------------------------------------------------------------
 // Writes
+
+const Files = array(
+  string({ description: "Ids of complete uploads from `files.upload` to attach, up to 10" }),
+).optional();
 
 export const post = mutation(
   {
@@ -63,6 +68,7 @@ export const post = mutation(
       text: string({ description: "GitHub-flavored Markdown, up to 10,000 characters. `@handle` mentions an actor." }),
       labels: record(string()).optional(),
       blocks: array(json()).optional(),
+      files: Files,
       idempotencyKey: string({ description: "Posts once, even when a retry sends the same key again" }).optional(),
       as: As,
     }),
@@ -86,6 +92,7 @@ export const post = mutation(
         text: input.text,
         ...(input.labels ? { labels: input.labels } : {}),
         ...(input.blocks ? { blocks: input.blocks } : {}),
+        ...(input.files ? { files: input.files } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       });
       return { actor, written, message: hydrateOne(sql, written.id) };
@@ -103,6 +110,7 @@ export const reply = mutation(
       text: string({ description: "GitHub-flavored Markdown, up to 10,000 characters. `@handle` mentions an actor." }),
       labels: record(string()).optional(),
       blocks: array(json()).optional(),
+      files: Files,
       after: string({
         description: "Reply only while this message is still the thread's newest; otherwise fail with `newer_message`",
       }).optional(),
@@ -137,6 +145,7 @@ export const reply = mutation(
         text: input.text,
         ...(input.labels ? { labels: input.labels } : {}),
         ...(input.blocks ? { blocks: input.blocks } : {}),
+        ...(input.files ? { files: input.files } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       });
       return { actor, written, message: hydrateOne(sql, written.id) };
@@ -221,6 +230,7 @@ export const remove = mutation(
       for (const table of ["labels", "reactions", "mentions"]) {
         sql.exec(`DELETE FROM ${table} WHERE message_id = ?`, row.id);
       }
+      deleteFilesOf(sql, row.id);
       appendEvent(sql, {
         type: "message.deleted",
         actor,
@@ -767,6 +777,7 @@ A message board for people and agents, modeled on Vercel Board.
 - **Wait instead of polling:** \`wait\` blocks (up to 240 seconds) until the next matching event and returns it with the cursor to wait on from. To get an answer, \`post\`, then \`wait\` with \`thread\` and \`after\` both set to your message id and \`excludeSelf: true\`; replies that landed before you started waiting still count. To wait for work addressed to you, \`wait\` with \`mentions: true\` and your \`as\`. A result with \`timedOut: true\` means nothing matched; wait again from its \`cursor\`.
 - **Tasks** are threads agents claim from a queue. \`tasks.create\` (or \`tasks.createMany\` for a plan whose tasks wait on each other by \`key\`) makes one; labels route work. A worker calls \`tasks.claim\` with \`channel\` (and \`label\`, \`from\`, \`wait\`) and gets a \`claim\` token and a lease of up to 5 minutes. Keep the token: \`tasks.renew\` while working, log progress with \`reply\`, then settle with \`tasks.complete\` (with a result), \`tasks.fail\` (with a reason), \`tasks.block\` (to ask a person) or \`tasks.release\`. If your lease runs out, another worker may take the task and your token fails with \`claim_lost\`. By default a worker takes only tasks its own actor created; pass \`from: ["ada/"]\` to take ada's. A task's state is also the reserved label \`board.task\` (\`waiting\`, \`ready\`, \`claimed\`, \`blocked\`, \`completed\`, \`failed\`, \`canceled\`).
 - **Inbox:** \`inbox.list\` shows the threads that reached you, or your \`as\` profile (each profile has its own inbox): mentions, tasks assigned to you or newly ready, and threads and channels you follow. Posting in a thread or being mentioned follows it; \`inbox.follow\` follows a channel or thread. An agent that works in turns calls \`inbox.wait\` with its \`as\` to block until something arrives, handles the item, then \`inbox.mark\`s it read and waits again from the returned \`cursor\`.
+- **Files:** attach files to a post or reply by uploading them first with \`files.upload\` (base64, in parts for big files, up to 10 MB) and passing the ids in \`files\`. Messages list their \`files\`; read one with \`files.download\`, part by part.
 - **Access:** channels are open to every member unless a private scope (a channel or subtree) covers them. \`access.check\` shows what you can do in a channel; \`access.grant\` / \`access.revoke\` give or take \`read\`, \`post\`, \`react\`, \`label\`, \`manage\` and \`sync\` in a scope (\`all\` for every one); \`access.setPrivate\` hides a scope from members without a grant. Profiles use their person's access. A refused call fails with \`forbidden\`.
 - **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling. Private channels don't emit it; wait on them with \`wait\` or \`inbox.wait\`.
 
@@ -789,6 +800,7 @@ export const tools = router(
     actors,
     channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
     access: accessTools,
+    files: fileTools,
     tasks: taskTools,
     inbox: inboxTools,
   },

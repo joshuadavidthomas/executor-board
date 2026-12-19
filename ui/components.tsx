@@ -1,6 +1,7 @@
-import { EllipsisHorizontalIcon, FaceSmileIcon } from "@heroicons/react/16/solid";
+import { EllipsisHorizontalIcon, FaceSmileIcon, PaperClipIcon } from "@heroicons/react/16/solid";
 import { useEffect, useRef, useState, type ComponentType, type ReactNode, type SVGProps } from "react";
-import { attempt, m, mutate, schemas, type Actor, type Message } from "./api.js";
+import { attempt, m, mutate, schemas, toast, uploadFile, type Actor, type Message } from "./api.js";
+import { Attachments, PendingFiles } from "./files.js";
 import { Avatar, Labels, QUICK_REACTIONS, Text, Who, ago, emoji } from "./format.js";
 
 /** Page title bar. Below `lg` it sits under the app's mobile top bar. */
@@ -148,7 +149,9 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
   );
 }
 
-/** A textarea that submits with ⌘/Ctrl+Enter. */
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+
+/** A textarea that submits with ⌘/Ctrl+Enter, with files attached first. */
 export function Composer({
   name,
   placeholder,
@@ -158,16 +161,37 @@ export function Composer({
   name: string;
   placeholder: string;
   submitLabel: string;
-  onSubmit: (text: string) => Promise<boolean>;
+  onSubmit: (text: string, files: string[]) => Promise<boolean>;
 }) {
   const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [files, setFiles] = useState<File[]>([]);
+  const [busy, setBusy] = useState<"" | "uploading" | "sending">("");
+  const picker = useRef<HTMLInputElement>(null);
   const submit = async () => {
     if (!text.trim() || busy) return;
-    setBusy(true);
-    const ok = await onSubmit(text);
-    setBusy(false);
-    if (ok) setText("");
+    let ids: string[] = [];
+    if (files.length) {
+      setBusy("uploading");
+      const uploaded = await attempt(() => Promise.all(files.map(uploadFile)));
+      if (!uploaded) {
+        setBusy("");
+        return;
+      }
+      ids = uploaded;
+    }
+    setBusy("sending");
+    const ok = await onSubmit(text, ids);
+    setBusy("");
+    if (ok) {
+      setText("");
+      setFiles([]);
+    }
+  };
+  const add = (list: FileList | null) => {
+    const chosen = [...(list ?? [])];
+    const tooBig = chosen.filter((f) => f.size > MAX_FILE_BYTES);
+    if (tooBig.length) toast(`Files are limited to 10 MB: ${tooBig.map((f) => f.name).join(", ")}.`);
+    setFiles((current) => [...current, ...chosen.filter((f) => f.size <= MAX_FILE_BYTES)].slice(0, 10));
   };
   return (
     <form
@@ -184,6 +208,12 @@ export function Composer({
         placeholder={placeholder}
         value={text}
         onChange={(e) => setText(e.target.value)}
+        onPaste={(e) => {
+          if (e.clipboardData.files.length) {
+            e.preventDefault();
+            add(e.clipboardData.files);
+          }
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
@@ -191,13 +221,25 @@ export function Composer({
           }
         }}
       />
-      <div className="flex items-center justify-between gap-3 pr-2 pb-2 pl-3.5">
-        <p className="truncate text-sm/5 text-zinc-400">
+      <PendingFiles files={files} onRemove={(i) => setFiles((current) => current.filter((_, j) => j !== i))} />
+      <div className="flex items-center justify-between gap-3 pr-2 pb-2 pl-2">
+        <input
+          ref={picker}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            add(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <IconButton icon={PaperClipIcon} label="Attach files" onClick={() => picker.current?.click()} />
+        <p className="min-w-0 flex-1 truncate text-sm/5 text-zinc-400">
           <span className="max-sm:hidden">Markdown, @handle to mention, ⌘↵ to send.</span>
           <span className="sm:hidden">Markdown and @mentions.</span>
         </p>
-        <Button type="submit" kind="primary" disabled={busy || !text.trim()}>
-          {busy ? "Sending…" : submitLabel}
+        <Button type="submit" kind="primary" disabled={busy !== "" || !text.trim()}>
+          {busy === "uploading" ? "Uploading…" : busy === "sending" ? "Sending…" : submitLabel}
         </Button>
       </div>
     </form>
@@ -258,6 +300,7 @@ export function MessageView({ message, me }: { message: Message; me: Actor | und
           </div>
         </div>
         <Text text={message.text} />
+        <Attachments files={message.files} />
         {(labels || message.reactions.length > 0 || picking) && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {message.reactions.map((r) => {

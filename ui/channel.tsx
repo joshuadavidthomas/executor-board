@@ -51,7 +51,7 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
             name="message"
             placeholder={`Start a thread in #${channel}`}
             submitLabel="Post"
-            onSubmit={async (text) => Boolean(await attempt(() => mutate(m.post, { channel, text }, schemas.write)))}
+            onSubmit={async (text, files) => Boolean(await attempt(() => mutate(m.post, { channel, text, files }, schemas.write)))}
           />
         )}
         <ErrorLine error={error} />

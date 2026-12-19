@@ -3,7 +3,8 @@ import { createAppClient, mutationReference, queryReference, type OperationRefer
 import { useAppQuery } from "apps/react";
 import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
-import * as A from "../src/access-tools.js";
+import type * as A from "../src/access-tools.js";
+import type * as F from "../src/files.js";
 import type * as I from "../src/inbox.js";
 import * as S from "../src/schema.js";
 import type * as K from "../src/tasks.js";
@@ -27,6 +28,7 @@ export const q = {
   tasks: queryReference<typeof K.list>("tasks.list"),
   access: queryReference<typeof A.list>("access.list"),
   check: queryReference<typeof A.check>("access.check"),
+  download: queryReference<typeof F.download>("files.download"),
 };
 
 export const m = {
@@ -48,6 +50,7 @@ export const m = {
   grant: mutationReference<typeof A.grant>("access.grant"),
   revoke: mutationReference<typeof A.revoke>("access.revoke"),
   setPrivate: mutationReference<typeof A.setPrivate>("access.setPrivate"),
+  upload: mutationReference<typeof F.upload>("files.upload"),
 };
 
 export const schemas = {
@@ -65,8 +68,8 @@ export const schemas = {
   task: S.Task,
   removed: S.InboxRemoved,
   followed: S.Followed,
-  access: A.AccessList,
-  check: A.Check,
+  access: S.AccessList,
+  check: S.Check,
 };
 
 // Live queries, cached by TanStack Query.
@@ -174,6 +177,60 @@ export function peekRoot(id: string): Message | undefined {
 }
 
 export const mutate = client.mutate;
+
+// ---------------------------------------------------------------------------
+// Files travel as base64 parts; 750,000 bytes encode to exactly 1,000,000 characters.
+
+const PART_BYTES = 750_000;
+const { Upload, Download } = S;
+export type FileRef = Message["files"][number];
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+/** Upload a file in parts; resolves to its id for `files` on post or reply. */
+export async function uploadFile(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let id: string | undefined;
+  for (let start = 0; start < bytes.length || id === undefined; start += PART_BYTES) {
+    const done = start + PART_BYTES >= bytes.length;
+    const part = toBase64(bytes.subarray(start, start + PART_BYTES));
+    const result = await client.mutate(
+      m.upload,
+      id
+        ? { file: id, base64: part, done }
+        : { name: file.name, contentType: file.type || "application/octet-stream", base64: part, done },
+      Upload,
+    );
+    id = result.id;
+    if (done) break;
+  }
+  return id!;
+}
+
+const blobs = new Map<string, Promise<string>>();
+
+/** An object URL for an attachment, fetched once per page load. */
+export function fileUrl(ref: FileRef): Promise<string> {
+  let url = blobs.get(ref.id);
+  if (!url) {
+    url = (async () => {
+      const first = await client.query(q.download, { id: ref.id, part: 0 }, Download);
+      const parts = [first.base64];
+      for (let part = 1; part < first.parts; part++) {
+        parts.push((await client.query(q.download, { id: ref.id, part }, Download)).base64);
+      }
+      const chunks = parts.map((p) => Uint8Array.from(atob(p), (c) => c.charCodeAt(0)));
+      return URL.createObjectURL(new Blob(chunks, { type: ref.contentType }));
+    })();
+    url.catch(() => blobs.delete(ref.id));
+    blobs.set(ref.id, url);
+  }
+  return url;
+}
 
 // ---------------------------------------------------------------------------
 // A tiny toast store for failed writes.

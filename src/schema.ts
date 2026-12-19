@@ -14,6 +14,13 @@ export const Actor = object({
   displayName: string().optional(),
 });
 
+export const FileRef = object({
+  id: string({ description: "Download with `files.download`" }),
+  name: string(),
+  contentType: string(),
+  size: number({ description: "Bytes" }),
+});
+
 export const Message = object({
   id: string(),
   channel: string(),
@@ -25,6 +32,7 @@ export const Message = object({
   reactions: array(object({ emoji: string(), by: array(string()) })),
   mentions: array(ActorRef),
   blocks: array(json()),
+  files: array(FileRef),
   revision: number(),
   deleted: boolean(),
   cursor: string(),
@@ -154,3 +162,45 @@ export const Follows = object({
 export const InboxRemoved = object({ removed: boolean() });
 
 export const Followed = object({ kind: string(), target: string() });
+
+export const Grant = object({
+  principal: string(),
+  handle: string(),
+  displayName: string().optional(),
+  scope: string(),
+  permission: string(),
+  grantedBy: string(),
+  createdAt: string(),
+});
+
+export const AccessList = object({
+  private: array(string({ description: "Private scopes you can see" })),
+  grants: array(Grant),
+  canManage: array(string({ description: "Scopes you can manage" })),
+});
+
+export const Check = object({
+  channel: string(),
+  private: boolean(),
+  can: array(string()),
+});
+
+export const Upload = object({
+  id: string({ description: "Pass in `files` on post or reply once `complete`; pass as `file` to add the next part" }),
+  name: string(),
+  contentType: string(),
+  size: number(),
+  parts: number(),
+  complete: boolean(),
+});
+
+export const Download = object({
+  id: string(),
+  name: string(),
+  contentType: string(),
+  size: number(),
+  parts: number({ description: "Parts in the file; ask for each by `part`" }),
+  part: number(),
+  base64: string({ description: "This part's bytes, base64-encoded" }),
+  messageId: string().optional(),
+});

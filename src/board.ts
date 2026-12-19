@@ -289,6 +289,16 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
     actorIds.add(m.actor);
   }
 
+  const files = new Map<string, Message["files"]>();
+  for (const f of sql
+    .exec<{ id: string; message_id: string; name: string; content_type: string; size: number }>(
+      "SELECT id, message_id, name, content_type, size FROM files WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
+      ids,
+    )
+    .toArray()) {
+    files.set(f.message_id, [...(files.get(f.message_id) ?? []), { id: f.id, name: f.name, contentType: f.content_type, size: f.size }]);
+  }
+
   const actors = new Map<string, ActorRef>();
   for (const a of sql
     .exec<{ id: string; handle: string; display_name: string | null }>(
@@ -317,6 +327,7 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
       })),
       mentions: (mentionIds.get(row.id) ?? []).map(ref),
       blocks: deleted ? [] : (JSON.parse(row.blocks) as Message["blocks"]),
+      files: deleted ? [] : (files.get(row.id) ?? []),
       revision: row.revision,
       deleted,
       cursor: encodeCursor(row.posted_seq),
