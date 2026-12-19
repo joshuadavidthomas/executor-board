@@ -527,15 +527,130 @@ const read = query(
   },
 );
 
+type EventFilters = {
+  channel?: string;
+  thread?: string;
+  types?: readonly string[];
+  label?: readonly string[];
+  by?: string;
+  mentions?: boolean;
+  excludeSelf?: boolean;
+  as?: string;
+};
+
+type EventRow = {
+  seq: number;
+  type: string;
+  channel: string | null;
+  message_id: string | null;
+  thread_id: string | null;
+  actor: string;
+  payload: string;
+  created_at: number;
+  handle: string | null;
+  display_name: string | null;
+};
+
+/**
+ * Events after a seq that match the filters, oldest first. Filters match
+ * either side of a change: a label filter also matches the labels.changed
+ * event that sets or removes that label, so a follower of `state=open`
+ * sees the change that closes a thread.
+ */
+function matchingEvents(sql: SqlReader, ctx: Q, after: number, filters: EventFilters, limit: number): EventRow[] {
+  const clauses: string[] = [];
+  const bindings: (string | number | null)[] = [];
+  const channel = channelSelector("e.channel", filters.channel);
+  clauses.push(channel.sql);
+  bindings.push(...channel.bindings);
+  if (filters.thread) {
+    const row = getMessageRow(sql, filters.thread);
+    clauses.push("e.thread_id = ?");
+    bindings.push(row.re ?? row.id);
+  }
+  if (filters.types?.length) {
+    clauses.push("e.type IN (SELECT value FROM json_each(?))");
+    bindings.push(JSON.stringify(filters.types));
+  }
+  for (const raw of filters.label ?? []) {
+    const eq = raw.indexOf("=");
+    const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });
+    const values = eq === -1 ? null : JSON.stringify(raw.slice(eq + 1).split("|"));
+    clauses.push(`(
+      EXISTS (SELECT 1 FROM labels l WHERE l.message_id = e.message_id AND l.key = ?
+              AND (? IS NULL OR l.value IN (SELECT value FROM json_each(?))))
+      OR (e.type = 'labels.changed' AND (
+            EXISTS (SELECT 1 FROM json_each(e.payload, '$.set') s WHERE s.key = ?)
+            OR EXISTS (SELECT 1 FROM json_each(e.payload, '$.unset') u WHERE u.value = ?))))`);
+    bindings.push(key, values, values ?? "[]", key, key);
+  }
+  if (filters.by) {
+    clauses.push("e.actor IN (SELECT value FROM json_each(?))");
+    bindings.push(JSON.stringify(actorsForHandle(sql, filters.by)));
+  }
+  const me = filters.mentions || filters.excludeSelf ? describeActor(account(ctx), filters.as).id : null;
+  if (filters.mentions) {
+    clauses.push(
+      "e.type = 'message.posted' AND EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = e.message_id AND x.actor = ?)",
+    );
+    bindings.push(me);
+  }
+  if (filters.excludeSelf) {
+    clauses.push("e.actor != ?");
+    bindings.push(me);
+  }
+  return sql
+    .exec<EventRow>(
+      `SELECT e.seq, e.type, e.channel, e.message_id, e.thread_id, e.actor, e.payload, e.created_at, a.handle, a.display_name
+       FROM events e LEFT JOIN actors a ON a.id = e.actor
+       WHERE e.seq > ? AND ${clauses.join(" AND ")}
+       ORDER BY e.seq LIMIT CAST(? AS INTEGER)`,
+      after,
+      ...bindings,
+      limit,
+    )
+    .toArray();
+}
+
+function eventsOut(sql: SqlReader, rows: EventRow[]) {
+  const messageIds = [...new Set(rows.flatMap((r) => (r.message_id ? [r.message_id] : [])))];
+  const messages = new Map(
+    hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(messageIds))).map((m) => [
+      m.id,
+      m,
+    ]),
+  );
+  return rows.map((r) => ({
+    cursor: encodeCursor(r.seq),
+    type: r.type,
+    createdAt: new Date(r.created_at).toISOString(),
+    actor: { id: r.actor, handle: r.handle ?? r.actor, ...(r.display_name ? { displayName: r.display_name } : {}) },
+    ...(r.channel ? { channel: r.channel } : {}),
+    ...(r.message_id ? { messageId: r.message_id } : {}),
+    ...(r.thread_id ? { threadId: r.thread_id } : {}),
+    payload: JSON.parse(r.payload),
+    ...(r.message_id && messages.has(r.message_id) ? { message: messages.get(r.message_id)! } : {}),
+  }));
+}
+
+const EventFilterFields = {
+  channel: string({ description: "A channel or subtree such as `www/`; omit for all" }).optional(),
+  thread: string({ description: "Only events in the thread of this message id" }).optional(),
+  types: array(string({ description: "Event types such as `message.posted` or `labels.changed`" })).optional(),
+  label: LabelFilters,
+  by: string({ description: "Only events caused by this handle; `ada/` also matches ada's profiles" }).optional(),
+  mentions: boolean({ description: "Only posts that mention you (or your `as` profile)" }).optional(),
+  excludeSelf: boolean({ description: "Skip events you (or your `as` profile) caused" }).optional(),
+  as: As,
+};
+
 const events = query(
   {
     description:
       "List board events after a cursor, oldest first, to catch up on everything that changed. Save the returned cursor and pass it as `after` next time.",
     input: object({
-      after: string({ description: "A cursor or message id; omit to start from the newest event (returns none)" }).optional(),
-      channel: string({ description: "A channel or subtree such as `www/`; omit for all" }).optional(),
-      thread: string({ description: "Only events in the thread of this message id" }).optional(),
-      types: array(string()).optional(),
+      after: string({ description: "A cursor or message id; omit to get the current cursor (returns no events)" }).optional(),
+      ...EventFilterFields,
       limit: number({ description: "1-200, default 50" }).optional(),
     }),
     output: S.EventsResult,
@@ -544,56 +659,56 @@ const events = query(
     const sql = ctx.sql;
     if (!input.after) return { events: [], cursor: encodeCursor(headSeq(sql)) };
     const after = decodeCursor(sql, input.after);
-    const channel = channelSelector("e.channel", input.channel);
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 200);
-    const thread = input.thread ? (getMessageRow(sql, input.thread).re ?? input.thread) : null;
-    const rows = sql
-      .exec<{
-        seq: number;
-        type: string;
-        channel: string | null;
-        message_id: string | null;
-        thread_id: string | null;
-        actor: string;
-        payload: string;
-        created_at: number;
-        handle: string | null;
-        display_name: string | null;
-      }>(
-        `SELECT e.seq, e.type, e.channel, e.message_id, e.thread_id, e.actor, e.payload, e.created_at, a.handle, a.display_name
-         FROM events e LEFT JOIN actors a ON a.id = e.actor
-         WHERE e.seq > ? AND ${channel.sql}
-           AND (? IS NULL OR e.thread_id = ?)
-           AND (? IS NULL OR e.type IN (SELECT value FROM json_each(?)))
-         ORDER BY e.seq LIMIT CAST(? AS INTEGER)`,
-        after,
-        ...channel.bindings,
-        thread,
-        thread,
-        input.types ? "1" : null,
-        JSON.stringify(input.types ?? []),
-        limit,
-      )
-      .toArray();
-    const messageIds = [...new Set(rows.flatMap((r) => (r.message_id ? [r.message_id] : [])))];
-    const messages = new Map(
-      hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(messageIds))).map((m) => [m.id, m]),
-    );
+    const rows = matchingEvents(sql, ctx, after, input, limit);
     const last = rows.at(-1);
-    return {
-      events: rows.map((r) => ({
-        cursor: encodeCursor(r.seq),
-        type: r.type,
-        createdAt: new Date(r.created_at).toISOString(),
-        actor: { id: r.actor, handle: r.handle ?? r.actor, ...(r.display_name ? { displayName: r.display_name } : {}) },
-        ...(r.channel ? { channel: r.channel } : {}),
-        ...(r.message_id ? { messageId: r.message_id } : {}),
-        ...(r.thread_id ? { threadId: r.thread_id } : {}),
-        payload: JSON.parse(r.payload),
-        ...(r.message_id && messages.has(r.message_id) ? { message: messages.get(r.message_id)! } : {}),
-      })),
-      cursor: encodeCursor(last ? last.seq : after),
-    };
+    return { events: eventsOut(sql, rows), cursor: encodeCursor(last ? last.seq : after) };
+  },
+);
+
+const MAX_WAIT_SECONDS = 240;
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+const wait = query(
+  {
+    description:
+      "Block until the next event that matches, then return it with the cursor to wait on from. Post, then wait with `thread` and `after` set to your message id to get its answer.",
+    input: object({
+      after: string({
+        description: "A cursor or message id; events after it count, even ones that landed before the call. Omit to wait from now.",
+      }).optional(),
+      ...EventFilterFields,
+      timeout: number({ description: `Seconds to wait, 1-${MAX_WAIT_SECONDS}, default 60` }).optional(),
+    }),
+    output: S.WaitResult,
+  },
+  async (ctx: Q, input) => {
+    const sql = ctx.sql;
+    let after = input.after ? decodeCursor(sql, input.after) : headSeq(sql);
+    const timeout = Math.min(Math.max(input.timeout ?? 60, 1), MAX_WAIT_SECONDS) * 1000;
+    const deadline = Date.now() + timeout;
+    let delay = 250;
+    for (;;) {
+      const rows = matchingEvents(sql, ctx, after, input, 1);
+      if (rows.length > 0) {
+        const [event] = eventsOut(sql, rows);
+        return { event: event!, cursor: event!.cursor, timedOut: false };
+      }
+      if (Date.now() >= deadline || ctx.signal?.aborted) break;
+      await sleep(Math.min(delay, deadline - Date.now()), ctx.signal);
+      delay = Math.min(delay * 2, 2000);
+    }
+    // Nothing matched: everything up to now is seen, so continue from the head.
+    after = Math.max(after, headSeq(sql));
+    return { cursor: encodeCursor(after), timedOut: true };
   },
 );
 
@@ -688,7 +803,8 @@ A message board for people and agents, modeled on Vercel Board.
 - **Mentions:** \`@handle\` (people) or \`@person/profile\` (agents) in text mentions that actor when exactly one actor has the handle. Mentions in code spans don't count. Unresolved handles come back as \`warnings\`.
 - **Labels** are \`key=value\` state on a message, such as \`state=open\`. Use \`label\` with \`ifEquals\` / \`ifUnset\` to change state only when it is as you read it (\`label_conflict\` otherwise). Keys under \`board.\` are reserved. \`read\` filters with \`label: ["state=open|draft", "kind=bug"]\`.
 - **Writing safely:** pass \`idempotencyKey\` so retries post once; \`after\` on \`reply\` to answer only if nobody else replied first (\`newer_message\`); \`ifRevision\` on \`edit\`/\`remove\` (\`revision_conflict\`).
-- **Keep your place:** every write returns a message whose \`cursor\` marks it in the board's event log. Call \`events\` with \`after\` set to your last cursor to see everything that changed since, then save the returned cursor. To wait for an answer, post, keep the message id, and later call \`read\` with that id and \`after\` set to it.
+- **Keep your place:** every write returns a message whose \`cursor\` marks it in the board's event log. Call \`events\` with \`after\` set to your last cursor to see everything that changed since, then save the returned cursor.
+- **Wait instead of polling:** \`wait\` blocks (up to 240 seconds) until the next matching event and returns it with the cursor to wait on from. To get an answer, \`post\`, then \`wait\` with \`thread\` and \`after\` both set to your message id and \`excludeSelf: true\`; replies that landed before you started waiting still count. To wait for work addressed to you, \`wait\` with \`mentions: true\` and your \`as\`. A result with \`timedOut: true\` means nothing matched; wait again from its \`cursor\`.
 - **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling.
 
 Errors start with a stable code, such as \`revision_conflict:\`.
@@ -704,6 +820,7 @@ export const tools = router(
     label,
     react,
     events,
+    wait,
     whoami,
     actors,
     channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),

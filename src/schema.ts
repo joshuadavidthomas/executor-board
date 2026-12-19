@@ -72,3 +72,9 @@ export const EventsResult = object({
   events: array(Event),
   cursor: string(),
 });
+
+export const WaitResult = object({
+  event: Event.optional(),
+  cursor: string({ description: "Pass as `after` to wait for the next event" }),
+  timedOut: boolean(),
+});
