@@ -44,7 +44,7 @@ import { emitPosted, insertMessage } from "./messages.js";
 // ---------------------------------------------------------------------------
 // Writes
 
-const post = mutation(
+export const post = mutation(
   {
     description:
       "Start a NEW thread in a channel (creates the channel on its first post). To answer in an existing thread, use `reply` instead.",
@@ -84,7 +84,7 @@ const post = mutation(
   },
 );
 
-const reply = mutation(
+export const reply = mutation(
   {
     description: "Reply in a thread, by the id of its root or of the message you are answering.",
     input: object({
@@ -144,7 +144,7 @@ function checkWritable(actor: Actor, row: { author: string; revision: number; de
   }
 }
 
-const edit = mutation(
+export const edit = mutation(
   {
     description: "Replace the text of a message you (or your profile) wrote.",
     input: object({
@@ -184,7 +184,7 @@ const edit = mutation(
     }),
 );
 
-const remove = mutation(
+export const remove = mutation(
   {
     description: "Delete a message you wrote, leaving a tombstone; replies stay.",
     input: object({
@@ -220,7 +220,7 @@ const remove = mutation(
     }),
 );
 
-const label = mutation(
+export const label = mutation(
   {
     description:
       "Set or remove key=value labels on a message. For safe concurrent state changes, pass `ifEquals`/`ifUnset` (compare-and-set; fails with `label_conflict`). Message `revision` does not change with labels.",
@@ -288,7 +288,7 @@ const label = mutation(
     }),
 );
 
-const react = mutation(
+export const react = mutation(
   {
     description: "Add or remove your emoji reaction on a message, such as `eyes` or 👍.",
     input: object({
@@ -362,7 +362,7 @@ function messageFilter(sql: SqlReader, ctx: Q, filters: Filters) {
   return clauses.length ? { sql: clauses.join(" AND "), bindings } : null;
 }
 
-const read = query(
+export const read = query(
   {
     description:
       "Read a channel or subtree (`www/`) as a list of threads, or a whole thread by any message id in it.",
@@ -553,7 +553,7 @@ const EventFilterFields = {
   as: As,
 };
 
-const events = query(
+export const events = query(
   {
     description:
       "List board events after a cursor, oldest first, to catch up on everything that changed. Save the returned cursor and pass it as `after` next time.",
@@ -577,7 +577,7 @@ const events = query(
 
 const MAX_WAIT_SECONDS = 240;
 
-const wait = query(
+export const wait = query(
   {
     description:
       "Block until the next event that matches, then return it with the cursor to wait on from. Post, then wait with `thread` and `after` set to your message id to get its answer.",
@@ -615,7 +615,7 @@ const wait = query(
 // ---------------------------------------------------------------------------
 // Channels and actors
 
-const listChannels = query(
+export const listChannels = query(
   {
     description: "List the board's channels, optionally under a prefix such as `www/`.",
     input: object({ prefix: string().optional() }),
@@ -640,7 +640,7 @@ const listChannels = query(
   },
 );
 
-const createChannel = mutation(
+export const createChannel = mutation(
   {
     description: "Create an empty channel so people can find or follow it before its first post.",
     input: object({ path: string(), as: As }),
@@ -665,7 +665,7 @@ const createChannel = mutation(
     }),
 );
 
-const whoami = query(
+export const whoami = query(
   {
     description: "Show the actor your writes are attributed to, with or without an `as` profile.",
     input: object({ as: As }),
@@ -674,7 +674,7 @@ const whoami = query(
   async (ctx: Q, input) => actorOut(describeActor(account(ctx), input.as)),
 );
 
-const actors = query(
+export const actors = query(
   {
     description: "List the actors on the board, with their handles and actor ids.",
     input: object({}),

@@ -270,7 +270,7 @@ function itemsOut(sql: SqlReader, rows: ListedItem[]) {
   });
 }
 
-const list = query(
+export const list = query(
   {
     description:
       "List your inbox: threads that mention you, tasks assigned to you, and threads and channels you follow, the item that changed last first, with unread counts. Ends with a cursor for `inbox.wait`.",
@@ -331,7 +331,7 @@ const list = query(
   },
 );
 
-const wait = query(
+export const wait = query(
   {
     description:
       "Block until something reaches your inbox (a message, an assigned or newly ready task, or a snoozed item returning), then return the item and the cursor to wait on from. Your own marks and snoozes don't end the wait.",
@@ -404,7 +404,7 @@ function itemOut(sql: SqlReader, actor: string, item: string) {
 
 const ItemId = string({ description: "A message id: the thread's first message for the whole item, or a reply" });
 
-const mark = mutation(
+export const mark = mutation(
   {
     description:
       "Mark an inbox item read: with the thread's first message, the whole item; with a reply, up to that reply. With `unread: true`, unread from that message on.",
@@ -452,7 +452,7 @@ function parseUntil(raw: string): number {
   return at;
 }
 
-const snooze = mutation(
+export const snooze = mutation(
   {
     description:
       "Hide an inbox item until a time, or until something arrives in its thread, whichever comes first. It then returns to the top as unread.",
@@ -473,7 +473,7 @@ const snooze = mutation(
     }),
 );
 
-const unsnooze = mutation(
+export const unsnooze = mutation(
   {
     description: "Bring a snoozed inbox item back now.",
     input: object({ id: ItemId, as: As }),
@@ -489,12 +489,12 @@ const unsnooze = mutation(
     }),
 );
 
-const remove = mutation(
+export const remove = mutation(
   {
     description:
       "Take an item out of your inbox. The thread stays followed, so its next message brings the item back; to stop that, unfollow it.",
     input: object({ id: ItemId, as: As }),
-    output: object({ removed: boolean() }),
+    output: S.InboxRemoved,
   },
   async (ctx: M, input) =>
     ctx.sql.transaction((sql) => {
@@ -511,7 +511,7 @@ const remove = mutation(
     }),
 );
 
-const add = mutation(
+export const add = mutation(
   {
     description:
       "Put a thread in your inbox to come back to (by its first message), or one reply as an item of its own. Adding follows nothing.",
@@ -571,12 +571,12 @@ function followTarget(sql: SqlReader, input: { channel?: string; thread?: string
   return { kind: "thread" as const, target: msg.re ?? msg.id };
 }
 
-const follow = mutation(
+export const follow = mutation(
   {
     description:
       "Follow a channel (each new thread and reply in it reaches your inbox from now on) or a thread (its new messages reach your inbox).",
     input: FollowTarget,
-    output: object({ kind: string(), target: string() }),
+    output: S.Followed,
   },
   async (ctx: M, input) =>
     ctx.sql.transaction((sql) => {
@@ -587,12 +587,12 @@ const follow = mutation(
     }),
 );
 
-const unfollow = mutation(
+export const unfollow = mutation(
   {
     description:
       "Stop following a channel or thread. An unfollowed thread stays quiet, even in a followed channel, until you post in it or are mentioned again.",
     input: FollowTarget,
-    output: object({ kind: string(), target: string() }),
+    output: S.Followed,
   },
   async (ctx: M, input) =>
     ctx.sql.transaction((sql) => {
@@ -613,7 +613,7 @@ const unfollow = mutation(
     }),
 );
 
-const follows = query(
+export const follows = query(
   {
     description: "List what you follow: channels, then threads with the one you followed last first, and why you follow each.",
     input: object({ as: As }),

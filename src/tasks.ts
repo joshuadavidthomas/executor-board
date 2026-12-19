@@ -376,7 +376,7 @@ const For = string({
   description: "Keep the task for one of your profiles, such as `deployer`; only that profile can claim it",
 }).optional();
 
-const create = mutation(
+export const create = mutation(
   {
     description:
       "Create a task agents can claim: a new thread in `channel` with `text`, or make the existing thread `id` a task.",
@@ -428,7 +428,7 @@ const create = mutation(
   },
 );
 
-const createMany = mutation(
+export const createMany = mutation(
   {
     description:
       "Create a plan of tasks in one channel, where later tasks can wait for earlier ones by `key`. With `idempotencyKey`, running the same plan again creates nothing.",
@@ -510,7 +510,7 @@ const createMany = mutation(
   },
 );
 
-const list = query(
+export const list = query(
   {
     description: "List tasks, oldest first (the order a queue works them in). Defaults to open tasks.",
     input: object({
@@ -591,7 +591,7 @@ function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
   return { task: taskOut(sql, next), claim, leaseUntil: new Date(leaseUntil).toISOString() };
 }
 
-const claim = mutation(
+export const claim = mutation(
   {
     description:
       "Claim a task to work on: one task by `id`, or the oldest ready task in `channel` (or a subtree like `work/`) with every `label`. Returns a `claim` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release.",
@@ -697,7 +697,7 @@ function asOwner(ctx: M, input: { id: string; as?: string }, work: (sql: SqlRead
   });
 }
 
-const renew = mutation(
+export const renew = mutation(
   {
     description: "Extend your claim's lease from now, while you keep working.",
     input: object({ id: TaskId, claim: ClaimToken, lease: number().optional(), as: As }),
@@ -709,7 +709,7 @@ const renew = mutation(
     ),
 );
 
-const release = mutation(
+export const release = mutation(
   {
     description: "Give a task you claimed back to the queue, unfinished.",
     input: object({ id: TaskId, claim: ClaimToken, as: As }),
@@ -721,7 +721,7 @@ const release = mutation(
     ),
 );
 
-const complete = mutation(
+export const complete = mutation(
   {
     description: "Finish a task you claimed, with its result. Tasks that waited only for it become ready.",
     input: object({ id: TaskId, claim: ClaimToken, result: string().optional(), as: As }),
@@ -742,7 +742,7 @@ const complete = mutation(
     }),
 );
 
-const fail = mutation(
+export const fail = mutation(
   {
     description: "Give up on a task you claimed, with the reason. Its owner can reopen it.",
     input: object({ id: TaskId, claim: ClaimToken, reason: string(), as: As }),
@@ -756,7 +756,7 @@ const fail = mutation(
     ),
 );
 
-const block = mutation(
+export const block = mutation(
   {
     description:
       "Hold a task for a person, such as for approval or input. A worker blocks with its `claim` (which ends the claim); the owner can block an unclaimed task.",
@@ -793,7 +793,7 @@ const block = mutation(
 /** Back to ready, or waiting while a prerequisite hasn't completed. */
 const resumeState = (sql: SqlReader, task: TaskRow) => (incompleteNeeds(sql, task.id) > 0 ? "waiting" : "ready");
 
-const unblock = mutation(
+export const unblock = mutation(
   {
     description: "Lift a hold on a task you own, returning it to the queue. A reply alone doesn't unblock.",
     input: object({ id: TaskId, as: As }),
@@ -806,7 +806,7 @@ const unblock = mutation(
     }),
 );
 
-const reopen = mutation(
+export const reopen = mutation(
   {
     description: "Make a failed or canceled task you own ready to claim again.",
     input: object({ id: TaskId, as: As }),
@@ -821,7 +821,7 @@ const reopen = mutation(
     }),
 );
 
-const cancel = mutation(
+export const cancel = mutation(
   {
     description: "Call off a task you own, with the reason. Ends any claim on it.",
     input: object({ id: TaskId, reason: string(), as: As }),
@@ -836,7 +836,7 @@ const cancel = mutation(
     }),
 );
 
-const assign = mutation(
+export const assign = mutation(
   {
     description: "Keep a task you own for one of your profiles (`to`), or return it to anyone who can claim it (`pool: true`).",
     input: object({
@@ -858,7 +858,7 @@ const assign = mutation(
     }),
 );
 
-const needs = mutation(
+export const needs = mutation(
   {
     description: "Replace what a task you own waits for. Pass an empty list to remove every prerequisite.",
     input: object({ id: TaskId, needs: array(string({ description: "A task id that must complete first" })), as: As }),

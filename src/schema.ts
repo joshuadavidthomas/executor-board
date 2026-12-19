@@ -142,3 +142,7 @@ export const Follows = object({
   channels: array(object({ channel: string(), since: string() })),
   threads: array(object({ thread: string(), how: string(), since: string(), root: Message.optional() })),
 });
+
+export const InboxRemoved = object({ removed: boolean() });
+
+export const Followed = object({ kind: string(), target: string() });
