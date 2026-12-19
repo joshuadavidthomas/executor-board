@@ -1,5 +1,5 @@
 import { boolean, mutation, number, object, query, router, string, type SqlReader } from "apps";
-import { getMessageRow, hydrate, messageRows, validateChannel, validateLabelKey, type Message } from "./board.js";
+import { getMessageRow, hydrate, labelFilterSql, messageRows, validateChannel, type Message } from "./board.js";
 import { account, As, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
 import { BoardError } from "./errors.js";
@@ -11,14 +11,36 @@ const MAX_WAIT_SECONDS = 240;
 // ---------------------------------------------------------------------------
 // Cursors for an inbox's own change log, separate from the board's event log.
 
-const encodeInboxCursor = (seq: number) => `ix_${seq.toString(36)}`;
+// A cursor holds the last change seen, and how far snoozes running out have
+// been seen: up to a time, and among items whose snooze ran out at exactly
+// that time, up to an item id. A snooze running out writes no change (it
+// happens with time, not with a write), so `inbox.wait` finds those by time.
 
-function decodeInboxCursor(cursor: string): number {
-  const seq = cursor.startsWith("ix_") ? parseInt(cursor.slice(3), 36) : NaN;
-  if (!Number.isSafeInteger(seq) || seq < 0) {
+type InboxCursor = { seq: number; snoozeAt: number; snoozeItem: string };
+
+const encodeInboxCursor = (c: InboxCursor) =>
+  `ix_${c.seq.toString(36)}.${c.snoozeAt.toString(36)}${c.snoozeItem ? `.${c.snoozeItem}` : ""}`;
+
+function decodeInboxCursor(cursor: string, now: number): InboxCursor {
+  const [seqPart, atPart, ...item] = (cursor.startsWith("ix_") ? cursor.slice(3) : "").split(".");
+  const seq = seqPart ? parseInt(seqPart, 36) : NaN;
+  // Cursors from before snooze times were kept count snoozes from now.
+  const snoozeAt = atPart === undefined ? now : parseInt(atPart, 36);
+  if (!Number.isSafeInteger(seq) || seq < 0 || !Number.isSafeInteger(snoozeAt) || snoozeAt < 0) {
     throw new BoardError("invalid_cursor", `Not an inbox cursor: "${cursor}". Inbox cursors start with ix_.`);
   }
-  return seq;
+  return { seq, snoozeAt, snoozeItem: item.join(".") };
+}
+
+/** Fail with `cursor_expired` when changes after the cursor were pruned. */
+function requireRetained(sql: SqlReader, actor: string, seq: number) {
+  const floor = sql.exec<{ seq: number }>("SELECT seq FROM inbox_floors WHERE actor = ?", actor).toArray()[0];
+  if (floor && seq < floor.seq) {
+    throw new BoardError(
+      "cursor_expired",
+      "That inbox cursor is older than the 30 days of changes the board keeps. Call inbox.list again and wait from its cursor.",
+    );
+  }
 }
 
 function inboxHead(sql: SqlReader, actor: string): number {
@@ -165,8 +187,10 @@ export function deliverMessage(
   for (const actor of f.thread) add(actor, "thread");
   for (const actor of f.channel) add(actor, "channel");
   for (const actor of message.mentioned) {
+    // Mentions in a channel the actor can't read don't arrive, and don't follow.
+    if (actor === message.author || !can(loadAccess(sql, actor), message.channel, "read")) continue;
     add(actor, "mention");
-    if (actor !== message.author) followRow(sql, actor, "thread", message.thread, "mentioned");
+    followRow(sql, actor, "thread", message.thread, "mentioned");
   }
   for (const [actor, why] of reasons) {
     upsertItem(sql, actor, {
@@ -179,9 +203,13 @@ export function deliverMessage(
     });
   }
   followRow(sql, message.author, "thread", message.thread, "posted");
+  // Replying reads your item up to your reply, including a snooze that ran out.
   sql.exec(
-    "UPDATE inbox_items SET read_upto_seq = MAX(read_upto_seq, ?), unread_task = NULL WHERE actor = ? AND item = ?",
+    `UPDATE inbox_items SET read_upto_seq = MAX(read_upto_seq, ?), unread_task = NULL,
+       snoozed_until = CASE WHEN snoozed_until <= ? THEN NULL ELSE snoozed_until END
+     WHERE actor = ? AND item = ?`,
     message.seq,
+    Date.now(),
     message.author,
     message.thread,
   );
@@ -222,6 +250,7 @@ function listItems(
   where: string[],
   bindings: (string | number | null)[],
   limit: number,
+  order = "eff_sort DESC, item DESC",
 ): ListedItem[] {
   const now = Date.now();
   // Items from channels the actor can no longer read stay hidden.
@@ -233,13 +262,16 @@ function listItems(
            CASE WHEN i.snoozed_until IS NOT NULL AND i.snoozed_until <= ? THEN MAX(i.sort_at, i.snoozed_until) ELSE i.sort_at END AS eff_sort,
            (SELECT COUNT(*) FROM (
               SELECT 1 FROM messages m
-              WHERE (m.id = i.thread OR m.re = i.thread) AND m.posted_seq >= i.arrived_from_seq
+              -- An added reply, or a thread only added (followed by nothing), counts its own message alone.
+              WHERE (CASE WHEN i.item != i.thread OR NOT EXISTS (SELECT 1 FROM json_each(i.reasons) r WHERE r.value != 'added')
+                          THEN m.id = i.item ELSE (m.id = i.thread OR m.re = i.thread) END)
+                AND m.posted_seq >= i.arrived_from_seq
                 AND m.posted_seq > i.read_upto_seq AND m.author != i.actor AND m.deleted_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM follows x WHERE x.actor = i.actor AND x.kind = 'thread' AND x.target = i.thread AND x.muted = 1)
               LIMIT 1000)) AS unread_count
          FROM inbox_items i WHERE i.actor = ? AND ${readable.sql})
        SELECT * FROM items ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-       ORDER BY eff_sort DESC, item DESC LIMIT CAST(? AS INTEGER)`,
+       ORDER BY ${order} LIMIT CAST(? AS INTEGER)`,
       now,
       actor,
       ...readable.bindings,
@@ -319,26 +351,30 @@ export const list = query(
       bindings.push(now);
     }
     for (const raw of input.label ?? []) {
-      const eq = raw.indexOf("=");
-      const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });
-      where.push(
-        "EXISTS (SELECT 1 FROM labels l WHERE l.message_id = items.thread AND l.key = ? AND (? = '*' OR l.value IN (SELECT value FROM json_each(?))))",
-      );
-      bindings.push(key, eq === -1 ? "*" : "", eq === -1 ? "[]" : JSON.stringify(raw.slice(eq + 1).split("|")));
+      const f = labelFilterSql(raw, ["items.thread"]);
+      where.push(f.sql);
+      bindings.push(...f.bindings);
     }
     if (input.before) {
-      const before = Number(input.before.replace(/^ib_/, ""));
-      if (!Number.isFinite(before)) throw new BoardError("invalid_cursor", `Not a page cursor: "${input.before}".`);
-      where.push("eff_sort < ?");
-      bindings.push(before);
+      // Pages are ordered by (eff_sort, item), so the cursor holds both.
+      const match = /^ib_(\d+)(?:_(.+))?$/.exec(input.before);
+      if (!match) throw new BoardError("invalid_cursor", `Not a page cursor: "${input.before}".`);
+      const at = Number(match[1]);
+      if (match[2] === undefined) {
+        where.push("eff_sort < ?");
+        bindings.push(at);
+      } else {
+        where.push("(eff_sort < ? OR (eff_sort = ? AND item < ?))");
+        bindings.push(at, at, match[2]);
+      }
     }
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 500);
     const rows = listItems(sql, me, where, bindings, limit);
     const last = rows.at(-1);
     return {
       items: itemsOut(sql, rows),
-      cursor: encodeInboxCursor(inboxHead(sql, me)),
-      ...(rows.length === limit && last ? { before: `ib_${last.eff_sort}` } : {}),
+      cursor: encodeInboxCursor({ seq: inboxHead(sql, me), snoozeAt: now, snoozeItem: "" }),
+      ...(rows.length === limit && last ? { before: `ib_${last.eff_sort}_${last.item}` } : {}),
     };
   },
 );
@@ -346,7 +382,7 @@ export const list = query(
 export const wait = query(
   {
     description:
-      "Block until something reaches your inbox (a message, an assigned or newly ready task, or a snoozed item returning), then return the item and the cursor to wait on from. Your own marks and snoozes don't end the wait.",
+      "Block until something reaches your inbox (a message, an assigned or newly ready task, or a snoozed item returning), then return the item and the cursor to wait on from. Your own marks and snoozes don't end the wait. Inbox changes are kept for 30 days: an older cursor fails with `cursor_expired`; list again.",
     input: object({
       after: string({ description: "An inbox cursor from `inbox.list` or a previous `inbox.wait`; omit to wait from now" }).optional(),
       timeout: number({ description: `Seconds to wait, 1-${MAX_WAIT_SECONDS}, default 60` }).optional(),
@@ -358,60 +394,82 @@ export const wait = query(
     const sql = ctx.sql;
     const me = describeActor(account(ctx), input.as).id;
     const started = Date.now();
-    let after = input.after ? decodeInboxCursor(input.after) : inboxHead(sql, me);
+    const cursor = input.after
+      ? decodeInboxCursor(input.after, started)
+      : { seq: inboxHead(sql, me), snoozeAt: started, snoozeItem: "" };
+    requireRetained(sql, me, cursor.seq);
     const deadline = started + Math.min(Math.max(input.timeout ?? 60, 1), MAX_WAIT_SECONDS) * 1000;
     let delay = 250;
     for (;;) {
-      const change = sql
-        .exec<{ seq: number; item: string; change: string }>(
-          "SELECT seq, item, change FROM inbox_changes WHERE actor = ? AND seq > ? AND self = 0 ORDER BY seq LIMIT 1",
-          me,
-          after,
-        )
-        .toArray()[0];
-      if (change) {
-        const rows = listItems(sql, me, ["item = ?"], [change.item], 1);
-        return {
-          change: change.change,
-          ...(rows.length ? { item: itemsOut(sql, rows)[0]! } : {}),
-          cursor: encodeInboxCursor(change.seq),
-          timedOut: false,
-        };
+      // Skip changes to items the actor can no longer read, or that are gone.
+      for (;;) {
+        const changes = sql
+          .exec<{ seq: number; item: string; change: string }>(
+            "SELECT seq, item, change FROM inbox_changes WHERE actor = ? AND seq > ? AND self = 0 ORDER BY seq LIMIT 50",
+            me,
+            cursor.seq,
+          )
+          .toArray();
+        for (const change of changes) {
+          cursor.seq = change.seq;
+          const rows = listItems(sql, me, ["item = ?"], [change.item], 1);
+          if (rows.length) {
+            return { change: change.change, item: itemsOut(sql, rows)[0]!, cursor: encodeInboxCursor(cursor), timedOut: false };
+          }
+        }
+        if (changes.length < 50) break;
       }
+      // A snooze that ran out after the cursor's point brings its item back, once.
       const now = Date.now();
-      const returned = listItems(sql, me, ["snoozed_until > ?", "snoozed_until <= ?"], [started, now], 1);
+      const returned = listItems(
+        sql,
+        me,
+        ["snoozed_until <= ?", "(snoozed_until > ? OR (snoozed_until = ? AND item > ?))"],
+        [now, cursor.snoozeAt, cursor.snoozeAt, cursor.snoozeItem],
+        1,
+        "snoozed_until, item",
+      );
       if (returned.length) {
+        const r = returned[0]!;
         return {
           change: "unsnoozed",
           item: itemsOut(sql, returned)[0]!,
-          cursor: encodeInboxCursor(after),
+          cursor: encodeInboxCursor({ seq: cursor.seq, snoozeAt: r.snoozed_until!, snoozeItem: r.item }),
           timedOut: false,
         };
       }
-      if (now >= deadline || ctx.signal?.aborted) break;
+      if (now >= deadline || ctx.signal?.aborted) {
+        // Nothing arrived: every change and every snooze up to now is seen.
+        const seq = Math.max(cursor.seq, inboxHead(sql, me));
+        return { cursor: encodeInboxCursor({ seq, snoozeAt: now, snoozeItem: "" }), timedOut: true };
+      }
       await sleep(Math.min(delay, deadline - now), ctx.signal);
       delay = Math.min(delay * 2, 2000);
     }
-    after = Math.max(after, inboxHead(sql, me));
-    return { cursor: encodeInboxCursor(after), timedOut: true };
   },
 );
 
 // ---------------------------------------------------------------------------
 // Changing an inbox
 
+/** The item a message id names, among those the actor can still read. */
 function findItem(sql: SqlReader, actor: string, id: string): ItemRow {
-  const msg = getMessageRow(sql, id);
-  const root = msg.re ?? msg.id;
+  const msg = sql.exec<{ id: string; re: string | null }>("SELECT id, re FROM messages WHERE id = ?", id).toArray()[0];
+  const root = msg ? (msg.re ?? msg.id) : id;
   const item = sql
     .exec<ItemRow>("SELECT * FROM inbox_items WHERE actor = ? AND item IN (?, ?) ORDER BY item = ? DESC LIMIT 1", actor, id, root, id)
     .toArray()[0];
-  if (!item) throw new BoardError("not_in_inbox", `${id} names no item in your inbox.`);
+  // Items from channels the actor can no longer read are hidden, as in inbox.list.
+  if (!msg || !item || !can(loadAccess(sql, actor), item.channel, "read")) {
+    throw new BoardError("not_in_inbox", `${id} names no item in your inbox.`);
+  }
   return item;
 }
 
 function itemOut(sql: SqlReader, actor: string, item: string) {
-  return itemsOut(sql, listItems(sql, actor, ["item = ?"], [item], 1))[0]!;
+  const out = itemsOut(sql, listItems(sql, actor, ["item = ?"], [item], 1))[0];
+  if (!out) throw new BoardError("not_in_inbox", `${item} names no item in your inbox.`);
+  return out;
 }
 
 const ItemId = string({ description: "A message id: the thread's first message for the whole item, or a reply" });
@@ -428,24 +486,44 @@ export const mark = mutation(
       const actor = ensureActor(sql, account(ctx), input.as);
       const item = findItem(sql, actor.id, input.id);
       const msg = getMessageRow(sql, input.id);
-      let upto: number;
-      if (input.unread) upto = msg.posted_seq - 1;
-      else if (msg.id === item.thread)
-        upto = sql
-          .exec<{ seq: number }>("SELECT MAX(posted_seq) AS seq FROM messages WHERE id = ? OR re = ?", item.thread, item.thread)
-          .one().seq;
-      else upto = msg.posted_seq;
       const now = Date.now();
-      sql.exec(
-        `UPDATE inbox_items SET read_upto_seq = ?, unread_task = CASE WHEN ? THEN unread_task ELSE NULL END,
-           snoozed_until = CASE WHEN snoozed_until <= ? THEN NULL ELSE snoozed_until END
-         WHERE actor = ? AND item = ?`,
-        upto,
-        input.unread ? 1 : 0,
-        now,
-        actor.id,
-        item.item,
-      );
+      if (input.unread) {
+        // Unread from this message on, even one from before the item arrived.
+        // Marking a task's thread unread from its start brings the task back too.
+        let unreadTask: string | null = null;
+        if (msg.id === item.thread && (JSON.parse(item.reasons) as string[]).includes("task")) {
+          const task = sql
+            .exec<{ assignee: string | null; state: string }>("SELECT assignee, state FROM tasks WHERE id = ?", item.thread)
+            .toArray()[0];
+          if (task) unreadTask = task.assignee === actor.id ? "assigned" : "ready";
+        }
+        sql.exec(
+          `UPDATE inbox_items SET read_upto_seq = ?, arrived_from_seq = MIN(arrived_from_seq, ?),
+             unread_task = COALESCE(?, unread_task)
+           WHERE actor = ? AND item = ?`,
+          msg.posted_seq - 1,
+          msg.posted_seq,
+          unreadTask,
+          actor.id,
+          item.item,
+        );
+      } else {
+        const upto =
+          msg.id === item.thread
+            ? sql
+                .exec<{ seq: number }>("SELECT MAX(posted_seq) AS seq FROM messages WHERE id = ? OR re = ?", item.thread, item.thread)
+                .one().seq
+            : msg.posted_seq;
+        sql.exec(
+          `UPDATE inbox_items SET read_upto_seq = ?, unread_task = NULL,
+             snoozed_until = CASE WHEN snoozed_until <= ? THEN NULL ELSE snoozed_until END
+           WHERE actor = ? AND item = ?`,
+          upto,
+          now,
+          actor.id,
+          item.item,
+        );
+      }
       recordChange(sql, actor.id, item.item, input.unread ? "unread" : "read", true);
       return itemOut(sql, actor.id, item.item);
     }),
@@ -455,7 +533,11 @@ function parseUntil(raw: string): number {
   const match = /^(\d+)\s*(m|h|d)$/.exec(raw.trim());
   if (match) {
     const unit = { m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2] as "m" | "h" | "d"];
-    return Date.now() + Number(match[1]) * unit;
+    const ms = Number(match[1]) * unit;
+    if (ms <= 0 || !Number.isSafeInteger(ms)) {
+      throw new BoardError("invalid_until", `Give a duration of at least 1m, such as 30m, 3h or 1d: "${raw}".`);
+    }
+    return Date.now() + ms;
   }
   const at = Date.parse(raw);
   if (Number.isNaN(at) || at <= Date.now()) {
@@ -526,7 +608,7 @@ export const remove = mutation(
 export const add = mutation(
   {
     description:
-      "Put a thread in your inbox to come back to (by its first message), or one reply as an item of its own. Adding follows nothing.",
+      "Put a thread in your inbox to come back to (by its first message), or one reply as an item of its own. Adding follows nothing, so the item counts only its own message until you follow the thread.",
     input: object({ id: ItemId, as: As }),
     output: S.InboxItem,
   },
@@ -534,6 +616,7 @@ export const add = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const msg = getMessageRow(sql, input.id);
+      requireAccess(sql, actor, msg.channel, "read");
       const thread = msg.re ?? msg.id;
       const head = headMessageSeq(sql);
       const now = Date.now();
@@ -583,10 +666,16 @@ function followTarget(sql: SqlReader, input: { channel?: string; thread?: string
   return { kind: "thread" as const, target: msg.re ?? msg.id };
 }
 
+/** Following or unfollowing takes `read`: in the thread's channel, the channel, or a subtree's base (`www` for `www/`). */
+function requireFollowAccess(sql: SqlReader, actor: Actor, kind: "channel" | "thread", target: string) {
+  const channel = kind === "thread" ? getMessageRow(sql, target).channel : target.endsWith("/") ? target.slice(0, -1) : target;
+  requireAccess(sql, actor, channel, "read");
+}
+
 export const follow = mutation(
   {
     description:
-      "Follow a channel (each new thread and reply in it reaches your inbox from now on) or a thread (its new messages reach your inbox).",
+      "Follow a channel (each new thread and reply in it reaches your inbox from now on) or a thread (its new messages reach your inbox). Needs `read` in the channel, or for a subtree such as `www/`, in `www`.",
     input: FollowTarget,
     output: S.Followed,
   },
@@ -594,8 +683,7 @@ export const follow = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const { kind, target } = followTarget(sql, input);
-      if (kind === "thread") requireAccess(sql, actor, getMessageRow(sql, target).channel, "read");
-      else if (!target.endsWith("/")) requireAccess(sql, actor, target, "read");
+      requireFollowAccess(sql, actor, kind, target);
       followRow(sql, actor.id, kind, target, "asked");
       return { kind, target };
     }),
@@ -612,6 +700,7 @@ export const unfollow = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const { kind, target } = followTarget(sql, input);
+      requireFollowAccess(sql, actor, kind, target);
       if (kind === "channel") {
         sql.exec("DELETE FROM follows WHERE actor = ? AND kind = 'channel' AND target = ?", actor.id, target);
       } else {
@@ -635,28 +724,31 @@ export const follows = query(
   },
   async (ctx: Q, input) => {
     const sql = ctx.sql;
-    const me = describeActor(account(ctx), input.as).id;
+    const me = describeActor(account(ctx), input.as);
+    const access = loadAccess(sql, me);
     const rows = sql
       .exec<{ kind: string; target: string; how: string; created_at: number }>(
         "SELECT kind, target, how, created_at FROM follows WHERE actor = ? AND muted = 0 ORDER BY kind, created_at DESC",
-        me,
+        me.id,
       )
       .toArray();
-    const threads = rows.filter((r) => r.kind === "thread");
-    const roots = new Map(
-      hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(threads.map((t) => t.target)))).map(
-        (m) => [m.id, m],
-      ),
-    );
+    // Only what the actor can read now: a thread by its channel, a subtree by its base.
+    const rootRows = messageRows(
+      sql,
+      "id IN (SELECT value FROM json_each(?))",
+      JSON.stringify(rows.filter((r) => r.kind === "thread").map((t) => t.target)),
+    ).filter((m) => can(access, m.channel, "read"));
+    const roots = new Map(hydrate(sql, rootRows).map((m) => [m.id, m]));
+    const threads = rows.filter((r) => r.kind === "thread" && roots.has(r.target));
     return {
       channels: rows
-        .filter((r) => r.kind === "channel")
+        .filter((r) => r.kind === "channel" && can(access, r.target.endsWith("/") ? r.target.slice(0, -1) : r.target, "read"))
         .map((r) => ({ channel: r.target, since: new Date(r.created_at).toISOString() })),
       threads: threads.map((r) => ({
         thread: r.target,
         how: r.how,
         since: new Date(r.created_at).toISOString(),
-        ...(roots.has(r.target) ? { root: roots.get(r.target)! } : {}),
+        root: roots.get(r.target)!,
       })),
     };
   },

@@ -11,13 +11,14 @@ import {
   type Webhook,
   type WebhookContext,
 } from "apps";
-import { requireAccess } from "./access.js";
+import { can, loadAccess, requireAccess, type Access } from "./access.js";
 import { appendEvent, getMessageRow, hydrateOne, validateChannel } from "./board.js";
 import { account, As, BOARD_ACTOR, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
 import { githubApi, verifySignature, type GitHubAccount } from "./github.js";
 import { describeActor, ensureActor, type Actor } from "./identity.js";
 import { emitPosted, insertMessage } from "./messages.js";
+import { onRootDeleted, onRootEdited } from "./tasks.js";
 import type { requirements } from "./requirements.js";
 import { SyncCopies, SyncStatus } from "./schema.js";
 
@@ -137,7 +138,13 @@ function applyLabels(sql: SqlReader, id: string, set: Record<string, string>, re
       channel: row.channel,
       messageId: id,
       threadId: row.re ?? row.id,
-      payload: { set: changedSet, unset: removed },
+      payload: {
+        set: changedSet,
+        unset: removed,
+        previous: Object.fromEntries(
+          [...Object.keys(changedSet), ...removed].filter((k) => current.has(k)).map((k) => [k, current.get(k)!]),
+        ),
+      },
     });
   }
 }
@@ -217,9 +224,10 @@ function rootText(item: Item, isPull: boolean): string {
   return `**${item.title}**\n\n${(item.body ?? "").trim() || "_No description._"}\n\n[${kind} #${item.number}](${item.html_url})`.slice(0, 10_000);
 }
 
-/** Replace a synced message's text, as an edit by its GitHub author. */
-function editSynced(sql: SqlReader, id: string, text: string, actor: Actor) {
+/** Replace a synced message's text, as an edit by its GitHub author. Editing a task's root holds the task. */
+function editSynced(sql: SqlReader, id: string, rawText: string, actor: Actor) {
   const row = getMessageRow(sql, id);
+  const text = rawText.slice(0, 10_000);
   if (row.deleted_at !== null || row.text === text) return;
   sql.exec("UPDATE messages SET text = ?, revision = revision + 1, edited_at = ? WHERE id = ?", text, Date.now(), id);
   appendEvent(sql, {
@@ -230,8 +238,10 @@ function editSynced(sql: SqlReader, id: string, text: string, actor: Actor) {
     threadId: row.re ?? row.id,
     payload: { revision: row.revision + 1 },
   });
+  if (row.re === null) onRootEdited(sql, id, actor);
 }
 
+/** Tombstone a synced message, as a delete by its GitHub author. Deleting a task's root cancels the task. */
 function deleteSynced(sql: SqlReader, id: string, actor: Actor) {
   const row = getMessageRow(sql, id);
   if (row.deleted_at !== null) return;
@@ -245,6 +255,7 @@ function deleteSynced(sql: SqlReader, id: string, actor: Actor) {
     threadId: row.re ?? row.id,
     payload: { revision: row.revision + 1 },
   });
+  if (row.re === null) onRootDeleted(sql, id, actor);
 }
 
 type Posted = { actor: Actor; id: string };
@@ -356,6 +367,12 @@ export function applyDelivery(sql: SqlReader, event: string, payload: Delivery):
   if (event === "issues" && payload.issue) {
     // Pull requests arrive as `pull_request` events too; skip their issue twin.
     if (payload.issue.pull_request) return [];
+    if (action === "deleted") {
+      // A deleted issue leaves a tombstone; never start a thread for one.
+      const root = copyOf(sql, repo, "issue", payload.issue.number);
+      if (root) deleteSynced(sql, root, githubActor(sql, payload.sender ?? payload.issue.user));
+      return posted;
+    }
     const root = threadFor(sql, repo, payload.issue, false, posted, payload.sender);
     if (root && action === "edited") editSynced(sql, root, rootText(payload.issue, false), githubActor(sql, payload.issue.user));
     return posted;
@@ -387,14 +404,16 @@ export function applyDelivery(sql: SqlReader, event: string, payload: Delivery):
     const r = payload.review;
     const state = r.state.toLowerCase();
     const reviewer = githubActor(sql, r.user);
+    const body = (r.body ?? "").trim();
+    const text = `**${REVIEW_STATES[state] ?? "Reviewed"}**${body ? `\n\n${body}` : ""}\n\n[Review on GitHub](${r.html_url})`;
     if (action === "submitted") {
       if (state === "approved" || state === "changes_requested") applyLabels(sql, root, { review: state }, [], [], reviewer);
-      const body = (r.body ?? "").trim();
       // A bare "commented" review only wraps inline comments, which arrive on their own.
-      if (state !== "commented" || body) {
-        const text = `**${REVIEW_STATES[state] ?? "Reviewed"}**${body ? `\n\n${body}` : ""}\n\n[Review on GitHub](${r.html_url})`;
-        replyFor(sql, repo, payload.pull_request.number, root, "review", r, text, posted);
-      }
+      if (state !== "commented" || body) replyFor(sql, repo, payload.pull_request.number, root, "review", r, text, posted);
+    }
+    if (action === "edited") {
+      const id = copyOf(sql, repo, "review", r.id);
+      if (id) editSynced(sql, id, text, reviewer);
     }
     if (action === "dismissed") applyLabels(sql, root, {}, [], ["review"], payload.sender ? githubActor(sql, payload.sender) : reviewer);
     return posted;
@@ -488,6 +507,38 @@ export function queueOutbound(sql: SqlReader, messageId: string): boolean {
   return true;
 }
 
+/** A board message as a GitHub comment. Mentions of GitHub users become their GitHub mentions. */
+function outboundBody(sql: SqlReader, messageId: string): string {
+  const row = getMessageRow(sql, messageId);
+  const author = sql.exec<{ handle: string }>("SELECT handle FROM actors WHERE id = ?", row.author).toArray()[0]?.handle ?? row.author;
+  const text = hydrateOne(sql, messageId).text.replace(/(^|[^\w@/])@github\/([a-z0-9][a-z0-9-]*)/gi, "$1@$2");
+  return `**@${author}** on Board:\n\n${text}\n<!-- board:${messageId} -->`;
+}
+
+/**
+ * Change a board message's own copy on GitHub after an edit or delete, best
+ * effort: a failure is logged and the copy stays as it was.
+ */
+export async function syncChange(ctx: DeliveryContext, messageId: string, change: "edit" | "delete"): Promise<void> {
+  const copy = ctx.sql
+    .exec<{ repo: string; external_id: number }>(
+      `SELECT c.repo, c.external_id FROM sync_copies c JOIN messages m ON m.id = c.message_id
+       WHERE c.message_id = ? AND c.provider = 'github' AND c.kind = 'comment' AND m.author NOT LIKE 'github:%'`,
+      messageId,
+    )
+    .toArray()[0];
+  if (!copy || !repoRow(ctx.sql, copy.repo)?.send_replies) return;
+  const gh = githubAccount(ctx);
+  if (!gh) return;
+  const path = `/repos/${copy.repo}/issues/comments/${copy.external_id}`;
+  try {
+    if (change === "delete") await githubApi(ctx.fetch, gh, "DELETE", path);
+    else await githubApi(ctx.fetch, gh, "PATCH", path, { body: outboundBody(ctx.sql, messageId) });
+  } catch (error) {
+    console.warn(`board: couldn't ${change} the GitHub copy of ${messageId}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 /** Send one queued reply, if it's due and no other call is sending it. */
 export async function deliverOutbound(ctx: DeliveryContext, messageId: string): Promise<void> {
   const now = Date.now();
@@ -508,22 +559,30 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
       row.re ?? "",
     )
     .toArray()[0];
+  // Already on GitHub (a send that crashed before recording it), or no longer
+  // wanted there: deleted, unlinked, or replies no longer sent.
+  const copied =
+    ctx.sql.exec("SELECT 1 FROM sync_copies WHERE message_id = ? AND provider = 'github' AND kind = 'comment'", messageId).toArray()
+      .length > 0;
+  if (copied || row.deleted_at !== null || !thread || !repoRow(ctx.sql, thread.repo)?.send_replies) {
+    ctx.sql.exec("UPDATE sync_outbox SET status = ?, last_error = NULL WHERE message_id = ?", copied ? "done" : "dropped", messageId);
+    return;
+  }
   try {
     const gh = githubAccount(ctx);
     if (!gh) throw new Error("No GitHub account is linked to the board");
-    if (!thread) throw new Error("The thread isn't synced with GitHub");
-    const author = ctx.sql.exec<{ handle: string }>("SELECT handle FROM actors WHERE id = ?", row.author).toArray()[0]?.handle ?? row.author;
-    const text = hydrateOne(ctx.sql, messageId).text;
     const comment = await githubApi<{ id: number; html_url: string }>(
       ctx.fetch,
       gh,
       "POST",
       `/repos/${thread.repo}/issues/${thread.number}/comments`,
-      { body: `**@${author}** on Board:\n\n${text}\n<!-- board:${messageId} -->` },
+      { body: outboundBody(ctx.sql, messageId) },
     );
     ctx.sql.transaction((sql) => {
       recordCopy(sql, { messageId, repo: thread.repo, number: thread.number, kind: "comment", externalId: comment.id, url: comment.html_url });
       sql.exec("UPDATE sync_outbox SET status = 'done', last_error = NULL WHERE message_id = ?", messageId);
+      // A delivery that succeeds clears earlier failures on GitHub from view.
+      sql.exec("UPDATE sync_outbox SET last_error = NULL WHERE provider = 'github' AND status = 'failed'");
       appendEvent(sql, {
         type: "message.synced",
         actor: BOARD_ACTOR,
@@ -531,12 +590,17 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
         messageId,
         threadId: row.re ?? row.id,
         payload: { provider: "github", repo: thread.repo, url: comment.html_url },
+        // A delivery receipt is bookkeeping, not activity in the thread.
+        bump: false,
       });
     });
   } catch (error) {
     const reason = (error instanceof Error ? error.message : String(error)).slice(0, 300);
     ctx.sql.transaction((sql) => {
-      const { attempts } = sql.exec<{ attempts: number }>("SELECT attempts FROM sync_outbox WHERE message_id = ?", messageId).one();
+      // The row is gone if the repository was unlinked meanwhile.
+      const left = sql.exec<{ attempts: number }>("SELECT attempts FROM sync_outbox WHERE message_id = ?", messageId).toArray()[0];
+      if (!left) return;
+      const { attempts } = left;
       if (attempts >= MAX_ATTEMPTS) {
         sql.exec("UPDATE sync_outbox SET status = 'failed', last_error = ? WHERE message_id = ?", reason, messageId);
         appendEvent(sql, {
@@ -545,7 +609,7 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
           channel: row.channel,
           messageId,
           threadId: row.re ?? row.id,
-          payload: { provider: "github", repo: thread?.repo ?? null, error: reason },
+          payload: { provider: "github", repo: thread.repo, error: reason },
         });
       } else {
         // 30s, 1m, 2m, 4m between attempts.
@@ -585,7 +649,15 @@ export const retry = mutation(
 
 /** The board thread a GitHub link points at, or undefined if it isn't synced. */
 export function messageForLink(sql: SqlReader, raw: string): string | undefined {
-  const url = new URL(raw);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new BoardError("invalid_link", `Not a link: "${raw}".`);
+  }
+  if (url.hostname !== "github.com" && url.hostname !== "www.github.com") {
+    throw new BoardError("invalid_link", `Only github.com links name synced threads: "${raw}".`);
+  }
   const match = /^\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)/.exec(url.pathname);
   if (!match) return undefined;
   const repo = match[1]!.toLowerCase();
@@ -612,12 +684,18 @@ export function messageForLink(sql: SqlReader, raw: string): string | undefined 
 // ---------------------------------------------------------------------------
 // Tools
 
-function status(sql: SqlReader, linked: boolean, channel?: string) {
+function repoChannels(row: RepoRow): string[] {
+  return [...new Set([row.pulls_channel, row.issues_channel].filter((c): c is string => Boolean(c)))];
+}
+
+/** Links whose channels the caller can all read. */
+function status(sql: SqlReader, linked: boolean, access: Access, channel?: string) {
   return {
     githubLinked: linked,
     links: sql
       .exec<RepoRow>("SELECT * FROM sync_repos ORDER BY repo")
       .toArray()
+      .filter((r) => repoChannels(r).every((c) => can(access, c, "read")))
       .filter((r) => !channel || r.pulls_channel === channel || r.issues_channel === channel)
       .map((r) => ({
         provider: r.provider,
@@ -630,6 +708,23 @@ function status(sql: SqlReader, linked: boolean, channel?: string) {
   };
 }
 
+/** "acme/web", from "acme/web", "Acme/Web", "https://github.com/acme/web.git" and the like. */
+function normalizeRepo(raw: string): string {
+  const repo = raw.trim().toLowerCase().replace(/^https:\/\/github\.com\//, "").replace(/\.git$|\/$/g, "");
+  if (!REPO.test(repo)) throw new BoardError("invalid_repo", `Name a repository as owner/name: "${raw}".`);
+  return repo;
+}
+
+/** Drop the repository's replies still waiting to go to GitHub. */
+function dropQueued(sql: SqlReader, repo: string) {
+  sql.exec(
+    `DELETE FROM sync_outbox WHERE status IN ('pending', 'sending') AND message_id IN (
+       SELECT m.id FROM messages m JOIN sync_copies c ON c.message_id = m.re
+       WHERE c.provider = 'github' AND c.repo = ? AND c.kind IN ('issue', 'pull'))`,
+    repo,
+  );
+}
+
 export const list = query(
   {
     description:
@@ -637,13 +732,14 @@ export const list = query(
     input: object({ channel: string({ description: "Only repositories that sync with this channel" }).optional() }),
     output: SyncStatus,
   },
-  async (ctx: Q, input) => status(ctx.sql, githubAccount(ctx) !== undefined, input.channel),
+  async (ctx: Q, input) =>
+    status(ctx.sql, githubAccount(ctx) !== undefined, loadAccess(ctx.sql, describeActor(account(ctx))), input.channel),
 );
 
 export const link = mutation(
   {
     description:
-      "Sync a GitHub repository into the board: each pull request and issue becomes a thread, with comments, reviews and inline review comments as replies, and GitHub's state as labels on the root (`pr`/`issue`, `state`, `review`, `head`, `tag.<label>`, `assignee.<login>`). Give `channel` for both, or `pulls` and `issues` to split them. Nothing goes back to GitHub unless `sendReplies` is true, and then only replies written on the board; a board thread never opens an issue. Needs `sync` in each channel. Channel access doesn't extend to GitHub: anyone who can see the repository sees replies sent there.",
+      "Sync a GitHub repository into the board: each pull request and issue becomes a thread, with comments, reviews and inline review comments as replies, and GitHub's state as labels on the root (`pr`/`issue`, `state`, `review`, `head`, `tag.<label>`, `assignee.<login>`). Give `channel` for both, or `pulls` and `issues` to split them. Nothing goes back to GitHub unless `sendReplies` is true, and then only replies written on the board; a board thread never opens an issue. Needs `sync` in each channel, and to relink a repository, `sync` where it syncs now too. Turning `sendReplies` off drops replies still waiting to go. Channel access doesn't extend to GitHub: anyone who can see the repository sees replies sent there.",
     input: object({
       repo: string({ description: "`owner/name`, such as `acme/web`" }),
       channel: string({ description: "Channel for both pull requests and issues" }).optional(),
@@ -655,8 +751,7 @@ export const link = mutation(
     output: SyncStatus,
   },
   async (ctx: M, input) => {
-    const repo = input.repo.trim().toLowerCase().replace(/^https:\/\/github\.com\//, "").replace(/\.git$|\/$/g, "");
-    if (!REPO.test(repo)) throw new BoardError("invalid_repo", `Name a repository as owner/name: "${input.repo}".`);
+    const repo = normalizeRepo(input.repo);
     if (input.channel && (input.pulls || input.issues)) {
       throw new BoardError("invalid_input", "Give `channel`, or `pulls` and `issues`, not both.");
     }
@@ -665,7 +760,12 @@ export const link = mutation(
     if (!pulls && !issues) throw new BoardError("invalid_input", "Give `channel`, or `pulls` and/or `issues`.");
     const channels = [...new Set([pulls, issues].filter((c): c is string => Boolean(c)).map(validateChannel))];
     const actor = describeActor(account(ctx), input.as);
-    for (const c of channels) requireAccess(ctx.sql, actor, c, "sync");
+    // Relinking a repository moves it: that needs `sync` where it syncs now, too.
+    const requireSync = (sql: SqlReader) => {
+      const existing = repoRow(sql, repo);
+      for (const c of new Set([...channels, ...(existing ? repoChannels(existing) : [])])) requireAccess(sql, actor, c, "sync");
+    };
+    requireSync(ctx.sql);
     const gh = githubAccount(ctx);
     if (!gh) {
       throw new BoardError("github_not_linked", "Link a GitHub account to the board for everyone first (the app's `github` account requirement).");
@@ -674,7 +774,10 @@ export const link = mutation(
     await githubApi(ctx.fetch, gh, "GET", `/repos/${repo}`);
     ctx.sql.transaction((sql) => {
       const me = ensureActor(sql, account(ctx), input.as);
+      // Grants or the link may have changed while GitHub answered.
+      requireSync(sql);
       const now = Date.now();
+      if (!input.sendReplies) dropQueued(sql, repo);
       sql.exec(
         `INSERT INTO sync_repos (provider, repo, pulls_channel, issues_channel, send_replies, created_by, created_at)
          VALUES ('github', ?, ?, ?, ?, ?, ?)
@@ -692,7 +795,7 @@ export const link = mutation(
         appendEvent(sql, { type: "sync.linked", actor: me, channel: c, payload: { provider: "github", repo, sendReplies: Boolean(input.sendReplies) } });
       }
     });
-    return status(ctx.sql, true);
+    return status(ctx.sql, true, loadAccess(ctx.sql, actor));
   },
 );
 
@@ -703,7 +806,7 @@ export const unlink = mutation(
     output: SyncStatus,
   },
   async (ctx: M, input) => {
-    const repo = input.repo.trim().toLowerCase();
+    const repo = normalizeRepo(input.repo);
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const row = repoRow(sql, repo);
@@ -712,17 +815,12 @@ export const unlink = mutation(
         requireAccess(sql, actor, c, "sync");
       }
       sql.exec("DELETE FROM sync_repos WHERE provider = 'github' AND repo = ?", repo);
-      sql.exec(
-        `DELETE FROM sync_outbox WHERE status IN ('pending', 'sending') AND message_id IN (
-           SELECT m.id FROM messages m JOIN sync_copies c ON c.message_id = m.re
-           WHERE c.provider = 'github' AND c.repo = ? AND c.kind IN ('issue', 'pull'))`,
-        repo,
-      );
+      dropQueued(sql, repo);
       for (const c of new Set([row.pulls_channel, row.issues_channel].filter((c): c is string => Boolean(c)))) {
         appendEvent(sql, { type: "sync.unlinked", actor, channel: c, payload: { provider: "github", repo } });
       }
     });
-    return status(ctx.sql, githubAccount(ctx) !== undefined);
+    return status(ctx.sql, githubAccount(ctx) !== undefined, loadAccess(ctx.sql, describeActor(account(ctx), input.as)));
   },
 );
 

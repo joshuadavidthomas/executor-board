@@ -98,6 +98,27 @@ export function canManageScope(access: Access, scope: string): boolean {
   );
 }
 
+/** Whether a grant's scope covers every channel a scope can ever hold, including ones not created yet. */
+function coversWhole(grantScope: string, scope: string): boolean {
+  if (grantScope === "/") return true;
+  if (!scope.endsWith("/")) return covers(grantScope, scope);
+  // A subtree is covered whole only by the same or a wider subtree.
+  return grantScope.endsWith("/") && covers(grantScope, scope.slice(0, -1));
+}
+
+/**
+ * Whether the actor can read every channel, now and later: each private scope
+ * is covered whole by a read grant. Events without a message, such as
+ * `channel.created`, need this. Decided by scopes, not by the channels that
+ * happen to exist.
+ */
+export function readsEverything(access: Access): boolean {
+  if (access.principal === "board") return true;
+  return access.privateScopes.every((scope) =>
+    access.grants.some((g) => (g.permission === "read" || g.permission === "all") && coversWhole(g.scope, scope)),
+  );
+}
+
 /** Every known channel the actor can't read, for `NOT IN` filters. */
 export function hiddenChannels(sql: SqlReader, access: Access): string[] {
   if (access.privateScopes.length === 0) return [];
@@ -106,6 +127,15 @@ export function hiddenChannels(sql: SqlReader, access: Access): string[] {
     .toArray()
     .map((c) => c.path)
     .filter((path) => !can(access, path, "read"));
+}
+
+/** SQL that keeps actors the caller can see, over alias `a`: members, the caller's own profiles, and actors who wrote where the caller reads. */
+export function visibleActorClause(access: Access, hidden: string[]): { sql: string; bindings: string[] } {
+  const readable = readableClause("vm.channel", hidden);
+  return {
+    sql: `(a.profile IS NULL OR a.principal = ? OR EXISTS (SELECT 1 FROM messages vm WHERE vm.author = a.id AND ${readable.sql}))`,
+    bindings: [access.principal, ...readable.bindings],
+  };
 }
 
 /** SQL that keeps rows whose channel column the actor can read. */

@@ -3,16 +3,18 @@ import {
   appendEvent,
   encodeCursor,
   resolveMentions,
+  validateBlocks,
   validateLabelKey,
   validateLabelValue,
   validateText,
   type Message,
 } from "./board.js";
+import { BoardError } from "./errors.js";
 import type { M } from "./common.js";
 import type { Actor } from "./identity.js";
 import { deliverMessage } from "./inbox.js";
 import { attachFiles } from "./files.js";
-import { isPrivate, loadAccess } from "./access.js";
+import { hiddenChannels, isPrivate, loadAccess, requireAccess, visibleActorClause } from "./access.js";
 
 export type PostInput = {
   channel: string;
@@ -29,25 +31,48 @@ export type PostInput = {
   resolveMentions?: boolean;
 };
 
+/**
+ * The message an earlier write with this idempotency key created, if any.
+ * A key names one write: reusing it for another channel or thread fails.
+ */
+export function findIdempotent(
+  sql: SqlReader,
+  actor: Actor,
+  key: string | undefined,
+  where: { channel: string; re: string | null },
+): string | undefined {
+  if (!key) return undefined;
+  const existing = sql
+    .exec<{ id: string; channel: string; re: string | null }>(
+      "SELECT id, channel, re FROM messages WHERE author = ? AND idempotency_key = ?",
+      actor.id,
+      key,
+    )
+    .toArray()[0];
+  if (!existing) return undefined;
+  if (existing.channel !== where.channel || existing.re !== where.re) {
+    throw new BoardError(
+      "idempotency_key_reused",
+      `The idempotency key "${key}" already posted in another ${where.re === null ? "channel or thread" : "thread"}; use a new key for a new write.`,
+    );
+  }
+  requireAccess(sql, actor, existing.channel, "read");
+  return existing.id;
+}
+
 /** Insert a root or reply with its labels and mentions. Runs inside a transaction. */
 export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
-  if (input.idempotencyKey) {
-    const existing = sql
-      .exec<{ id: string }>(
-        "SELECT id FROM messages WHERE author = ? AND idempotency_key = ?",
-        actor.id,
-        input.idempotencyKey,
-      )
-      .toArray()[0];
-    if (existing) return { id: existing.id, warnings: [], created: false, cursor: "" };
-  }
+  const existing = findIdempotent(sql, actor, input.idempotencyKey, { channel: input.channel, re: input.re });
+  if (existing) return { id: existing, warnings: [], created: false, cursor: "" };
   const labels = Object.entries(input.labels ?? {}).map(
     ([key, value]) => [validateLabelKey(key), validateLabelValue(key, value)] as const,
   );
+  const blocks = validateBlocks(input.blocks);
+  const text = validateText(input.text, { allowEmpty: (input.files?.length ?? 0) > 0 });
   const mentions =
     input.resolveMentions === false
-      ? { text: validateText(input.text), mentioned: [] as string[], warnings: [] as string[] }
-      : resolveMentions(sql, validateText(input.text));
+      ? { text, mentioned: [] as string[], warnings: [] as string[] }
+      : resolveMentions(sql, text, mentionScope(sql, actor));
   const id = `msg_${crypto.randomUUID()}`;
   const now = Date.now();
   sql.exec(
@@ -59,7 +84,7 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
     input.replyTo,
     actor.id,
     mentions.text,
-    JSON.stringify(input.blocks ?? []),
+    JSON.stringify(blocks),
     input.idempotencyKey ?? null,
     input.noSync ? 1 : 0,
     now,
@@ -87,6 +112,12 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
   sql.exec("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
   deliverMessage(sql, { id, thread, channel: input.channel, author: actor.id, seq, mentioned: mentions.mentioned });
   return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
+}
+
+/** The actors a writer can mention: those `actors` lists for them. */
+export function mentionScope(sql: SqlReader, actor: Actor) {
+  const access = loadAccess(sql, actor);
+  return visibleActorClause(access, hiddenChannels(sql, access));
 }
 
 export function emitPosted(ctx: M, actor: Actor, message: Message) {

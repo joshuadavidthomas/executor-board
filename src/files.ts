@@ -1,6 +1,6 @@
 import { boolean, mutation, number, object, query, router, string, type MutationContext, type SqlReader } from "apps";
 import type { requirements } from "./requirements.js";
-import { requireAccess } from "./access.js";
+import { loadAccess, readsEverything, requireAccess } from "./access.js";
 import { getMessageRow } from "./board.js";
 import { account, As, type M, type Q } from "./common.js";
 import { Download, Upload } from "./schema.js";
@@ -73,12 +73,6 @@ export function attachFiles(sql: SqlReader, actor: Actor, messageId: string, ids
   }
 }
 
-/** Delete a message's files with the message. */
-export function deleteFilesOf(sql: SqlReader, messageId: string) {
-  sql.exec("DELETE FROM file_parts WHERE file_id IN (SELECT id FROM files WHERE message_id = ?)", messageId);
-  sql.exec("DELETE FROM files WHERE message_id = ?", messageId);
-}
-
 export const upload = mutation(
   {
     description:
@@ -149,7 +143,7 @@ export const upload = mutation(
 export const download = query(
   {
     description:
-      "Download an attached file (or your own upload) one part at a time, as base64. Message `files` lists each file's id; ask for `part` 0 to `parts - 1`.",
+      "Download an attached file (or your own upload) one part at a time, as base64. Message `files` lists each file's id; ask for `part` 0 to `parts - 1`. A deleted message's files stay downloadable by their uploader and by those who can read every channel.",
     input: object({ id: string(), part: number({ description: "Default 0" }).optional(), as: As }),
     output: Download,
   },
@@ -158,7 +152,15 @@ export const download = query(
     const actor = describeActor(account(ctx), input.as);
     const row = getFile(sql, input.id);
     if (row.message_id) {
-      requireAccess(sql, actor, getMessageRow(sql, row.message_id).channel, "read");
+      const message = getMessageRow(sql, row.message_id);
+      if (message.deleted_at !== null) {
+        // A deleted message's files stay for their uploader and for those who read every channel.
+        if (row.uploader !== actor.principal && !readsEverything(loadAccess(sql, actor))) {
+          throw new BoardError("file_not_found", `No file ${input.id}.`);
+        }
+      } else {
+        requireAccess(sql, actor, message.channel, "read");
+      }
     } else if (row.uploader !== actor.principal) {
       throw new BoardError("file_not_found", `No file ${input.id}.`);
     }

@@ -48,12 +48,19 @@ function principalFor(sql: SqlReader, raw: string): { id: string; handle: string
   return row;
 }
 
-/** Make a scope private, keeping access for the actor who did it. Runs in a transaction. */
+/**
+ * Make a scope private, keeping access for the actor who did it. Runs in a
+ * transaction. Only someone who can read the scope's base can make it
+ * private, so this never hands access to a scope you couldn't read.
+ */
 export function makePrivate(sql: SqlReader, actor: Actor, scope: string) {
   const now = Date.now();
-  sql.exec("INSERT OR IGNORE INTO private_scopes (scope, made_by, created_at) VALUES (?, ?, ?)", scope, actor.principal, now);
-  // Don't lock yourself out: keep everything you could do there.
   const base = scopeBase(scope)!;
+  if (!can(loadAccess(sql, actor), base, "read")) {
+    throw new BoardError("forbidden", `You can't read #${base}, so you can't make ${scope} private.`);
+  }
+  sql.exec("INSERT OR IGNORE INTO private_scopes (scope, made_by, created_at) VALUES (?, ?, ?)", scope, actor.principal, now);
+  // Don't lock yourself out: keep the access you had.
   if (!can(loadAccess(sql, actor), base, "read")) {
     sql.exec(
       "INSERT OR IGNORE INTO grants (principal, scope, permission, granted_by, created_at) VALUES (?, ?, 'all', ?, ?)",

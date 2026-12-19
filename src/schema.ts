@@ -6,6 +6,15 @@ export const ActorRef = object({
   displayName: string().optional(),
 });
 
+/** Who wrote a message: the actor, its principal, and its profile. */
+export const Author = object({
+  id: string(),
+  handle: string(),
+  displayName: string().optional(),
+  principal: string(),
+  profile: string().optional(),
+});
+
 export const Actor = object({
   id: string(),
   principal: string(),
@@ -26,8 +35,9 @@ export const Message = object({
   channel: string(),
   re: string().optional(),
   replyTo: string().optional(),
-  by: ActorRef,
-  text: string(),
+  by: Author,
+  from: string({ description: "`github` for a message that came in through sync; absent when written on the board" }).optional(),
+  text: string({ description: "Markdown; empty only on a message with files, or a deleted one" }),
   labels: record(string()),
   reactions: array(object({ emoji: string(), by: array(string()) })),
   mentions: array(ActorRef),
@@ -66,7 +76,9 @@ export const Task = object({
   result: string().optional(),
   reason: string().optional(),
   blockKind: string().optional(),
-  needs: array(object({ id: string(), state: string() })),
+  needs: array(
+    object({ id: string(), state: string({ description: "The task's state, or `hidden` for a task in a channel you can't read" }) }),
+  ),
   createdAt: string(),
   updatedAt: string(),
   message: Message,

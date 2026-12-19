@@ -185,8 +185,10 @@ export function canModify(actor: Actor, authorId: string): boolean {
  * matches every profile under ada.
  */
 export function actorsForHandle(sql: SqlReader, raw: string): string[] {
-  const handle = raw.trim().toLowerCase().replace(/^@/, "");
-  if (handle.startsWith("executor:")) return [handle];
+  const trimmed = raw.trim().replace(/^@/, "");
+  // An actor id, such as `executor:…` or `github:123`, names one actor exactly, case and all.
+  if (trimmed.includes(":")) return [trimmed];
+  const handle = trimmed.toLowerCase();
   if (handle.endsWith("/")) {
     const base = handle.slice(0, -1);
     return sql

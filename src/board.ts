@@ -21,8 +21,9 @@ export function validateChannel(path: string): string {
   return channel;
 }
 
-export function validateText(text: string): string {
-  if (text.trim() === "") throw new BoardError("empty_text", "A message needs text.");
+/** Text can be empty only on a message with attachments. */
+export function validateText(text: string, { allowEmpty = false } = {}): string {
+  if (text.trim() === "" && !allowEmpty) throw new BoardError("empty_text", "A message needs text, or files.");
   if (text.length > MAX_TEXT) {
     throw new BoardError("text_too_long", `Text is limited to ${MAX_TEXT} characters.`);
   }
@@ -37,7 +38,12 @@ export function validateLabelKey(key: string, { allowReserved = false } = {}): s
     );
   }
   if (!allowReserved && key.startsWith("board.")) {
-    throw new BoardError("reserved_label", `Labels under "board." belong to the board: "${key}".`);
+    throw new BoardError(
+      "reserved_label",
+      key === "board.task"
+        ? `"board.task" is a task's state and belongs to the board; change it with the tasks tools (tasks.claim, tasks.complete, tasks.fail, tasks.block, tasks.unblock, tasks.reopen, tasks.cancel).`
+        : `Labels under "board." belong to the board: "${key}".`,
+    );
   }
   return key;
 }
@@ -51,6 +57,66 @@ export function validateLabelValue(key: string, value: string): string {
     throw new BoardError("invalid_label", `The value of "${key}" is over 256 bytes; keep details in the thread.`);
   }
   return value;
+}
+
+/**
+ * Structured data on a message: each block is `{ schema, version, data }`,
+ * such as `{ schema: "sandbox", version: 1, data: {...} }`.
+ */
+export function validateBlocks(blocks: readonly unknown[] | undefined): unknown[] {
+  if (!blocks) return [];
+  return blocks.map((block, index) => {
+    const b = block as { schema?: unknown; version?: unknown; data?: unknown } | null;
+    const ok =
+      typeof b === "object" &&
+      b !== null &&
+      !Array.isArray(b) &&
+      Object.keys(b).every((k) => k === "schema" || k === "version" || k === "data") &&
+      typeof b.schema === "string" &&
+      /^[a-z0-9][a-z0-9_.\/-]{0,63}$/i.test(b.schema) &&
+      typeof b.version === "number" &&
+      Number.isSafeInteger(b.version) &&
+      b.version >= 1 &&
+      "data" in b;
+    if (!ok) {
+      throw new BoardError(
+        "invalid_blocks",
+        `Block ${index + 1} must be { schema, version, data }, such as { "schema": "sandbox", "version": 1, "data": {...} }.`,
+      );
+    }
+    return { schema: b!.schema, version: b!.version, data: b!.data };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Labels in SQL. A claimed task whose lease ran out reads as `board.task=ready`
+// even before the sweep records it.
+
+/** Now in epoch ms, in SQL, so a query needs no extra binding. */
+export const NOW_MS_SQL = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+/** A label row's value as callers see it, over a `labels` alias. */
+export function labelValueSql(alias: string): string {
+  return `(CASE WHEN ${alias}.key = 'board.task' AND ${alias}.value = 'claimed' AND EXISTS (
+    SELECT 1 FROM tasks lt WHERE lt.id = ${alias}.message_id AND lt.state = 'claimed' AND lt.lease_until < ${NOW_MS_SQL})
+    THEN 'ready' ELSE ${alias}.value END)`;
+}
+
+/** Parse a filter such as `state`, `state=open` or `state=open|draft`. */
+export function parseLabelFilter(raw: string): { key: string; values: string[] | null } {
+  const eq = raw.indexOf("=");
+  const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });
+  return { key, values: eq === -1 ? null : raw.slice(eq + 1).split("|") };
+}
+
+/** SQL true when one of the messages has a label matching the filter. */
+export function labelFilterSql(raw: string, messageIds: string[]): { sql: string; bindings: string[] } {
+  const { key, values } = parseLabelFilter(raw);
+  return {
+    sql: `EXISTS (SELECT 1 FROM labels lf WHERE lf.message_id IN (${messageIds.join(", ")}) AND lf.key = ?
+            AND (? = '*' OR ${labelValueSql("lf")} IN (SELECT value FROM json_each(?))))`,
+    bindings: [key, values === null ? "*" : "", JSON.stringify(values ?? [])],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -78,15 +144,16 @@ export function encodeCursor(seq: number): string {
   return `cur_${seq.toString(36)}`;
 }
 
-export function decodeCursor(sql: SqlReader, cursor: string): number {
+/** A cursor, or a message id the caller can read (`canRead` decides by channel). */
+export function decodeCursor(sql: SqlReader, cursor: string, canRead: (channel: string) => boolean): number {
   if (cursor.startsWith("cur_")) {
     const seq = parseInt(cursor.slice(4), 36);
     if (Number.isSafeInteger(seq) && seq >= 0) return seq;
   } else if (cursor.startsWith("msg_")) {
     const row = sql
-      .exec<{ posted_seq: number }>("SELECT posted_seq FROM messages WHERE id = ?", cursor)
+      .exec<{ posted_seq: number; channel: string }>("SELECT posted_seq, channel FROM messages WHERE id = ?", cursor)
       .toArray()[0];
-    if (row) return row.posted_seq;
+    if (row && canRead(row.channel)) return row.posted_seq;
     throw new BoardError("message_not_found", `No message ${cursor}.`);
   }
   throw new BoardError("invalid_cursor", `Not a cursor or message id: "${cursor}".`);
@@ -106,6 +173,8 @@ export type EventInput = {
   messageId?: string | null;
   threadId?: string | null;
   payload?: Record<string, unknown>;
+  /** False for bookkeeping, such as a renewed lease, that isn't thread activity. */
+  bump?: boolean;
 };
 
 /** Append one event and bump its thread's activity. Call inside a transaction. */
@@ -123,7 +192,7 @@ export function appendEvent(sql: SqlReader, event: EventInput): number {
       Date.now(),
     )
     .one();
-  if (event.threadId) {
+  if (event.threadId && event.bump !== false) {
     sql.exec("UPDATE messages SET activity_seq = ? WHERE id = ?", seq, event.threadId);
   }
   return seq;
@@ -173,7 +242,15 @@ const MENTION = /(^|[^\w@/])@(\[[^\]\s]+\]|[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0
 
 export type MentionResult = { text: string; mentioned: string[]; warnings: string[] };
 
-export function resolveMentions(sql: SqlReader, text: string): MentionResult {
+/**
+ * Resolve mentions among the actors the writer can see (`visible`, SQL over
+ * alias `a`), so a write never reveals an actor `actors` wouldn't list.
+ */
+export function resolveMentions(
+  sql: SqlReader,
+  text: string,
+  visible: { sql: string; bindings: string[] } = { sql: "1", bindings: [] },
+): MentionResult {
   const mentioned = new Set<string>();
   const warnings: string[] = [];
   const parts = text.split(CODE);
@@ -182,13 +259,18 @@ export function resolveMentions(sql: SqlReader, text: string): MentionResult {
     return part.replace(MENTION, (whole, lead: string, target: string) => {
       if (target.startsWith("[")) {
         const id = target.slice(1, -1);
-        const known = sql.exec("SELECT 1 FROM actors WHERE id = ?", id).toArray().length > 0;
+        const known =
+          sql.exec(`SELECT 1 FROM actors a WHERE a.id = ? AND ${visible.sql}`, id, ...visible.bindings).toArray().length > 0;
         if (known) mentioned.add(id);
         else warnings.push(`@[${id}] names no actor on this board; it mentions no one.`);
         return whole;
       }
       const matches = sql
-        .exec<{ id: string }>("SELECT id FROM actors WHERE handle_lower = ? LIMIT 2", target.toLowerCase())
+        .exec<{ id: string }>(
+          `SELECT a.id FROM actors a WHERE a.handle_lower = ? AND ${visible.sql} LIMIT 2`,
+          target.toLowerCase(),
+          ...visible.bindings,
+        )
         .toArray();
       if (matches.length === 1) {
         mentioned.add(matches[0]!.id);
@@ -232,6 +314,7 @@ type MessageRow = {
 };
 
 export type ActorRef = Infer<typeof S.ActorRef>;
+export type Author = Infer<typeof S.Author>;
 export type Message = Infer<typeof S.Message>;
 
 const MESSAGE_COLUMNS =
@@ -257,7 +340,8 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
   const labels = new Map<string, Record<string, string>>();
   for (const l of sql
     .exec<{ message_id: string; key: string; value: string }>(
-      "SELECT message_id, key, value FROM labels WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY key",
+      `SELECT l.message_id, l.key, ${labelValueSql("l")} AS value FROM labels l
+       WHERE l.message_id IN (SELECT value FROM json_each(?)) ORDER BY l.key`,
       ids,
     )
     .toArray()) {
@@ -303,21 +387,25 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
   const syncErrors = new Map(
     sql
       .exec<{ message_id: string; last_error: string | null }>(
-        "SELECT message_id, last_error FROM sync_outbox WHERE status = 'failed' AND message_id IN (SELECT value FROM json_each(?))",
+        // A later delivery that succeeds clears the error (sync.ts).
+        "SELECT message_id, last_error FROM sync_outbox WHERE status = 'failed' AND last_error IS NOT NULL AND message_id IN (SELECT value FROM json_each(?))",
         ids,
       )
       .toArray()
-      .map((r) => [r.message_id, r.last_error ?? "Delivery failed"]),
+      .map((r) => [r.message_id, r.last_error!]),
   );
 
   const actors = new Map<string, ActorRef>();
+  const authors = new Map<string, Author>();
   for (const a of sql
-    .exec<{ id: string; handle: string; display_name: string | null }>(
-      "SELECT id, handle, display_name FROM actors WHERE id IN (SELECT value FROM json_each(?))",
+    .exec<{ id: string; handle: string; display_name: string | null; principal: string; profile: string | null }>(
+      "SELECT id, handle, display_name, principal, profile FROM actors WHERE id IN (SELECT value FROM json_each(?))",
       JSON.stringify([...actorIds]),
     )
     .toArray()) {
-    actors.set(a.id, { id: a.id, handle: a.handle, ...(a.display_name ? { displayName: a.display_name } : {}) });
+    const ref = { id: a.id, handle: a.handle, ...(a.display_name ? { displayName: a.display_name } : {}) };
+    actors.set(a.id, ref);
+    authors.set(a.id, { ...ref, principal: a.principal, ...(a.profile ? { profile: a.profile } : {}) });
   }
   const ref = (id: string): ActorRef => actors.get(id) ?? { id, handle: id };
   const handles = new Map([...actors].map(([id, a]) => [id, a.handle]));
@@ -329,7 +417,9 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
       channel: row.channel,
       ...(row.re ? { re: row.re } : {}),
       ...(row.reply_to ? { replyTo: row.reply_to } : {}),
-      by: ref(row.author),
+      by: authors.get(row.author) ?? { id: row.author, handle: row.author, principal: row.author },
+      // Every message that came in through sync is by a GitHub user.
+      ...(row.author.startsWith("github:") ? { from: "github" } : {}),
       text: deleted ? "" : renderText(row.text, handles),
       labels: labels.get(row.id) ?? {},
       reactions: [...(reactions.get(row.id) ?? new Map<string, string[]>())].map(([emoji, by]) => ({

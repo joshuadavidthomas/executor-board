@@ -16,18 +16,18 @@ import {
   channelSelector,
   getMessageRow,
   hydrate,
+  labelFilterSql,
   messageRows,
   validateChannel,
-  validateLabelKey,
   type ActorRef,
   type Message,
 } from "./board.js";
 import { account, As, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
-import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
+import { can, hiddenChannels, loadAccess, readableClause, requireAccess, type Access } from "./access.js";
 import { actorsForHandle, canModify, describeActor, ensureActor, normalizeProfile, type Actor } from "./identity.js";
 import { deliverTask } from "./inbox.js";
-import { emitPosted, insertMessage } from "./messages.js";
+import { emitPosted, findIdempotent, insertMessage } from "./messages.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
 
@@ -131,17 +131,23 @@ function transition(
     channel: next.channel,
     messageId: next.id,
     threadId: next.id,
-    payload: { state: next.state, ...payload },
+    // `from` lets a `board.task=…` filter match the state a task left.
+    payload: { state: next.state, ...(task.state !== next.state && type !== "task.created" ? { from: task.state } : {}), ...payload },
+    // A renewed lease is bookkeeping, not activity in the thread.
+    bump: type !== "task.renewed",
   });
   return next;
 }
 
+/** Keep the root's board.task label in step; a deleted root keeps no labels. */
 function setStateLabel(sql: SqlReader, id: string, state: string) {
   sql.exec(
-    `INSERT INTO labels (message_id, key, value) VALUES (?, 'board.task', ?)
+    `INSERT INTO labels (message_id, key, value)
+     SELECT ?, 'board.task', ? WHERE EXISTS (SELECT 1 FROM messages WHERE id = ? AND deleted_at IS NULL)
      ON CONFLICT (message_id, key) DO UPDATE SET value = excluded.value`,
     id,
     state,
+    id,
   );
 }
 
@@ -231,10 +237,13 @@ function profileOf(sql: SqlReader, owner: string, rawProfile: string): string {
   return id;
 }
 
-function setNeeds(sql: SqlReader, taskId: string, needs: readonly string[]) {
+/** Replace what a task waits for. A prerequisite is any task the actor can read. */
+function setNeeds(sql: SqlReader, actor: Actor, taskId: string, needs: readonly string[]) {
   sql.exec("DELETE FROM task_needs WHERE task_id = ?", taskId);
+  const access = loadAccess(sql, actor);
   for (const raw of needs) {
     const needed = getTask(sql, raw);
+    requireAccess(sql, actor, needed.channel, "read", access);
     if (needed.id === taskId) throw new BoardError("invalid_needs", "A task can't wait for itself.");
     if (dependsOn(sql, needed.id, taskId)) {
       throw new BoardError("invalid_needs", `${needed.id} already waits for ${taskId}; that would be a cycle.`);
@@ -278,7 +287,7 @@ function createTaskRow(
     now,
     now,
   );
-  setNeeds(sql, id, needs);
+  setNeeds(sql, actor, id, needs);
   const state = incompleteNeeds(sql, id) > 0 ? "waiting" : "ready";
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, id).one();
   const created = transition(sql, task, { state }, actor, "task.created", {
@@ -305,7 +314,8 @@ function actorRefs(sql: SqlReader, ids: string[]): Map<string, ActorRef> {
   return refs;
 }
 
-export function tasksOut(sql: SqlReader, tasks: TaskRow[]) {
+/** Tasks as `access` may see them: a prerequisite in a channel it can't read shows as `hidden`. */
+export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
   if (tasks.length === 0) return [];
   const now = Date.now();
   const ids = JSON.stringify(tasks.map((t) => t.id));
@@ -314,13 +324,18 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[]) {
   );
   const needs = new Map<string, { id: string; state: string }[]>();
   for (const n of sql
-    .exec<{ task_id: string; needs_id: string; state: string | null; lease_until: number | null }>(
-      `SELECT n.task_id, n.needs_id, t.state, t.lease_until FROM task_needs n LEFT JOIN tasks t ON t.id = n.needs_id
+    .exec<{ task_id: string; needs_id: string; state: string | null; lease_until: number | null; channel: string | null }>(
+      `SELECT n.task_id, n.needs_id, t.state, t.lease_until, t.channel FROM task_needs n LEFT JOIN tasks t ON t.id = n.needs_id
        WHERE n.task_id IN (SELECT value FROM json_each(?))`,
       ids,
     )
     .toArray()) {
-    const state = n.state === "claimed" && (n.lease_until ?? 0) < now ? "ready" : (n.state ?? "missing");
+    const state =
+      n.channel !== null && !can(access, n.channel, "read")
+        ? "hidden"
+        : n.state === "claimed" && (n.lease_until ?? 0) < now
+          ? "ready"
+          : (n.state ?? "missing");
     needs.set(n.task_id, [...(needs.get(n.task_id) ?? []), { id: n.needs_id, state }]);
   }
   const refs = actorRefs(
@@ -355,21 +370,24 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[]) {
   });
 }
 
-const taskOut = (sql: SqlReader, task: TaskRow) => tasksOut(sql, [task])[0]!;
+const taskOut = (sql: SqlReader, task: TaskRow, access: Access) => tasksOut(sql, [task], access)[0]!;
 
 /** The task rooted at this thread, for `read`, or undefined. */
-export function taskForThread(sql: SqlReader, root: string) {
+export function taskForThread(sql: SqlReader, root: string, access: Access) {
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, root).toArray()[0];
-  return task ? taskOut(sql, task) : undefined;
+  return task ? taskOut(sql, task, access) : undefined;
 }
 
 // ---------------------------------------------------------------------------
 // Hooks for message writes
 
-/** Deleting a task's root cancels the task, unless it completed. */
+/**
+ * Deleting a task's root cancels the task, unless it completed (a failed task
+ * is canceled too). Runs after the root's labels are gone, and adds none.
+ */
 export function onRootDeleted(sql: SqlReader, root: string, actor: Actor) {
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, root).toArray()[0];
-  if (!task || FINISHED.has(task.state)) return;
+  if (!task || task.state === "completed" || task.state === "canceled") return;
   transition(sql, task, { state: "canceled", ...CLAIM_CLEARED, reason: "root message deleted" }, actor, "task.canceled");
 }
 
@@ -391,7 +409,7 @@ export function onRootEdited(sql: SqlReader, root: string, actor: Actor) {
 
 const TaskId = string({ description: "The task's id (its root message id), or any message id in its thread" });
 const ClaimToken = string({ description: "The `claim` token that `tasks.claim` returned" });
-const Needs = array(string({ description: "A task id that must complete first" })).optional();
+const Needs = array(string({ description: "A task id that must complete first, in a channel you can read" })).optional();
 const TaskFiles = array(string({ description: "Ids of complete uploads from `files.upload` to attach" })).optional();
 const TaskNoSync = boolean({ description: "Keep the task's thread off every synced platform" }).optional();
 const For = string({
@@ -405,8 +423,12 @@ export const create = mutation(
     input: object({
       channel: string({ description: "Channel for a new task thread" }).optional(),
       text: string({ description: "The work, as instructions for whoever claims it (Markdown)" }).optional(),
-      id: string({ description: "Instead of channel/text: make this existing thread a task" }).optional(),
-      labels: record(string({ description: "Route work: a worker can claim only tasks with given labels" })).optional(),
+      id: string({
+        description: "Instead of channel/text: make this existing thread a task, as it is (no labels, files, noSync or idempotencyKey)",
+      }).optional(),
+      labels: record(
+        string({ description: "Route work: a worker can claim only tasks with given labels. Takes the `label` permission." }),
+      ).optional(),
       needs: Needs,
       for: For,
       files: TaskFiles,
@@ -421,6 +443,13 @@ export const create = mutation(
       const actor = ensureActor(sql, account(ctx), input.as);
       expireLeases(sql, Date.now());
       if (input.id) {
+        const extra = (["channel", "text", "labels", "files", "noSync", "idempotencyKey"] as const).filter((k) => input[k] !== undefined);
+        if (extra.length) {
+          throw new BoardError(
+            "invalid_input",
+            `\`id\` makes an existing thread a task as it is; drop ${extra.map((k) => `\`${k}\``).join(", ")}, or create a new task with \`channel\` and \`text\`.`,
+          );
+        }
         const row = getMessageRow(sql, input.id);
         const root = row.re ?? row.id;
         if (findTask(sql, root)) throw new BoardError("task_exists", `${root} is already a task.`);
@@ -433,7 +462,8 @@ export const create = mutation(
         throw new BoardError("invalid_input", "Give `channel` and `text` for a new task, or `id` for an existing thread.");
       }
       const channel = validateChannel(input.channel);
-      requireAccess(sql, actor, channel, "post");
+      const access = requireAccess(sql, actor, channel, "post");
+      if (Object.keys(input.labels ?? {}).length) requireAccess(sql, actor, channel, "label", access);
       sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", channel, actor.id, Date.now());
       const written = insertMessage(sql, actor, {
         channel,
@@ -445,12 +475,19 @@ export const create = mutation(
         ...(input.noSync ? { noSync: true } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       });
-      const existing = findTask(sql, written.id);
-      if (!written.created && existing) return { actor, posted: null, task: existing };
+      if (!written.created) {
+        // A retry returns the task the key made; a key that made a plain post can't make a task.
+        const existing = findTask(sql, written.id);
+        if (existing) return { actor, posted: null, task: existing };
+        throw new BoardError(
+          "idempotency_key_reused",
+          `The idempotency key "${input.idempotencyKey}" already posted ${written.id}, which isn't a task; use a new key, or make it a task with \`id\`.`,
+        );
+      }
       const task = createTaskRow(sql, actor, written.id, channel, input.needs ?? [], input.for);
       return { actor, posted: written.id, task };
     });
-    const out = ctx.sql.transaction((sql) => taskOut(sql, result.task));
+    const out = ctx.sql.transaction((sql) => taskOut(sql, result.task, loadAccess(sql, result.actor)));
     if (result.posted) emitPosted(ctx, result.actor, out.message);
     return out;
   },
@@ -504,11 +541,22 @@ export const createMany = mutation(
           .toArray()[0];
         if (plan) {
           const ids = JSON.parse(plan.task_ids) as string[];
-          return { actor, created: false, tasks: ids.map((id) => getTask(sql, id)) };
+          const tasks = ids.map((id) => getTask(sql, id));
+          const channel = validateChannel(input.channel);
+          if (tasks.some((t) => t.channel !== channel)) {
+            throw new BoardError(
+              "idempotency_key_reused",
+              `The idempotency key "${input.idempotencyKey}" already named a plan in another channel; use a new key.`,
+            );
+          }
+          const access = loadAccess(sql, actor);
+          for (const t of tasks) requireAccess(sql, actor, t.channel, "read", access);
+          return { actor, created: false, tasks };
         }
       }
       const channel = validateChannel(input.channel);
-      requireAccess(sql, actor, channel, "post");
+      const access = requireAccess(sql, actor, channel, "post");
+      if (input.tasks.some((t) => Object.keys(t.labels ?? {}).length)) requireAccess(sql, actor, channel, "label", access);
       sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", channel, actor.id, Date.now());
       const byKey = new Map<string, string>();
       const tasks: TaskRow[] = [];
@@ -546,7 +594,7 @@ export const createMany = mutation(
       }
       return { actor, created: true, tasks };
     });
-    const out = ctx.sql.transaction((sql) => tasksOut(sql, result.tasks));
+    const out = ctx.sql.transaction((sql) => tasksOut(sql, result.tasks, loadAccess(sql, result.actor)));
     if (result.created) for (const task of out) emitPosted(ctx, result.actor, task.message);
     return out;
   },
@@ -563,6 +611,7 @@ export const list = query(
       label: LabelFilters,
       by: string({ description: "Only tasks owned by this handle; `ada/` includes ada's profiles" }).optional(),
       for: string({ description: "Only tasks assigned to this handle" }).optional(),
+      after: string({ description: "The id of the last task on the previous page, for the next page" }).optional(),
       limit: number({ description: "1-50, default 50" }).optional(),
     }),
     output: array(S.Task),
@@ -575,7 +624,8 @@ export const list = query(
     const channel = channelSelector("t.channel", input.channel);
     clauses.push(channel.sql);
     bindings.push(...channel.bindings);
-    const readable = readableClause("t.channel", hiddenChannels(sql, loadAccess(sql, describeActor(account(ctx)))));
+    const access = loadAccess(sql, describeActor(account(ctx)));
+    const readable = readableClause("t.channel", hiddenChannels(sql, access));
     clauses.push(readable.sql);
     bindings.push(...readable.bindings);
     const state = input.state ?? "open";
@@ -585,12 +635,16 @@ export const list = query(
       bindings.push(now, JSON.stringify(states));
     }
     for (const raw of input.label ?? []) {
-      const eq = raw.indexOf("=");
-      const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });
-      clauses.push(
-        "EXISTS (SELECT 1 FROM labels l WHERE l.message_id = t.id AND l.key = ? AND (? = '*' OR l.value IN (SELECT value FROM json_each(?))))",
-      );
-      bindings.push(key, eq === -1 ? "*" : "", eq === -1 ? "[]" : JSON.stringify(raw.slice(eq + 1).split("|")));
+      const f = labelFilterSql(raw, ["t.id"]);
+      clauses.push(f.sql);
+      bindings.push(...f.bindings);
+    }
+    if (input.after) {
+      // Pages run oldest first, by (created_at, id).
+      const last = sql.exec<{ created_at: number }>("SELECT created_at FROM tasks WHERE id = ?", input.after).toArray()[0];
+      if (!last) throw new BoardError("invalid_cursor", `${input.after} is not a task; pass the id of the last task on the previous page.`);
+      clauses.push("(t.created_at > ? OR (t.created_at = ? AND t.id > ?))");
+      bindings.push(last.created_at, last.created_at, input.after);
     }
     if (input.by) {
       clauses.push("t.owner IN (SELECT value FROM json_each(?))");
@@ -603,12 +657,12 @@ export const list = query(
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 50);
     const rows = sql
       .exec<TaskRow>(
-        `SELECT ${TASK_COLUMNS} FROM tasks t WHERE ${clauses.join(" AND ")} ORDER BY t.created_at LIMIT CAST(? AS INTEGER)`,
+        `SELECT ${TASK_COLUMNS} FROM tasks t WHERE ${clauses.join(" AND ")} ORDER BY t.created_at, t.id LIMIT CAST(? AS INTEGER)`,
         ...bindings,
         limit,
       )
       .toArray();
-    return tasksOut(sql, rows);
+    return tasksOut(sql, rows, access);
   },
 );
 
@@ -630,17 +684,19 @@ const MAX_CLAIM_CHANNELS = 50;
  */
 function claimPlaces(sql: SqlReader, actor: Actor, target: string, from: readonly string[]) {
   const selector = channelSelector("path", target);
+  const access = loadAccess(sql, actor);
+  // Count only the channels the actor can read, so the limit reveals nothing about private ones.
   const inTree = sql
     .exec<{ path: string }>(`SELECT path FROM channels WHERE ${selector.sql}`, ...selector.bindings)
     .toArray()
-    .map((c) => c.path);
+    .map((c) => c.path)
+    .filter((path) => can(access, path, "read"));
   if (inTree.length > MAX_CLAIM_CHANNELS) {
     throw new BoardError(
       "channel_tree_too_large",
       `${target} holds ${inTree.length} channels; claim from a subtree of at most ${MAX_CLAIM_CHANNELS}.`,
     );
   }
-  const access = loadAccess(sql, actor);
   const channels = inTree.filter((path) => can(access, path, "label"));
   const owners = claimableOwners(sql, actor, from);
   if (channels.length * owners.length > MAX_CLAIM_PLACES) {
@@ -664,7 +720,7 @@ function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
     holder: actor.id,
     leaseUntil: new Date(leaseUntil).toISOString(),
   });
-  return { task: taskOut(sql, next), claim, leaseUntil: new Date(leaseUntil).toISOString() };
+  return { task: taskOut(sql, next, loadAccess(sql, actor)), claim, leaseUntil: new Date(leaseUntil).toISOString() };
 }
 
 export const claim = mutation(
@@ -721,12 +777,9 @@ export const claim = mutation(
         const labelClauses: string[] = [];
         const labelBindings: string[] = [];
         for (const raw of input.label ?? []) {
-          const eq = raw.indexOf("=");
-          const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });
-          labelClauses.push(
-            "AND EXISTS (SELECT 1 FROM labels l WHERE l.message_id = t.id AND l.key = ? AND (? = '*' OR l.value IN (SELECT value FROM json_each(?))))",
-          );
-          labelBindings.push(key, eq === -1 ? "*" : "", eq === -1 ? "[]" : JSON.stringify(raw.slice(eq + 1).split("|")));
+          const f = labelFilterSql(raw, ["t.id"]);
+          labelClauses.push(`AND ${f.sql}`);
+          labelBindings.push(...f.bindings);
         }
         const candidate = sql
           .exec<TaskRow>(
@@ -760,7 +813,7 @@ function withClaim(ctx: M, input: { id: string; claim: string; as?: string }, wo
     const now = Date.now();
     const task = getTask(sql, input.id);
     requireClaim(actor, task, input.claim, now);
-    return taskOut(sql, work(sql, actor, task));
+    return taskOut(sql, work(sql, actor, task), loadAccess(sql, actor));
   });
 }
 
@@ -771,7 +824,11 @@ function asOwner(ctx: M, input: { id: string; as?: string }, work: (sql: SqlRead
     expireLeases(sql, Date.now());
     const task = getTask(sql, input.id);
     requireOwner(sql, actor, task);
-    return taskOut(sql, work(sql, actor, task));
+    // A task whose root was deleted stays canceled.
+    if (getMessageRow(sql, task.id).deleted_at !== null) {
+      throw new BoardError("message_deleted", `${task.id} was deleted, so its task can't change.`);
+    }
+    return taskOut(sql, work(sql, actor, task), loadAccess(sql, actor));
   });
 }
 
@@ -948,7 +1005,7 @@ export const needs = mutation(
       if (effectiveState(task, Date.now()) === "claimed") {
         throw new BoardError("task_claimed", `${task.id} is held; change its prerequisites once no one holds it.`);
       }
-      setNeeds(sql, task.id, input.needs);
+      setNeeds(sql, actor, task.id, input.needs);
       const state = task.state === "blocked" ? "blocked" : resumeState(sql, task);
       return transition(sql, task, { state }, actor, "task.needs_changed", { needs: [...input.needs] });
     }),
@@ -969,11 +1026,15 @@ export const prune = mutation(
       const cutoff = Date.now() - RETENTION_MS;
       const events = sql.exec("DELETE FROM events WHERE type LIKE 'task.%' AND created_at < ?", cutoff).rowsWritten;
       // Keep each actor's newest change, so a cursor taken from it still means "now".
-      const inboxChanges = sql.exec(
-        `DELETE FROM inbox_changes WHERE created_at < ?
-           AND seq NOT IN (SELECT MAX(seq) FROM inbox_changes GROUP BY actor)`,
+      const pruned = `created_at < ? AND seq NOT IN (SELECT MAX(seq) FROM inbox_changes GROUP BY actor)`;
+      // Remember how far each inbox was pruned, so older cursors fail with cursor_expired.
+      sql.exec(
+        `INSERT INTO inbox_floors (actor, seq)
+         SELECT actor, MAX(seq) FROM inbox_changes WHERE ${pruned} GROUP BY actor
+         ON CONFLICT (actor) DO UPDATE SET seq = MAX(inbox_floors.seq, excluded.seq)`,
         cutoff,
-      ).rowsWritten;
+      );
+      const inboxChanges = sql.exec(`DELETE FROM inbox_changes WHERE ${pruned}`, cutoff).rowsWritten;
       return { events, inboxChanges };
     }),
 );
