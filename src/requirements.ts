@@ -1,4 +1,5 @@
 import { boolean, event, object, string } from "apps";
+import { github } from "./github.js";
 import { identity } from "./identity.js";
 
 /**
@@ -26,5 +27,7 @@ export const messagePosted = event({
 
 export const requirements = {
   user: { accounts: { identity } },
+  // The team's GitHub account for sync. Optional: with none linked, sync is off.
+  app: { accounts: { github: github.many() } },
   events: { "message.posted": messagePosted },
 };

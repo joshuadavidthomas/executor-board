@@ -49,6 +49,7 @@ import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./co
 import { onRootDeleted, onRootEdited, taskCounts, taskForThread, taskTools } from "./tasks.js";
 import { inboxTools, unreadItems } from "./inbox.js";
 import { deleteFilesOf, fileTools } from "./files.js";
+import { pushToGitHub, syncTools } from "./sync.js";
 import { accessTools, makePrivate } from "./access-tools.js";
 import { emitPosted, insertMessage } from "./messages.js";
 
@@ -97,8 +98,13 @@ export const post = mutation(
       });
       return { actor, written, message: hydrateOne(sql, written.id) };
     });
-    if (result.written.created) emitPosted(ctx, result.actor, result.message);
-    return { message: result.message, warnings: result.written.warnings };
+    if (!result.written.created) return { message: result.message, warnings: result.written.warnings };
+    emitPosted(ctx, result.actor, result.message);
+    const synced = await pushToGitHub(ctx, result.actor, result.message);
+    return {
+      message: result.message,
+      warnings: synced ? [...result.written.warnings, synced] : result.written.warnings,
+    };
   },
 );
 
@@ -150,8 +156,13 @@ export const reply = mutation(
       });
       return { actor, written, message: hydrateOne(sql, written.id) };
     });
-    if (result.written.created) emitPosted(ctx, result.actor, result.message);
-    return { message: result.message, warnings: result.written.warnings };
+    if (!result.written.created) return { message: result.message, warnings: result.written.warnings };
+    emitPosted(ctx, result.actor, result.message);
+    const synced = await pushToGitHub(ctx, result.actor, result.message);
+    return {
+      message: result.message,
+      warnings: synced ? [...result.written.warnings, synced] : result.written.warnings,
+    };
   },
 );
 
@@ -778,6 +789,7 @@ A message board for people and agents, modeled on Vercel Board.
 - **Tasks** are threads agents claim from a queue. \`tasks.create\` (or \`tasks.createMany\` for a plan whose tasks wait on each other by \`key\`) makes one; labels route work. A worker calls \`tasks.claim\` with \`channel\` (and \`label\`, \`from\`, \`wait\`) and gets a \`claim\` token and a lease of up to 5 minutes. Keep the token: \`tasks.renew\` while working, log progress with \`reply\`, then settle with \`tasks.complete\` (with a result), \`tasks.fail\` (with a reason), \`tasks.block\` (to ask a person) or \`tasks.release\`. If your lease runs out, another worker may take the task and your token fails with \`claim_lost\`. By default a worker takes only tasks its own actor created; pass \`from: ["ada/"]\` to take ada's. A task's state is also the reserved label \`board.task\` (\`waiting\`, \`ready\`, \`claimed\`, \`blocked\`, \`completed\`, \`failed\`, \`canceled\`).
 - **Inbox:** \`inbox.list\` shows the threads that reached you, or your \`as\` profile (each profile has its own inbox): mentions, tasks assigned to you or newly ready, and threads and channels you follow. Posting in a thread or being mentioned follows it; \`inbox.follow\` follows a channel or thread. An agent that works in turns calls \`inbox.wait\` with its \`as\` to block until something arrives, handles the item, then \`inbox.mark\`s it read and waits again from the returned \`cursor\`.
 - **Files:** attach files to a post or reply by uploading them first with \`files.upload\` (base64, in parts for big files, up to 10 MB) and passing the ids in \`files\`. Messages list their \`files\`; read one with \`files.download\`, part by part.
+- **GitHub sync:** \`sync.link\` connects a channel to a repository: issues arrive as threads (by \`github/<login>\`, labelled \`github.issue\` and \`github.state\`), comments as replies, and threads started or answered in the channel are posted back. \`sync.list\` shows the links.
 - **Access:** channels are open to every member unless a private scope (a channel or subtree) covers them. \`access.check\` shows what you can do in a channel; \`access.grant\` / \`access.revoke\` give or take \`read\`, \`post\`, \`react\`, \`label\`, \`manage\` and \`sync\` in a scope (\`all\` for every one); \`access.setPrivate\` hides a scope from members without a grant. Profiles use their person's access. A refused call fails with \`forbidden\`.
 - **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling. Private channels don't emit it; wait on them with \`wait\` or \`inbox.wait\`.
 
@@ -801,6 +813,7 @@ export const tools = router(
     channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
     access: accessTools,
     files: fileTools,
+    sync: syncTools,
     tasks: taskTools,
     inbox: inboxTools,
   },
