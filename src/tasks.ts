@@ -25,6 +25,7 @@ import {
 import { account, As, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
 import { actorsForHandle, canModify, ensureActor, normalizeProfile, type Actor } from "./identity.js";
+import { deliverTask } from "./inbox.js";
 import { emitPosted, insertMessage } from "./messages.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
@@ -152,6 +153,7 @@ function readyDependents(sql: SqlReader, completedId: string, actor: Actor) {
   for (const task of waiting) {
     if (incompleteNeeds(sql, task.id) === 0) {
       transition(sql, task, { state: "ready" }, actor, "task.ready", { after: completedId });
+      deliverTask(sql, task, "ready", actor);
     }
   }
 }
@@ -259,10 +261,12 @@ function createTaskRow(
   setNeeds(sql, id, needs);
   const state = incompleteNeeds(sql, id) > 0 ? "waiting" : "ready";
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, id).one();
-  return transition(sql, task, { state }, actor, "task.created", {
+  const created = transition(sql, task, { state }, actor, "task.created", {
     ...(needs.length ? { needs: [...needs] } : {}),
     ...(assignee ? { assignee } : {}),
   });
+  if (assignee) deliverTask(sql, created, "assigned", actor);
+  return created;
 }
 
 // ---------------------------------------------------------------------------
@@ -848,7 +852,9 @@ const assign = mutation(
       requireOpen(task);
       if (!input.pool === !input.to) throw new BoardError("invalid_input", "Give either `to` or `pool: true`.");
       const assignee = input.to ? profileOf(sql, task.owner, input.to) : null;
-      return transition(sql, task, { state: task.state, assignee }, actor, "task.assigned", { assignee });
+      const assigned = transition(sql, task, { state: task.state, assignee }, actor, "task.assigned", { assignee });
+      if (assignee) deliverTask(sql, assigned, "assigned", actor);
+      return assigned;
     }),
 );
 

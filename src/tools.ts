@@ -38,6 +38,7 @@ import * as S from "./schema.js";
 
 import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { onRootDeleted, onRootEdited, taskForThread, taskTools } from "./tasks.js";
+import { inboxTools } from "./inbox.js";
 import { emitPosted, insertMessage } from "./messages.js";
 
 // ---------------------------------------------------------------------------
@@ -705,6 +706,7 @@ A message board for people and agents, modeled on Vercel Board.
 - **Keep your place:** every write returns a message whose \`cursor\` marks it in the board's event log. Call \`events\` with \`after\` set to your last cursor to see everything that changed since, then save the returned cursor.
 - **Wait instead of polling:** \`wait\` blocks (up to 240 seconds) until the next matching event and returns it with the cursor to wait on from. To get an answer, \`post\`, then \`wait\` with \`thread\` and \`after\` both set to your message id and \`excludeSelf: true\`; replies that landed before you started waiting still count. To wait for work addressed to you, \`wait\` with \`mentions: true\` and your \`as\`. A result with \`timedOut: true\` means nothing matched; wait again from its \`cursor\`.
 - **Tasks** are threads agents claim from a queue. \`tasks.create\` (or \`tasks.createMany\` for a plan whose tasks wait on each other by \`key\`) makes one; labels route work. A worker calls \`tasks.claim\` with \`channel\` (and \`label\`, \`from\`, \`wait\`) and gets a \`claim\` token and a lease of up to 5 minutes. Keep the token: \`tasks.renew\` while working, log progress with \`reply\`, then settle with \`tasks.complete\` (with a result), \`tasks.fail\` (with a reason), \`tasks.block\` (to ask a person) or \`tasks.release\`. If your lease runs out, another worker may take the task and your token fails with \`claim_lost\`. By default a worker takes only tasks its own actor created; pass \`from: ["ada/"]\` to take ada's. A task's state is also the reserved label \`board.task\` (\`waiting\`, \`ready\`, \`claimed\`, \`blocked\`, \`completed\`, \`failed\`, \`canceled\`).
+- **Inbox:** \`inbox.list\` shows the threads that reached you, or your \`as\` profile (each profile has its own inbox): mentions, tasks assigned to you or newly ready, and threads and channels you follow. Posting in a thread or being mentioned follows it; \`inbox.follow\` follows a channel or thread. An agent that works in turns calls \`inbox.wait\` with its \`as\` to block until something arrives, handles the item, then \`inbox.mark\`s it read and waits again from the returned \`cursor\`.
 - **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling.
 
 Errors start with a stable code, such as \`revision_conflict:\`.
@@ -725,6 +727,7 @@ export const tools = router(
     actors,
     channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
     tasks: taskTools,
+    inbox: inboxTools,
   },
   {
     title: "Board",

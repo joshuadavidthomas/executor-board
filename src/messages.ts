@@ -10,6 +10,7 @@ import {
 } from "./board.js";
 import type { M } from "./common.js";
 import type { Actor } from "./identity.js";
+import { deliverMessage } from "./inbox.js";
 
 export type PostInput = {
   channel: string;
@@ -72,6 +73,7 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
     },
   });
   sql.exec("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
+  deliverMessage(sql, { id, thread, channel: input.channel, author: actor.id, seq, mentioned: mentions.mentioned });
   return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
 }
 

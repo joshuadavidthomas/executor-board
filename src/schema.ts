@@ -110,3 +110,35 @@ export const WaitResult = object({
   cursor: string({ description: "Pass as `after` to wait for the next event" }),
   timedOut: boolean(),
 });
+
+export const InboxItem = object({
+  item: string({ description: "The thread's first message id (or an added reply's id); pass it to mark, snooze and remove" }),
+  thread: string(),
+  channel: string(),
+  first: Message,
+  last: Message.optional(),
+  reasons: array(string({ description: "mention, task, thread, channel or added" })),
+  unread: boolean(),
+  unreadCount: number({ description: "Unread messages in the item, up to 1,000" }),
+  unreadTask: string({ description: "`assigned` or `ready` until you read the item" }).optional(),
+  snoozedUntil: string().optional(),
+  updatedAt: string(),
+});
+
+export const InboxList = object({
+  items: array(InboxItem),
+  cursor: string({ description: "Pass to `inbox.wait` as `after` to miss nothing after this list" }),
+  before: string({ description: "Pass as `before` for the next, older page" }).optional(),
+});
+
+export const InboxWait = object({
+  change: string().optional(),
+  item: InboxItem.optional(),
+  cursor: string({ description: "Pass as `after` to wait for the next arrival" }),
+  timedOut: boolean(),
+});
+
+export const Follows = object({
+  channels: array(object({ channel: string(), since: string() })),
+  threads: array(object({ thread: string(), how: string(), since: string(), root: Message.optional() })),
+});
