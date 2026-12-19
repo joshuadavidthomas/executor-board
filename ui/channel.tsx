@@ -17,7 +17,8 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
   const canPost = check.data === undefined || perms.includes("post");
   const [showAccess, setShowAccess] = useState(false);
   const isPrivate = check.data?.private ?? false;
-  const repo = useLive(live.sync()).data?.links.find((l) => l.channel === channel)?.repo;
+  const repos = (useLive(live.sync()).data?.links ?? []).filter((l) => l.pulls === channel || l.issues === channel).map((l) => l.repo);
+  const repo = repos.length ? repos.join(", ") : undefined;
   return (
     <>
       <PageHeader

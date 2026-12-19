@@ -301,6 +301,11 @@ export function MessageView({ message, me }: { message: Message; me: Actor | und
         </div>
         <Text text={message.text} />
         <Attachments files={message.files} />
+        {message.syncError && (
+          <p className="mt-1 text-sm/6 text-rose-700" role="status">
+            Couldn't send to GitHub: {message.syncError}
+          </p>
+        )}
         {(labels || message.reactions.length > 0 || picking) && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {message.reactions.map((r) => {

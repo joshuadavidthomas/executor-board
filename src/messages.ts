@@ -23,6 +23,10 @@ export type PostInput = {
   blocks?: readonly unknown[];
   files?: readonly string[];
   idempotencyKey?: string;
+  /** Keep off every synced platform; on a root, the whole thread. */
+  noSync?: boolean;
+  /** False for text from another platform, whose @names aren't board handles. */
+  resolveMentions?: boolean;
 };
 
 /** Insert a root or reply with its labels and mentions. Runs inside a transaction. */
@@ -40,12 +44,15 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
   const labels = Object.entries(input.labels ?? {}).map(
     ([key, value]) => [validateLabelKey(key), validateLabelValue(key, value)] as const,
   );
-  const mentions = resolveMentions(sql, validateText(input.text));
+  const mentions =
+    input.resolveMentions === false
+      ? { text: validateText(input.text), mentioned: [] as string[], warnings: [] as string[] }
+      : resolveMentions(sql, validateText(input.text));
   const id = `msg_${crypto.randomUUID()}`;
   const now = Date.now();
   sql.exec(
-    `INSERT INTO messages (id, channel, re, reply_to, author, text, blocks, idempotency_key, posted_seq, activity_seq, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+    `INSERT INTO messages (id, channel, re, reply_to, author, text, blocks, idempotency_key, no_sync, posted_seq, activity_seq, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
     id,
     input.channel,
     input.re,
@@ -54,6 +61,7 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
     mentions.text,
     JSON.stringify(input.blocks ?? []),
     input.idempotencyKey ?? null,
+    input.noSync ? 1 : 0,
     now,
   );
   if (input.files?.length) attachFiles(sql, actor, id, input.files);

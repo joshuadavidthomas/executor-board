@@ -1,7 +1,7 @@
 import { appInterval, defineApp } from "apps";
 import { requirements } from "./src/requirements.js";
 import { sweepFiles } from "./src/files.js";
-import { githubWebhook } from "./src/sync.js";
+import { githubWebhook, retry } from "./src/sync.js";
 import { sweep } from "./src/tasks.js";
 import { tools } from "./src/tools.js";
 
@@ -13,5 +13,7 @@ export default defineApp(requirements, {
     expireLeases: appInterval({ minutes: 1 }, sweep, {}),
     // Remove uploads nobody attached within a day.
     sweepFiles: appInterval({ minutes: 60 }, sweepFiles, {}),
+    // Retry board replies that didn't reach GitHub.
+    syncRetry: appInterval({ minutes: 1 }, retry, {}),
   },
 });

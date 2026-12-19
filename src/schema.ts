@@ -33,6 +33,8 @@ export const Message = object({
   mentions: array(ActorRef),
   blocks: array(json()),
   files: array(FileRef),
+  noSync: boolean({ description: "Kept off every synced platform" }).optional(),
+  syncError: string({ description: "Why this message couldn't be sent to a synced platform" }).optional(),
   revision: number(),
   deleted: boolean(),
   cursor: string(),
@@ -205,14 +207,23 @@ export const Download = object({
   messageId: string().optional(),
 });
 
-const SyncLink = object({
-  channel: string(),
+export const SyncLink = object({
+  provider: string(),
   repo: string(),
+  pulls: string({ description: "Channel pull requests sync with" }).optional(),
+  issues: string({ description: "Channel issues sync with" }).optional(),
+  sendReplies: boolean({ description: "Whether replies written on the board go back to GitHub" }),
   createdAt: string(),
 });
 
 export const SyncStatus = object({
   githubLinked: boolean({ description: "Whether a GitHub account is linked to the board for everyone" }),
   links: array(SyncLink),
-  threads: number({ description: "Board messages synced with GitHub" }),
+});
+
+export const SyncCopies = object({
+  threads: array(object({ provider: string(), repo: string(), kind: string(), number: number(), url: string().optional() })),
+  messageUrl: string({ description: "This message's own copy on GitHub" }).optional(),
+  delivery: string({ description: "For a reply going to GitHub: pending, sending, done or failed" }).optional(),
+  error: string().optional(),
 });

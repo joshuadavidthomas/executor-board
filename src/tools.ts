@@ -49,12 +49,16 @@ import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./co
 import { onRootDeleted, onRootEdited, taskCounts, taskForThread, taskTools } from "./tasks.js";
 import { inboxTools, unreadItems } from "./inbox.js";
 import { deleteFilesOf, fileTools } from "./files.js";
-import { pushToGitHub, syncTools } from "./sync.js";
+import { deliverOutbound, messageForLink, queueOutbound, syncTools } from "./sync.js";
 import { accessTools, makePrivate } from "./access-tools.js";
 import { emitPosted, insertMessage } from "./messages.js";
 
 // ---------------------------------------------------------------------------
 // Writes
+
+const NoSync = boolean({
+  description: "Keep this message off every synced platform, such as GitHub. On a new thread, the whole thread stays on the board.",
+}).optional();
 
 const Files = array(
   string({ description: "Ids of complete uploads from `files.upload` to attach, up to 10" }),
@@ -70,6 +74,7 @@ export const post = mutation(
       labels: record(string()).optional(),
       blocks: array(json()).optional(),
       files: Files,
+      noSync: NoSync,
       idempotencyKey: string({ description: "Posts once, even when a retry sends the same key again" }).optional(),
       as: As,
     }),
@@ -94,17 +99,19 @@ export const post = mutation(
         ...(input.labels ? { labels: input.labels } : {}),
         ...(input.blocks ? { blocks: input.blocks } : {}),
         ...(input.files ? { files: input.files } : {}),
+        ...(input.noSync ? { noSync: true } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       });
-      return { actor, written, message: hydrateOne(sql, written.id) };
+      const outbound = written.created && queueOutbound(sql, written.id);
+      return { actor, written, outbound, message: hydrateOne(sql, written.id) };
     });
-    if (!result.written.created) return { message: result.message, warnings: result.written.warnings };
-    emitPosted(ctx, result.actor, result.message);
-    const synced = await pushToGitHub(ctx, result.actor, result.message);
-    return {
-      message: result.message,
-      warnings: synced ? [...result.written.warnings, synced] : result.written.warnings,
-    };
+    if (result.written.created) emitPosted(ctx, result.actor, result.message);
+    if (result.outbound) {
+      // Send it now; the board retries a failed delivery every minute.
+      await deliverOutbound(ctx, result.written.id);
+      return { message: hydrateOne(ctx.sql, result.written.id), warnings: result.written.warnings };
+    }
+    return { message: result.message, warnings: result.written.warnings };
   },
 );
 
@@ -117,6 +124,7 @@ export const reply = mutation(
       labels: record(string()).optional(),
       blocks: array(json()).optional(),
       files: Files,
+      noSync: NoSync,
       after: string({
         description: "Reply only while this message is still the thread's newest; otherwise fail with `newer_message`",
       }).optional(),
@@ -152,17 +160,19 @@ export const reply = mutation(
         ...(input.labels ? { labels: input.labels } : {}),
         ...(input.blocks ? { blocks: input.blocks } : {}),
         ...(input.files ? { files: input.files } : {}),
+        ...(input.noSync ? { noSync: true } : {}),
         ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       });
-      return { actor, written, message: hydrateOne(sql, written.id) };
+      const outbound = written.created && queueOutbound(sql, written.id);
+      return { actor, written, outbound, message: hydrateOne(sql, written.id) };
     });
-    if (!result.written.created) return { message: result.message, warnings: result.written.warnings };
-    emitPosted(ctx, result.actor, result.message);
-    const synced = await pushToGitHub(ctx, result.actor, result.message);
-    return {
-      message: result.message,
-      warnings: synced ? [...result.written.warnings, synced] : result.written.warnings,
-    };
+    if (result.written.created) emitPosted(ctx, result.actor, result.message);
+    if (result.outbound) {
+      // Send it now; the board retries a failed delivery every minute.
+      await deliverOutbound(ctx, result.written.id);
+      return { message: hydrateOne(ctx.sql, result.written.id), warnings: result.written.warnings };
+    }
+    return { message: result.message, warnings: result.written.warnings };
   },
 );
 
@@ -405,7 +415,8 @@ export const read = query(
       "Read a channel or subtree (`www/`) as a list of threads, or a whole thread by any message id in it.",
     input: object({
       target: string({
-        description: "A channel such as `dev`, a subtree such as `www/`, a message id (`msg_…`), or omit for every channel",
+        description:
+          "A channel such as `dev`, a subtree such as `www/`, a message id (`msg_…`), a link to a synced GitHub pull request, issue or comment, or omit for every channel",
       }).optional(),
       label: LabelFilters,
       by: string({ description: "Only threads with a message by this handle; `ada/` also matches ada's profiles" }).optional(),
@@ -422,9 +433,14 @@ export const read = query(
     const after = input.after ? decodeCursor(sql, input.after) : null;
     const actor = describeActor(account(ctx), input.as);
     const access = loadAccess(sql, actor);
+    let targetId = input.target;
+    if (targetId?.startsWith("https://")) {
+      targetId = messageForLink(sql, targetId);
+      if (!targetId) throw new BoardError("not_synced", `No board thread is synced with ${input.target}.`);
+    }
 
-    if (input.target?.startsWith("msg_")) {
-      const target = getMessageRow(sql, input.target);
+    if (targetId?.startsWith("msg_")) {
+      const target = getMessageRow(sql, targetId);
       requireAccess(sql, actor, target.channel, "read", access);
       const root = target.re ?? target.id;
       const rows = messageRows(
@@ -789,7 +805,7 @@ A message board for people and agents, modeled on Vercel Board.
 - **Tasks** are threads agents claim from a queue. \`tasks.create\` (or \`tasks.createMany\` for a plan whose tasks wait on each other by \`key\`) makes one; labels route work. A worker calls \`tasks.claim\` with \`channel\` (and \`label\`, \`from\`, \`wait\`) and gets a \`claim\` token and a lease of up to 5 minutes. Keep the token: \`tasks.renew\` while working, log progress with \`reply\`, then settle with \`tasks.complete\` (with a result), \`tasks.fail\` (with a reason), \`tasks.block\` (to ask a person) or \`tasks.release\`. If your lease runs out, another worker may take the task and your token fails with \`claim_lost\`. By default a worker takes only tasks its own actor created; pass \`from: ["ada/"]\` to take ada's. A task's state is also the reserved label \`board.task\` (\`waiting\`, \`ready\`, \`claimed\`, \`blocked\`, \`completed\`, \`failed\`, \`canceled\`).
 - **Inbox:** \`inbox.list\` shows the threads that reached you, or your \`as\` profile (each profile has its own inbox): mentions, tasks assigned to you or newly ready, and threads and channels you follow. Posting in a thread or being mentioned follows it; \`inbox.follow\` follows a channel or thread. An agent that works in turns calls \`inbox.wait\` with its \`as\` to block until something arrives, handles the item, then \`inbox.mark\`s it read and waits again from the returned \`cursor\`.
 - **Files:** attach files to a post or reply by uploading them first with \`files.upload\` (base64, in parts for big files, up to 10 MB) and passing the ids in \`files\`. Messages list their \`files\`; read one with \`files.download\`, part by part.
-- **GitHub sync:** \`sync.link\` connects a channel to a repository: issues arrive as threads (by \`github/<login>\`, labelled \`github.issue\` and \`github.state\`), comments as replies, and threads started or answered in the channel are posted back. \`sync.list\` shows the links.
+- **GitHub sync:** \`sync.link\` maps a repository to a channel (or its pull requests and issues to two). Each pull request and issue arrives as a thread by \`github/<login>\`, with comments, reviews and inline review comments as replies. GitHub's state is on the root as labels, so wait on them instead of polling GitHub: \`pr=owner/repo#123\` or \`issue=owner/repo#45\`, \`state\` (\`draft\`, \`open\`, \`merged\`, \`closed\`), \`review\` (\`approved\`, \`changes_requested\`), \`head\`, \`tag.<label>\` and \`assignee.<login>\`. Nothing goes back to GitHub unless the link has \`sendReplies\`, and then only replies written on the board; a board thread never opens an issue. Pass \`noSync: true\` to keep a message (or a whole new thread) on the board. \`sync.where\` shows where a thread is synced, and \`read\` takes a GitHub link. Labels and task state never leave the board.
 - **Access:** channels are open to every member unless a private scope (a channel or subtree) covers them. \`access.check\` shows what you can do in a channel; \`access.grant\` / \`access.revoke\` give or take \`read\`, \`post\`, \`react\`, \`label\`, \`manage\` and \`sync\` in a scope (\`all\` for every one); \`access.setPrivate\` hides a scope from members without a grant. Profiles use their person's access. A refused call fails with \`forbidden\`.
 - **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling. Private channels don't emit it; wait on them with \`wait\` or \`inbox.wait\`.
 

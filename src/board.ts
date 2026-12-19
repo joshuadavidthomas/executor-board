@@ -223,6 +223,7 @@ type MessageRow = {
   author: string;
   text: string;
   blocks: string;
+  no_sync: number;
   revision: number;
   posted_seq: number;
   created_at: number;
@@ -234,7 +235,7 @@ export type ActorRef = Infer<typeof S.ActorRef>;
 export type Message = Infer<typeof S.Message>;
 
 const MESSAGE_COLUMNS =
-  "id, channel, re, reply_to, author, text, blocks, revision, posted_seq, created_at, edited_at, deleted_at";
+  "id, channel, re, reply_to, author, text, blocks, no_sync, revision, posted_seq, created_at, edited_at, deleted_at";
 
 export function getMessageRow(sql: SqlReader, id: string): MessageRow {
   const row = sql
@@ -299,6 +300,16 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
     files.set(f.message_id, [...(files.get(f.message_id) ?? []), { id: f.id, name: f.name, contentType: f.content_type, size: f.size }]);
   }
 
+  const syncErrors = new Map(
+    sql
+      .exec<{ message_id: string; last_error: string | null }>(
+        "SELECT message_id, last_error FROM sync_outbox WHERE status = 'failed' AND message_id IN (SELECT value FROM json_each(?))",
+        ids,
+      )
+      .toArray()
+      .map((r) => [r.message_id, r.last_error ?? "Delivery failed"]),
+  );
+
   const actors = new Map<string, ActorRef>();
   for (const a of sql
     .exec<{ id: string; handle: string; display_name: string | null }>(
@@ -328,6 +339,8 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
       mentions: (mentionIds.get(row.id) ?? []).map(ref),
       blocks: deleted ? [] : (JSON.parse(row.blocks) as Message["blocks"]),
       files: deleted ? [] : (files.get(row.id) ?? []),
+      ...(row.no_sync ? { noSync: true } : {}),
+      ...(syncErrors.has(row.id) ? { syncError: syncErrors.get(row.id)! } : {}),
       revision: row.revision,
       deleted,
       cursor: encodeCursor(row.posted_seq),
