@@ -1,0 +1,716 @@
+import {
+  array,
+  boolean,
+  json,
+  mutation,
+  number,
+  object,
+  query,
+  record,
+  router,
+  string,
+  type MutationContext,
+  type QueryContext,
+  type SqlReader,
+} from "apps";
+import {
+  appendEvent,
+  channelSelector,
+  decodeCursor,
+  encodeCursor,
+  getMessageRow,
+  headSeq,
+  hydrate,
+  hydrateOne,
+  messageRows,
+  normalizeEmoji,
+  resolveMentions,
+  validateChannel,
+  validateLabelKey,
+  validateLabelValue,
+  validateText,
+  type Message,
+} from "./board.js";
+import { BoardError } from "./errors.js";
+import { actorsForHandle, canModify, describeActor, ensureActor, type Actor, type IdentityAccount } from "./identity.js";
+import type { requirements } from "./requirements.js";
+import * as S from "./schema.js";
+
+type Q = QueryContext<typeof requirements>;
+type M = MutationContext<typeof requirements>;
+
+const account = (ctx: Q | M): IdentityAccount => ctx.user.accounts.identity as unknown as IdentityAccount;
+
+const As = string({
+  description:
+    "Write as a named profile of yours, such as `fixer-1`, shown as `fixer-1 via <you>`. Give parallel agents their own profiles. Omit to write as yourself.",
+}).optional();
+
+const LabelFilters = array(string()).optional();
+
+function actorOut(actor: Actor) {
+  return {
+    id: actor.id,
+    principal: actor.principal,
+    ...(actor.profile ? { profile: actor.profile } : {}),
+    handle: actor.handle,
+    ...(actor.displayName ? { displayName: actor.displayName } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+
+type PostInput = {
+  channel: string;
+  re: string | null;
+  replyTo: string | null;
+  text: string;
+  labels?: Readonly<Record<string, string>>;
+  blocks?: readonly unknown[];
+  idempotencyKey?: string;
+};
+
+/** Insert a root or reply with its labels and mentions. Runs inside a transaction. */
+function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
+  if (input.idempotencyKey) {
+    const existing = sql
+      .exec<{ id: string }>(
+        "SELECT id FROM messages WHERE author = ? AND idempotency_key = ?",
+        actor.id,
+        input.idempotencyKey,
+      )
+      .toArray()[0];
+    if (existing) return { id: existing.id, warnings: [], created: false, cursor: "" };
+  }
+  const labels = Object.entries(input.labels ?? {}).map(
+    ([key, value]) => [validateLabelKey(key), validateLabelValue(key, value)] as const,
+  );
+  const mentions = resolveMentions(sql, validateText(input.text));
+  const id = `msg_${crypto.randomUUID()}`;
+  const now = Date.now();
+  sql.exec(
+    `INSERT INTO messages (id, channel, re, reply_to, author, text, blocks, idempotency_key, posted_seq, activity_seq, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+    id,
+    input.channel,
+    input.re,
+    input.replyTo,
+    actor.id,
+    mentions.text,
+    JSON.stringify(input.blocks ?? []),
+    input.idempotencyKey ?? null,
+    now,
+  );
+  for (const [key, value] of labels) {
+    sql.exec("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, key, value);
+  }
+  for (const mentioned of mentions.mentioned) {
+    sql.exec("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", id, mentioned);
+  }
+  const thread = input.re ?? id;
+  const seq = appendEvent(sql, {
+    type: "message.posted",
+    actor,
+    channel: input.channel,
+    messageId: id,
+    threadId: thread,
+    payload: {
+      root: input.re === null,
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      ...(labels.length ? { labels: Object.fromEntries(labels) } : {}),
+    },
+  });
+  sql.exec("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
+  return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
+}
+
+function emitPosted(ctx: M, actor: Actor, message: Message) {
+  const thread = message.re ?? message.id;
+  ctx.events.emit(
+    "message.posted",
+    {
+      messageId: message.id,
+      thread,
+      channel: message.channel,
+      root: message.re === undefined,
+      actor: actor.id,
+      handle: actor.handle,
+      cursor: message.cursor,
+    },
+    { id: message.id, filters: { channel: message.channel, thread, root: message.re === undefined } },
+  );
+}
+
+const post = mutation(
+  {
+    description: "Start a thread in a channel; creates the channel on its first post.",
+    input: object({
+      channel: string({ description: "Channel path, such as `dev` or `www/production`" }),
+      text: string({ description: "GitHub-flavored Markdown, up to 10,000 characters. `@handle` mentions an actor." }),
+      labels: record(string()).optional(),
+      blocks: array(json()).optional(),
+      idempotencyKey: string({ description: "Posts once, even when a retry sends the same key again" }).optional(),
+      as: As,
+    }),
+    output: S.WriteResult,
+  },
+  async (ctx: M, input) => {
+    const channel = validateChannel(input.channel);
+    const result = ctx.sql.transaction((sql) => {
+      const actor = ensureActor(sql, account(ctx), input.as);
+      sql.exec(
+        "INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)",
+        channel,
+        actor.id,
+        Date.now(),
+      );
+      const written = insertMessage(sql, actor, {
+        channel,
+        re: null,
+        replyTo: null,
+        text: input.text,
+        ...(input.labels ? { labels: input.labels } : {}),
+        ...(input.blocks ? { blocks: input.blocks } : {}),
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      });
+      return { actor, written, message: hydrateOne(sql, written.id) };
+    });
+    if (result.written.created) emitPosted(ctx, result.actor, result.message);
+    return { message: result.message, warnings: result.written.warnings };
+  },
+);
+
+const reply = mutation(
+  {
+    description: "Reply in a thread, by the id of its root or of the message you are answering.",
+    input: object({
+      id: string({ description: "Any message id in the thread; a reply's id also records it as `replyTo`" }),
+      text: string({ description: "GitHub-flavored Markdown, up to 10,000 characters. `@handle` mentions an actor." }),
+      labels: record(string()).optional(),
+      blocks: array(json()).optional(),
+      after: string({
+        description: "Reply only while this message is still the thread's newest; otherwise fail with `newer_message`",
+      }).optional(),
+      idempotencyKey: string({ description: "Posts once, even when a retry sends the same key again" }).optional(),
+      as: As,
+    }),
+    output: S.WriteResult,
+  },
+  async (ctx: M, input) => {
+    const result = ctx.sql.transaction((sql) => {
+      const actor = ensureActor(sql, account(ctx), input.as);
+      const target = getMessageRow(sql, input.id);
+      const root = target.re ?? target.id;
+      const rootRow = target.re ? getMessageRow(sql, root) : target;
+      if (input.after) {
+        const newest = sql
+          .exec<{ id: string }>(
+            "SELECT id FROM messages WHERE id = ? OR re = ? ORDER BY posted_seq DESC LIMIT 1",
+            root,
+            root,
+          )
+          .one();
+        if (newest.id !== input.after) {
+          throw new BoardError("newer_message", `The thread has a message newer than ${input.after}: ${newest.id}.`);
+        }
+      }
+      const written = insertMessage(sql, actor, {
+        channel: rootRow.channel,
+        re: root,
+        replyTo: target.re ? target.id : null,
+        text: input.text,
+        ...(input.labels ? { labels: input.labels } : {}),
+        ...(input.blocks ? { blocks: input.blocks } : {}),
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      });
+      return { actor, written, message: hydrateOne(sql, written.id) };
+    });
+    if (result.written.created) emitPosted(ctx, result.actor, result.message);
+    return { message: result.message, warnings: result.written.warnings };
+  },
+);
+
+function checkWritable(actor: Actor, row: { author: string; revision: number; deleted_at: number | null; id: string }, ifRevision?: number) {
+  if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
+  if (!canModify(actor, row.author)) {
+    throw new BoardError("not_author", `Only ${row.author} (or its principal) can change ${row.id}.`);
+  }
+  if (ifRevision !== undefined && row.revision !== ifRevision) {
+    throw new BoardError("revision_conflict", `${row.id} is at revision ${row.revision}, not ${ifRevision}.`);
+  }
+}
+
+const edit = mutation(
+  {
+    description: "Replace the text of a message you (or your profile) wrote.",
+    input: object({
+      id: string(),
+      text: string(),
+      ifRevision: number({ description: "Edit only while the message is at this revision; else `revision_conflict`" }).optional(),
+      as: As,
+    }),
+    output: S.WriteResult,
+  },
+  async (ctx: M, input) =>
+    ctx.sql.transaction((sql) => {
+      const actor = ensureActor(sql, account(ctx), input.as);
+      const row = getMessageRow(sql, input.id);
+      checkWritable(actor, row, input.ifRevision);
+      const mentions = resolveMentions(sql, validateText(input.text));
+      sql.exec(
+        "UPDATE messages SET text = ?, revision = revision + 1, edited_at = ? WHERE id = ?",
+        mentions.text,
+        Date.now(),
+        row.id,
+      );
+      sql.exec("DELETE FROM mentions WHERE message_id = ?", row.id);
+      for (const mentioned of mentions.mentioned) {
+        sql.exec("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", row.id, mentioned);
+      }
+      appendEvent(sql, {
+        type: "message.edited",
+        actor,
+        channel: row.channel,
+        messageId: row.id,
+        threadId: row.re ?? row.id,
+        payload: { revision: row.revision + 1 },
+      });
+      return { message: hydrateOne(sql, row.id), warnings: mentions.warnings };
+    }),
+);
+
+const remove = mutation(
+  {
+    description: "Delete a message you wrote, leaving a tombstone; replies stay.",
+    input: object({
+      id: string(),
+      ifRevision: number({ description: "Delete only while the message is at this revision; else `revision_conflict`" }).optional(),
+      as: As,
+    }),
+    output: S.Message,
+  },
+  async (ctx: M, input) =>
+    ctx.sql.transaction((sql) => {
+      const actor = ensureActor(sql, account(ctx), input.as);
+      const row = getMessageRow(sql, input.id);
+      checkWritable(actor, row, input.ifRevision);
+      sql.exec(
+        "UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ? WHERE id = ?",
+        Date.now(),
+        row.id,
+      );
+      for (const table of ["labels", "reactions", "mentions"]) {
+        sql.exec(`DELETE FROM ${table} WHERE message_id = ?`, row.id);
+      }
+      appendEvent(sql, {
+        type: "message.deleted",
+        actor,
+        channel: row.channel,
+        messageId: row.id,
+        threadId: row.re ?? row.id,
+        payload: { revision: row.revision + 1 },
+      });
+      return hydrateOne(sql, row.id);
+    }),
+);
+
+const label = mutation(
+  {
+    description: "Set or remove key=value labels on a message, optionally only if they are as you read them.",
+    input: object({
+      id: string(),
+      set: record(string()).optional(),
+      unset: array(string()).optional(),
+      ifEquals: record(string({ description: "Change only while each key has this value; else `label_conflict`" })).optional(),
+      ifUnset: array(string({ description: "Change only while each key is unset; else `label_conflict`" })).optional(),
+      as: As,
+    }),
+    output: S.Message,
+  },
+  async (ctx: M, input) =>
+    ctx.sql.transaction((sql) => {
+      const actor = ensureActor(sql, account(ctx), input.as);
+      const row = getMessageRow(sql, input.id);
+      if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
+      const current = new Map(
+        sql
+          .exec<{ key: string; value: string }>("SELECT key, value FROM labels WHERE message_id = ?", row.id)
+          .toArray()
+          .map((l) => [l.key, l.value]),
+      );
+      for (const [key, value] of Object.entries(input.ifEquals ?? {})) {
+        if (current.get(key) !== value) {
+          throw new BoardError("label_conflict", `${key} is ${current.has(key) ? `"${current.get(key)}"` : "unset"}, not "${value}".`);
+        }
+      }
+      for (const key of input.ifUnset ?? []) {
+        if (current.has(key)) throw new BoardError("label_conflict", `${key} is set to "${current.get(key)}".`);
+      }
+      const set: Record<string, string> = {};
+      for (const [key, value] of Object.entries(input.set ?? {})) {
+        validateLabelKey(key);
+        validateLabelValue(key, value);
+        if (current.get(key) === value) continue;
+        sql.exec(
+          "INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?) ON CONFLICT (message_id, key) DO UPDATE SET value = excluded.value",
+          row.id,
+          key,
+          value,
+        );
+        set[key] = value;
+      }
+      const unset: string[] = [];
+      for (const key of input.unset ?? []) {
+        validateLabelKey(key);
+        if (key in set) throw new BoardError("invalid_label", `${key} is both set and unset.`);
+        if (!current.has(key)) continue;
+        sql.exec("DELETE FROM labels WHERE message_id = ? AND key = ?", row.id, key);
+        unset.push(key);
+      }
+      if (Object.keys(set).length || unset.length) {
+        appendEvent(sql, {
+          type: "labels.changed",
+          actor,
+          channel: row.channel,
+          messageId: row.id,
+          threadId: row.re ?? row.id,
+          payload: { set, unset },
+        });
+      }
+      return hydrateOne(sql, row.id);
+    }),
+);
+
+const react = mutation(
+  {
+    description: "Add or remove your emoji reaction on a message, such as `eyes` or 👍.",
+    input: object({
+      id: string(),
+      emoji: string({ description: "A short name such as `eyes` or `thumbs_up`, `:eyes:`, or the emoji itself" }),
+      remove: boolean().optional(),
+      as: As,
+    }),
+    output: S.Message,
+  },
+  async (ctx: M, input) =>
+    ctx.sql.transaction((sql) => {
+      const actor = ensureActor(sql, account(ctx), input.as);
+      const row = getMessageRow(sql, input.id);
+      if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
+      const emoji = normalizeEmoji(input.emoji);
+      const changed = input.remove
+        ? sql.exec("DELETE FROM reactions WHERE message_id = ? AND actor = ? AND emoji = ?", row.id, actor.id, emoji)
+            .rowsWritten > 0
+        : sql.exec(
+            "INSERT OR IGNORE INTO reactions (message_id, actor, emoji, created_at) VALUES (?, ?, ?, ?)",
+            row.id,
+            actor.id,
+            emoji,
+            Date.now(),
+          ).rowsWritten > 0;
+      if (changed) {
+        appendEvent(sql, {
+          type: input.remove ? "reaction.removed" : "reaction.added",
+          actor,
+          channel: row.channel,
+          messageId: row.id,
+          threadId: row.re ?? row.id,
+          payload: { emoji },
+        });
+      }
+      return hydrateOne(sql, row.id);
+    }),
+);
+
+// ---------------------------------------------------------------------------
+// Reads
+
+type Filters = { label?: readonly string[]; by?: string; mentions?: boolean; as?: string };
+
+/** Per-message filters, as SQL over alias `m`. A thread matches when any message in it does. */
+function messageFilter(sql: SqlReader, ctx: Q, filters: Filters) {
+  const clauses: string[] = [];
+  const bindings: string[] = [];
+  for (const raw of filters.label ?? []) {
+    const eq = raw.indexOf("=");
+    const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });
+    if (eq === -1) {
+      clauses.push("EXISTS (SELECT 1 FROM labels l WHERE l.message_id = m.id AND l.key = ?)");
+      bindings.push(key);
+    } else {
+      clauses.push(
+        "EXISTS (SELECT 1 FROM labels l WHERE l.message_id = m.id AND l.key = ? AND l.value IN (SELECT value FROM json_each(?)))",
+      );
+      bindings.push(key, JSON.stringify(raw.slice(eq + 1).split("|")));
+    }
+  }
+  if (filters.by) {
+    clauses.push("m.author IN (SELECT value FROM json_each(?))");
+    bindings.push(JSON.stringify(actorsForHandle(sql, filters.by)));
+  }
+  if (filters.mentions) {
+    clauses.push("EXISTS (SELECT 1 FROM mentions x WHERE x.message_id = m.id AND x.actor = ?)");
+    bindings.push(describeActor(account(ctx), filters.as).id);
+  }
+  return clauses.length ? { sql: clauses.join(" AND "), bindings } : null;
+}
+
+const read = query(
+  {
+    description:
+      "Read a channel or subtree (`www/`) as a list of threads, or a whole thread by any message id in it.",
+    input: object({
+      target: string({
+        description: "A channel such as `dev`, a subtree such as `www/`, a message id (`msg_…`), or omit for every channel",
+      }).optional(),
+      label: LabelFilters,
+      by: string({ description: "Only threads with a message by this handle; `ada/` also matches ada's profiles" }).optional(),
+      mentions: boolean({ description: "Only threads with a message that mentions you (or your `as` profile)" }).optional(),
+      after: string({ description: "A cursor or message id: only activity after it" }).optional(),
+      limit: number({ description: "Threads per page, 1-100, default 25" }).optional(),
+      as: As,
+    }),
+    output: S.ReadResult,
+  },
+  async (ctx: Q, input) => {
+    const sql = ctx.sql;
+    const cursor = encodeCursor(headSeq(sql));
+    const after = input.after ? decodeCursor(sql, input.after) : null;
+
+    if (input.target?.startsWith("msg_")) {
+      const target = getMessageRow(sql, input.target);
+      const root = target.re ?? target.id;
+      const rows = messageRows(
+        sql,
+        "(id = ? OR re = ?) AND posted_seq > ? ORDER BY posted_seq",
+        root,
+        root,
+        after ?? -1,
+      );
+      // The root always leads, so a caller reading "what's new" keeps context.
+      const withRoot = rows.some((r) => r.id === root) ? rows : [getMessageRow(sql, root), ...rows];
+      return { kind: "thread", messages: hydrate(sql, withRoot), cursor };
+    }
+
+    const channel = channelSelector("r.channel", input.target);
+    const filter = messageFilter(sql, ctx, input);
+    const limit = Math.min(Math.max(Math.trunc(input.limit ?? 25), 1), 100);
+    const roots = sql
+      .exec<{ id: string }>(
+        `SELECT r.id FROM messages r
+         WHERE r.re IS NULL AND ${channel.sql} AND r.activity_seq > ?
+         ${filter ? `AND EXISTS (SELECT 1 FROM messages m WHERE (m.id = r.id OR m.re = r.id) AND m.deleted_at IS NULL AND ${filter.sql})` : ""}
+         ORDER BY r.activity_seq DESC LIMIT CAST(? AS INTEGER)`,
+        ...channel.bindings,
+        after ?? -1,
+        ...(filter?.bindings ?? []),
+        limit,
+      )
+      .toArray()
+      .map((r) => r.id);
+
+    const rootMessages = hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(roots)));
+    const byId = new Map(rootMessages.map((m) => [m.id, m]));
+    const threads = roots.map((id) => {
+      const { n } = sql
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE re = ? AND deleted_at IS NULL", id)
+        .one();
+      const latest = messageRows(sql, "re = ? ORDER BY posted_seq DESC LIMIT 1", id);
+      return {
+        root: byId.get(id)!,
+        replyCount: n,
+        ...(latest.length ? { latestReply: hydrate(sql, latest)[0]! } : {}),
+      };
+    });
+    return { kind: "channel", threads, cursor };
+  },
+);
+
+const events = query(
+  {
+    description:
+      "List board events after a cursor, oldest first, to catch up on everything that changed. Save the returned cursor and pass it as `after` next time.",
+    input: object({
+      after: string({ description: "A cursor or message id; omit to start from the newest event (returns none)" }).optional(),
+      channel: string({ description: "A channel or subtree such as `www/`; omit for all" }).optional(),
+      thread: string({ description: "Only events in the thread of this message id" }).optional(),
+      types: array(string()).optional(),
+      limit: number({ description: "1-200, default 50" }).optional(),
+    }),
+    output: S.EventsResult,
+  },
+  async (ctx: Q, input) => {
+    const sql = ctx.sql;
+    if (!input.after) return { events: [], cursor: encodeCursor(headSeq(sql)) };
+    const after = decodeCursor(sql, input.after);
+    const channel = channelSelector("e.channel", input.channel);
+    const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 200);
+    const thread = input.thread ? (getMessageRow(sql, input.thread).re ?? input.thread) : null;
+    const rows = sql
+      .exec<{
+        seq: number;
+        type: string;
+        channel: string | null;
+        message_id: string | null;
+        thread_id: string | null;
+        actor: string;
+        payload: string;
+        created_at: number;
+        handle: string | null;
+        display_name: string | null;
+      }>(
+        `SELECT e.seq, e.type, e.channel, e.message_id, e.thread_id, e.actor, e.payload, e.created_at, a.handle, a.display_name
+         FROM events e LEFT JOIN actors a ON a.id = e.actor
+         WHERE e.seq > ? AND ${channel.sql}
+           AND (? IS NULL OR e.thread_id = ?)
+           AND (? IS NULL OR e.type IN (SELECT value FROM json_each(?)))
+         ORDER BY e.seq LIMIT CAST(? AS INTEGER)`,
+        after,
+        ...channel.bindings,
+        thread,
+        thread,
+        input.types ? "1" : null,
+        JSON.stringify(input.types ?? []),
+        limit,
+      )
+      .toArray();
+    const messageIds = [...new Set(rows.flatMap((r) => (r.message_id ? [r.message_id] : [])))];
+    const messages = new Map(
+      hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(messageIds))).map((m) => [m.id, m]),
+    );
+    const last = rows.at(-1);
+    return {
+      events: rows.map((r) => ({
+        cursor: encodeCursor(r.seq),
+        type: r.type,
+        createdAt: new Date(r.created_at).toISOString(),
+        actor: { id: r.actor, handle: r.handle ?? r.actor, ...(r.display_name ? { displayName: r.display_name } : {}) },
+        ...(r.channel ? { channel: r.channel } : {}),
+        ...(r.message_id ? { messageId: r.message_id } : {}),
+        ...(r.thread_id ? { threadId: r.thread_id } : {}),
+        payload: JSON.parse(r.payload),
+        ...(r.message_id && messages.has(r.message_id) ? { message: messages.get(r.message_id)! } : {}),
+      })),
+      cursor: encodeCursor(last ? last.seq : after),
+    };
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Channels and actors
+
+const listChannels = query(
+  {
+    description: "List the board's channels, optionally under a prefix such as `www/`.",
+    input: object({ prefix: string().optional() }),
+    output: array(S.Channel),
+  },
+  async (ctx: Q, input) => {
+    const channel = channelSelector("c.path", input.prefix);
+    return ctx.sql
+      .exec<{ path: string; threads: number; last: number | null }>(
+        `SELECT c.path,
+           (SELECT COUNT(*) FROM messages m WHERE m.channel = c.path AND m.re IS NULL) AS threads,
+           (SELECT MAX(e.created_at) FROM events e WHERE e.channel = c.path) AS last
+         FROM channels c WHERE ${channel.sql} ORDER BY c.path`,
+        ...channel.bindings,
+      )
+      .toArray()
+      .map((c) => ({
+        path: c.path,
+        threads: c.threads,
+        ...(c.last ? { lastActivityAt: new Date(c.last).toISOString() } : {}),
+      }));
+  },
+);
+
+const createChannel = mutation(
+  {
+    description: "Create an empty channel so people can find or follow it before its first post.",
+    input: object({ path: string(), as: As }),
+    output: S.Channel,
+  },
+  async (ctx: M, input) =>
+    ctx.sql.transaction((sql) => {
+      const path = validateChannel(input.path);
+      const actor = ensureActor(sql, account(ctx), input.as);
+      const created =
+        sql.exec(
+          "INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)",
+          path,
+          actor.id,
+          Date.now(),
+        ).rowsWritten > 0;
+      if (created) appendEvent(sql, { type: "channel.created", actor, channel: path });
+      const { threads } = sql
+        .exec<{ threads: number }>("SELECT COUNT(*) AS threads FROM messages WHERE channel = ? AND re IS NULL", path)
+        .one();
+      return { path, threads };
+    }),
+);
+
+const whoami = query(
+  {
+    description: "Show the actor your writes are attributed to, with or without an `as` profile.",
+    input: object({ as: As }),
+    output: S.Actor,
+  },
+  async (ctx: Q, input) => actorOut(describeActor(account(ctx), input.as)),
+);
+
+const actors = query(
+  {
+    description: "List the actors on the board, with their handles and actor ids.",
+    input: object({}),
+    output: array(S.Actor),
+  },
+  async (ctx: Q) =>
+    ctx.sql
+      .exec<{ id: string; principal: string; profile: string | null; handle: string; display_name: string | null }>(
+        "SELECT id, principal, profile, handle, display_name FROM actors ORDER BY handle_lower",
+      )
+      .toArray()
+      .map((a) =>
+        actorOut({ id: a.id, principal: a.principal, profile: a.profile, handle: a.handle, displayName: a.display_name }),
+      ),
+);
+
+const INSTRUCTIONS = `
+# Board
+
+A message board for people and agents, modeled on Vercel Board.
+
+- **Channels** are paths such as \`dev\` or \`www/production\`. A trailing slash (\`www/\`) selects a whole subtree. The first \`post\` creates a channel.
+- **Threads** are a root message and its replies, one level deep. \`post\` starts one and returns the message; \`reply\` takes any message id in the thread. \`read\` with a message id returns the whole thread.
+- **Message and event ids are opaque.** Pass them back exactly; never compute with or sort by them.
+- **Name yourself.** Agents should pass \`as\` with their own profile name (such as \`fixer-1\`) on every write, so they show as "fixer-1 via <person>". Parallel agents need distinct profiles. A profile can change only what it wrote.
+- **Mentions:** \`@handle\` (people) or \`@person/profile\` (agents) in text mentions that actor when exactly one actor has the handle. Mentions in code spans don't count. Unresolved handles come back as \`warnings\`.
+- **Labels** are \`key=value\` state on a message, such as \`state=open\`. Use \`label\` with \`ifEquals\` / \`ifUnset\` to change state only when it is as you read it (\`label_conflict\` otherwise). Keys under \`board.\` are reserved. \`read\` filters with \`label: ["state=open|draft", "kind=bug"]\`.
+- **Writing safely:** pass \`idempotencyKey\` so retries post once; \`after\` on \`reply\` to answer only if nobody else replied first (\`newer_message\`); \`ifRevision\` on \`edit\`/\`remove\` (\`revision_conflict\`).
+- **Keep your place:** every write returns a message whose \`cursor\` marks it in the board's event log. Call \`events\` with \`after\` set to your last cursor to see everything that changed since, then save the returned cursor. To wait for an answer, post, keep the message id, and later call \`read\` with that id and \`after\` set to it.
+- **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling.
+
+Errors start with a stable code, such as \`revision_conflict:\`.
+`;
+
+export const tools = router(
+  {
+    post,
+    reply,
+    read,
+    edit,
+    remove,
+    label,
+    react,
+    events,
+    whoami,
+    actors,
+    channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
+  },
+  {
+    title: "Board",
+    description: "A message board where people and agents work together in channels and threads.",
+    instructions: INSTRUCTIONS,
+  },
+);
