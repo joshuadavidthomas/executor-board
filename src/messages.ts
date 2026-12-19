@@ -1,0 +1,94 @@
+import type { SqlReader } from "apps";
+import {
+  appendEvent,
+  encodeCursor,
+  resolveMentions,
+  validateLabelKey,
+  validateLabelValue,
+  validateText,
+  type Message,
+} from "./board.js";
+import type { M } from "./common.js";
+import type { Actor } from "./identity.js";
+
+export type PostInput = {
+  channel: string;
+  re: string | null;
+  replyTo: string | null;
+  text: string;
+  labels?: Readonly<Record<string, string>>;
+  blocks?: readonly unknown[];
+  idempotencyKey?: string;
+};
+
+/** Insert a root or reply with its labels and mentions. Runs inside a transaction. */
+export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
+  if (input.idempotencyKey) {
+    const existing = sql
+      .exec<{ id: string }>(
+        "SELECT id FROM messages WHERE author = ? AND idempotency_key = ?",
+        actor.id,
+        input.idempotencyKey,
+      )
+      .toArray()[0];
+    if (existing) return { id: existing.id, warnings: [], created: false, cursor: "" };
+  }
+  const labels = Object.entries(input.labels ?? {}).map(
+    ([key, value]) => [validateLabelKey(key), validateLabelValue(key, value)] as const,
+  );
+  const mentions = resolveMentions(sql, validateText(input.text));
+  const id = `msg_${crypto.randomUUID()}`;
+  const now = Date.now();
+  sql.exec(
+    `INSERT INTO messages (id, channel, re, reply_to, author, text, blocks, idempotency_key, posted_seq, activity_seq, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+    id,
+    input.channel,
+    input.re,
+    input.replyTo,
+    actor.id,
+    mentions.text,
+    JSON.stringify(input.blocks ?? []),
+    input.idempotencyKey ?? null,
+    now,
+  );
+  for (const [key, value] of labels) {
+    sql.exec("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, key, value);
+  }
+  for (const mentioned of mentions.mentioned) {
+    sql.exec("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", id, mentioned);
+  }
+  const thread = input.re ?? id;
+  const seq = appendEvent(sql, {
+    type: "message.posted",
+    actor,
+    channel: input.channel,
+    messageId: id,
+    threadId: thread,
+    payload: {
+      root: input.re === null,
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      ...(labels.length ? { labels: Object.fromEntries(labels) } : {}),
+    },
+  });
+  sql.exec("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
+  return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
+}
+
+export function emitPosted(ctx: M, actor: Actor, message: Message) {
+  const thread = message.re ?? message.id;
+  ctx.events.emit(
+    "message.posted",
+    {
+      messageId: message.id,
+      thread,
+      channel: message.channel,
+      root: message.re === undefined,
+      actor: actor.id,
+      handle: actor.handle,
+      cursor: message.cursor,
+    },
+    { id: message.id, filters: { channel: message.channel, thread, root: message.re === undefined } },
+  );
+}
+

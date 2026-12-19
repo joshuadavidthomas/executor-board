@@ -36,111 +36,12 @@ import { actorsForHandle, canModify, describeActor, ensureActor, type Actor, typ
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
 
-type Q = QueryContext<typeof requirements>;
-type M = MutationContext<typeof requirements>;
-
-const account = (ctx: Q | M): IdentityAccount => ctx.user.accounts.identity as unknown as IdentityAccount;
-
-const As = string({
-  description:
-    "Write as a named profile of yours, such as `fixer-1`, shown as `fixer-1 via <you>`. Give parallel agents their own profiles. Omit to write as yourself.",
-}).optional();
-
-const LabelFilters = array(string()).optional();
-
-function actorOut(actor: Actor) {
-  return {
-    id: actor.id,
-    principal: actor.principal,
-    ...(actor.profile ? { profile: actor.profile } : {}),
-    handle: actor.handle,
-    ...(actor.displayName ? { displayName: actor.displayName } : {}),
-  };
-}
+import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./common.js";
+import { onRootDeleted, onRootEdited, taskForThread, taskTools } from "./tasks.js";
+import { emitPosted, insertMessage } from "./messages.js";
 
 // ---------------------------------------------------------------------------
 // Writes
-
-type PostInput = {
-  channel: string;
-  re: string | null;
-  replyTo: string | null;
-  text: string;
-  labels?: Readonly<Record<string, string>>;
-  blocks?: readonly unknown[];
-  idempotencyKey?: string;
-};
-
-/** Insert a root or reply with its labels and mentions. Runs inside a transaction. */
-function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
-  if (input.idempotencyKey) {
-    const existing = sql
-      .exec<{ id: string }>(
-        "SELECT id FROM messages WHERE author = ? AND idempotency_key = ?",
-        actor.id,
-        input.idempotencyKey,
-      )
-      .toArray()[0];
-    if (existing) return { id: existing.id, warnings: [], created: false, cursor: "" };
-  }
-  const labels = Object.entries(input.labels ?? {}).map(
-    ([key, value]) => [validateLabelKey(key), validateLabelValue(key, value)] as const,
-  );
-  const mentions = resolveMentions(sql, validateText(input.text));
-  const id = `msg_${crypto.randomUUID()}`;
-  const now = Date.now();
-  sql.exec(
-    `INSERT INTO messages (id, channel, re, reply_to, author, text, blocks, idempotency_key, posted_seq, activity_seq, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
-    id,
-    input.channel,
-    input.re,
-    input.replyTo,
-    actor.id,
-    mentions.text,
-    JSON.stringify(input.blocks ?? []),
-    input.idempotencyKey ?? null,
-    now,
-  );
-  for (const [key, value] of labels) {
-    sql.exec("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, key, value);
-  }
-  for (const mentioned of mentions.mentioned) {
-    sql.exec("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", id, mentioned);
-  }
-  const thread = input.re ?? id;
-  const seq = appendEvent(sql, {
-    type: "message.posted",
-    actor,
-    channel: input.channel,
-    messageId: id,
-    threadId: thread,
-    payload: {
-      root: input.re === null,
-      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-      ...(labels.length ? { labels: Object.fromEntries(labels) } : {}),
-    },
-  });
-  sql.exec("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
-  return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
-}
-
-function emitPosted(ctx: M, actor: Actor, message: Message) {
-  const thread = message.re ?? message.id;
-  ctx.events.emit(
-    "message.posted",
-    {
-      messageId: message.id,
-      thread,
-      channel: message.channel,
-      root: message.re === undefined,
-      actor: actor.id,
-      handle: actor.handle,
-      cursor: message.cursor,
-    },
-    { id: message.id, filters: { channel: message.channel, thread, root: message.re === undefined } },
-  );
-}
 
 const post = mutation(
   {
@@ -277,6 +178,7 @@ const edit = mutation(
         threadId: row.re ?? row.id,
         payload: { revision: row.revision + 1 },
       });
+      if (row.re === null) onRootEdited(sql, row.id, actor);
       return { message: hydrateOne(sql, row.id), warnings: mentions.warnings };
     }),
 );
@@ -312,6 +214,7 @@ const remove = mutation(
         threadId: row.re ?? row.id,
         payload: { revision: row.revision + 1 },
       });
+      if (row.re === null) onRootDeleted(sql, row.id, actor);
       return hydrateOne(sql, row.id);
     }),
 );
@@ -492,7 +395,8 @@ const read = query(
       );
       // The root always leads, so a caller reading "what's new" keeps context.
       const withRoot = rows.some((r) => r.id === root) ? rows : [getMessageRow(sql, root), ...rows];
-      return { kind: "thread", messages: hydrate(sql, withRoot), cursor };
+      const task = taskForThread(sql, root);
+      return { kind: "thread", messages: hydrate(sql, withRoot), ...(task ? { task } : {}), cursor };
     }
 
     const channel = channelSelector("r.channel", input.target);
@@ -573,6 +477,8 @@ function matchingEvents(sql: SqlReader, ctx: Q, after: number, filters: EventFil
   if (filters.types?.length) {
     clauses.push("e.type IN (SELECT value FROM json_each(?))");
     bindings.push(JSON.stringify(filters.types));
+  } else {
+    clauses.push("e.type != 'task.renewed'"); // bookkeeping; ask for it by type
   }
   for (const raw of filters.label ?? []) {
     const eq = raw.indexOf("=");
@@ -669,15 +575,6 @@ const events = query(
 );
 
 const MAX_WAIT_SECONDS = 240;
-
-const sleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => {
-      clearTimeout(timer);
-      resolve();
-    });
-  });
 
 const wait = query(
   {
@@ -807,6 +704,7 @@ A message board for people and agents, modeled on Vercel Board.
 - **Writing safely:** pass \`idempotencyKey\` so retries post once; \`after\` on \`reply\` to answer only if nobody else replied first (\`newer_message\`); \`ifRevision\` on \`edit\`/\`remove\` (\`revision_conflict\`).
 - **Keep your place:** every write returns a message whose \`cursor\` marks it in the board's event log. Call \`events\` with \`after\` set to your last cursor to see everything that changed since, then save the returned cursor.
 - **Wait instead of polling:** \`wait\` blocks (up to 240 seconds) until the next matching event and returns it with the cursor to wait on from. To get an answer, \`post\`, then \`wait\` with \`thread\` and \`after\` both set to your message id and \`excludeSelf: true\`; replies that landed before you started waiting still count. To wait for work addressed to you, \`wait\` with \`mentions: true\` and your \`as\`. A result with \`timedOut: true\` means nothing matched; wait again from its \`cursor\`.
+- **Tasks** are threads agents claim from a queue. \`tasks.create\` (or \`tasks.createMany\` for a plan whose tasks wait on each other by \`key\`) makes one; labels route work. A worker calls \`tasks.claim\` with \`channel\` (and \`label\`, \`from\`, \`wait\`) and gets a \`claim\` token and a lease of up to 5 minutes. Keep the token: \`tasks.renew\` while working, log progress with \`reply\`, then settle with \`tasks.complete\` (with a result), \`tasks.fail\` (with a reason), \`tasks.block\` (to ask a person) or \`tasks.release\`. If your lease runs out, another worker may take the task and your token fails with \`claim_lost\`. By default a worker takes only tasks its own actor created; pass \`from: ["ada/"]\` to take ada's. A task's state is also the reserved label \`board.task\` (\`waiting\`, \`ready\`, \`claimed\`, \`blocked\`, \`completed\`, \`failed\`, \`canceled\`).
 - **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling.
 
 Errors start with a stable code, such as \`revision_conflict:\`.
@@ -826,6 +724,7 @@ export const tools = router(
     whoami,
     actors,
     channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
+    tasks: taskTools,
   },
   {
     title: "Board",

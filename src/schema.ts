@@ -43,10 +43,42 @@ export const ThreadSummary = object({
   latestReply: Message.optional(),
 });
 
+
+export const Task = object({
+  id: string({ description: "The task's root message id" }),
+  channel: string(),
+  state: string({ description: "waiting, ready, claimed, blocked, completed, failed or canceled" }),
+  owner: ActorRef,
+  assignee: ActorRef.optional(),
+  holder: ActorRef.optional(),
+  leaseUntil: string().optional(),
+  leaseSecondsLeft: number().optional(),
+  result: string().optional(),
+  reason: string().optional(),
+  blockKind: string().optional(),
+  needs: array(object({ id: string(), state: string() })),
+  createdAt: string(),
+  updatedAt: string(),
+  message: Message,
+});
+
+export const Claim = object({
+  task: Task,
+  claim: string({ description: "Pass to renew, release, complete, fail and block. Keep it until you settle the task." }),
+  leaseUntil: string(),
+});
+
+export const ClaimResult = object({
+  claimed: boolean(),
+  claim: Claim.optional(),
+  reason: string({ description: "`nothing_ready` or `timeout` when nothing was claimed" }).optional(),
+});
+
 export const ReadResult = object({
   kind: string({ description: "`channel` for a channel or subtree, `thread` for a message id" }),
   threads: array(ThreadSummary).optional(),
   messages: array(Message).optional(),
+  task: Task.optional(),
   cursor: string(),
 });
 
