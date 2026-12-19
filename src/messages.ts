@@ -11,6 +11,7 @@ import {
 import type { M } from "./common.js";
 import type { Actor } from "./identity.js";
 import { deliverMessage } from "./inbox.js";
+import { isPrivate, loadAccess } from "./access.js";
 
 export type PostInput = {
   channel: string;
@@ -78,6 +79,8 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
 }
 
 export function emitPosted(ctx: M, actor: Actor, message: Message) {
+  // Subscribers aren't checked against grants, so private channels don't emit.
+  if (isPrivate(loadAccess(ctx.sql, "board"), message.channel)) return;
   const thread = message.re ?? message.id;
   ctx.events.emit(
     "message.posted",

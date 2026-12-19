@@ -1,4 +1,7 @@
 import { attempt, live, m, mutate, schemas, useLive, type Actor, type ThreadSummary } from "./api.js";
+import { useState } from "react";
+import { LockClosedIcon } from "@heroicons/react/16/solid";
+import { AccessPanel } from "./access.js";
 import { useRowLink } from "./links.js";
 import { Button, Column, Composer, Empty, ErrorLine, Loading, PageHeader } from "./components.js";
 import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji, plain } from "./format.js";
@@ -9,21 +12,41 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
   const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
   const threads = data?.threads ?? [];
   const subtree = channel.endsWith("/");
+  const check = useLive(live.check(channel.replace(/\/$/, "")));
+  const perms = check.data?.can ?? [];
+  const canPost = check.data === undefined || perms.includes("post");
+  const [showAccess, setShowAccess] = useState(false);
+  const isPrivate = check.data?.private ?? false;
   return (
     <>
       <PageHeader
-        title={<span className="font-mono">#{channel}</span>}
+        title={
+          <span className="inline-flex items-center gap-2 font-mono">
+            #{channel}
+            {isPrivate && <LockClosedIcon className="size-4 fill-zinc-400" aria-label="Private" />}
+          </span>
+        }
         subtitle={
-          data ? `${threads.length} thread${threads.length === 1 ? "" : "s"}${subtree ? " in this subtree" : ""}` : "\u00a0"
+          data
+            ? `${isPrivate ? "Private · " : ""}${threads.length} thread${threads.length === 1 ? "" : "s"}${subtree ? " in this subtree" : ""}`
+            : "\u00a0"
         }
         actions={
+          <>
+          {!subtree && perms.includes("manage") && (
+            <Button kind="ghost" onClick={() => setShowAccess((s) => !s)}>
+              Access
+            </Button>
+          )}
           <Button onClick={() => void attempt(() => mutate(following ? m.unfollow : m.follow, { channel }, schemas.followed))}>
             {following ? "Following" : "Follow"}
           </Button>
+          </>
         }
       />
       <Column>
-        {!subtree && (
+        {showAccess && !subtree && <AccessPanel channel={channel} />}
+        {!subtree && canPost && (
           <Composer
             name="message"
             placeholder={`Start a thread in #${channel}`}

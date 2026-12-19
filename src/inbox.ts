@@ -1,6 +1,7 @@
 import { boolean, mutation, number, object, query, router, string, type SqlReader } from "apps";
 import { getMessageRow, hydrate, messageRows, validateChannel, validateLabelKey, type Message } from "./board.js";
 import { account, As, LabelFilters, sleep, type M, type Q } from "./common.js";
+import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
 import { BoardError } from "./errors.js";
 import { describeActor, ensureActor, type Actor } from "./identity.js";
 import * as S from "./schema.js";
@@ -100,6 +101,8 @@ function upsertItem(
   actor: string,
   arrival: { item: string; thread: string; channel: string; reasons: string[]; seq?: number; message?: string; task?: string },
 ) {
+  // Inboxes only collect channels the actor can read.
+  if (!can(loadAccess(sql, actor), arrival.channel, "read")) return;
   const now = Date.now();
   const existing = sql
     .exec<ItemRow>("SELECT * FROM inbox_items WHERE actor = ? AND item = ?", actor, arrival.item)
@@ -221,6 +224,8 @@ function listItems(
   limit: number,
 ): ListedItem[] {
   const now = Date.now();
+  // Items from channels the actor can no longer read stay hidden.
+  const readable = readableClause("i.channel", hiddenChannels(sql, loadAccess(sql, actor)));
   return sql
     .exec<ListedItem>(
       `WITH items AS (
@@ -232,11 +237,12 @@ function listItems(
                 AND m.posted_seq > i.read_upto_seq AND m.author != i.actor AND m.deleted_at IS NULL
                 AND NOT EXISTS (SELECT 1 FROM follows x WHERE x.actor = i.actor AND x.kind = 'thread' AND x.target = i.thread AND x.muted = 1)
               LIMIT 1000)) AS unread_count
-         FROM inbox_items i WHERE i.actor = ?)
+         FROM inbox_items i WHERE i.actor = ? AND ${readable.sql})
        SELECT * FROM items ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
        ORDER BY eff_sort DESC, item DESC LIMIT CAST(? AS INTEGER)`,
       now,
       actor,
+      ...readable.bindings,
       ...bindings,
       limit,
     )
@@ -588,6 +594,8 @@ export const follow = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const { kind, target } = followTarget(sql, input);
+      if (kind === "thread") requireAccess(sql, actor, getMessageRow(sql, target).channel, "read");
+      else if (!target.endsWith("/")) requireAccess(sql, actor, target, "read");
       followRow(sql, actor.id, kind, target, "asked");
       return { kind, target };
     }),

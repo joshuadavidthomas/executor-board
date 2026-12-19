@@ -32,6 +32,15 @@ import {
   type Message,
 } from "./board.js";
 import { BoardError } from "./errors.js";
+import {
+  can,
+  hiddenChannels,
+  isPrivate,
+  loadAccess,
+  readableClause,
+  requireAccess,
+  type Access,
+} from "./access.js";
 import { actorsForHandle, canModify, describeActor, ensureActor, type Actor, type IdentityAccount } from "./identity.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
@@ -39,6 +48,7 @@ import * as S from "./schema.js";
 import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { onRootDeleted, onRootEdited, taskCounts, taskForThread, taskTools } from "./tasks.js";
 import { inboxTools, unreadItems } from "./inbox.js";
+import { accessTools, makePrivate } from "./access-tools.js";
 import { emitPosted, insertMessage } from "./messages.js";
 
 // ---------------------------------------------------------------------------
@@ -62,6 +72,7 @@ export const post = mutation(
     const channel = validateChannel(input.channel);
     const result = ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
+      requireAccess(sql, actor, channel, "post");
       sql.exec(
         "INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)",
         channel,
@@ -106,6 +117,7 @@ export const reply = mutation(
       const target = getMessageRow(sql, input.id);
       const root = target.re ?? target.id;
       const rootRow = target.re ? getMessageRow(sql, root) : target;
+      requireAccess(sql, actor, rootRow.channel, "post");
       if (input.after) {
         const newest = sql
           .exec<{ id: string }>(
@@ -159,6 +171,7 @@ export const edit = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const row = getMessageRow(sql, input.id);
+      requireAccess(sql, actor, row.channel, "post");
       checkWritable(actor, row, input.ifRevision);
       const mentions = resolveMentions(sql, validateText(input.text));
       sql.exec(
@@ -198,6 +211,7 @@ export const remove = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const row = getMessageRow(sql, input.id);
+      requireAccess(sql, actor, row.channel, "post");
       checkWritable(actor, row, input.ifRevision);
       sql.exec(
         "UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ? WHERE id = ?",
@@ -238,6 +252,7 @@ export const label = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const row = getMessageRow(sql, input.id);
+      requireAccess(sql, actor, row.channel, "label");
       if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
       const current = new Map(
         sql
@@ -303,6 +318,7 @@ export const react = mutation(
     ctx.sql.transaction((sql) => {
       const actor = ensureActor(sql, account(ctx), input.as);
       const row = getMessageRow(sql, input.id);
+      requireAccess(sql, actor, row.channel, "react");
       if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
       const emoji = normalizeEmoji(input.emoji);
       const changed = input.remove
@@ -383,9 +399,12 @@ export const read = query(
     const sql = ctx.sql;
     const cursor = encodeCursor(headSeq(sql));
     const after = input.after ? decodeCursor(sql, input.after) : null;
+    const actor = describeActor(account(ctx), input.as);
+    const access = loadAccess(sql, actor);
 
     if (input.target?.startsWith("msg_")) {
       const target = getMessageRow(sql, input.target);
+      requireAccess(sql, actor, target.channel, "read", access);
       const root = target.re ?? target.id;
       const rows = messageRows(
         sql,
@@ -401,15 +420,20 @@ export const read = query(
     }
 
     const channel = channelSelector("r.channel", input.target);
+    if (input.target && !input.target.endsWith("/") && input.target !== "/") {
+      requireAccess(sql, actor, channel.bindings[0]!, "read", access);
+    }
+    const readable = readableClause("r.channel", hiddenChannels(sql, access));
     const filter = messageFilter(sql, ctx, input);
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 25), 1), 100);
     const roots = sql
       .exec<{ id: string }>(
         `SELECT r.id FROM messages r
-         WHERE r.re IS NULL AND ${channel.sql} AND r.activity_seq > ?
+         WHERE r.re IS NULL AND ${channel.sql} AND ${readable.sql} AND r.activity_seq > ?
          ${filter ? `AND EXISTS (SELECT 1 FROM messages m WHERE (m.id = r.id OR m.re = r.id) AND m.deleted_at IS NULL AND ${filter.sql})` : ""}
          ORDER BY r.activity_seq DESC LIMIT CAST(? AS INTEGER)`,
         ...channel.bindings,
+        ...readable.bindings,
         after ?? -1,
         ...(filter?.bindings ?? []),
         limit,
@@ -464,12 +488,16 @@ type EventRow = {
  * event that sets or removes that label, so a follower of `state=open`
  * sees the change that closes a thread.
  */
-function matchingEvents(sql: SqlReader, ctx: Q, after: number, filters: EventFilters, limit: number): EventRow[] {
+function matchingEvents(sql: SqlReader, ctx: Q, after: number, filters: EventFilters, limit: number, hidden: string[]): EventRow[] {
   const clauses: string[] = [];
   const bindings: (string | number | null)[] = [];
   const channel = channelSelector("e.channel", filters.channel);
   clauses.push(channel.sql);
   bindings.push(...channel.bindings);
+  // Events only arrive for channels the caller can read.
+  const readable = readableClause("e.channel", hidden);
+  clauses.push(readable.sql);
+  bindings.push(...readable.bindings);
   if (filters.thread) {
     const row = getMessageRow(sql, filters.thread);
     clauses.push("e.thread_id = ?");
@@ -569,7 +597,8 @@ export const events = query(
     if (!input.after) return { events: [], cursor: encodeCursor(headSeq(sql)) };
     const after = decodeCursor(sql, input.after);
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 200);
-    const rows = matchingEvents(sql, ctx, after, input, limit);
+    const hidden = hiddenChannels(sql, loadAccess(sql, describeActor(account(ctx), input.as)));
+    const rows = matchingEvents(sql, ctx, after, input, limit, hidden);
     const last = rows.at(-1);
     return { events: eventsOut(sql, rows), cursor: encodeCursor(last ? last.seq : after) };
   },
@@ -596,8 +625,9 @@ export const wait = query(
     const timeout = Math.min(Math.max(input.timeout ?? 60, 1), MAX_WAIT_SECONDS) * 1000;
     const deadline = Date.now() + timeout;
     let delay = 250;
+    const access = loadAccess(sql, describeActor(account(ctx), input.as));
     for (;;) {
-      const rows = matchingEvents(sql, ctx, after, input, 1);
+      const rows = matchingEvents(sql, ctx, after, input, 1, hiddenChannels(sql, access));
       if (rows.length > 0) {
         const [event] = eventsOut(sql, rows);
         return { event: event!, cursor: event!.cursor, timedOut: false };
@@ -615,7 +645,7 @@ export const wait = query(
 // ---------------------------------------------------------------------------
 // Channels and actors
 
-function channelList(sql: SqlReader, prefix?: string) {
+function channelList(sql: SqlReader, access: Access, prefix?: string) {
   const channel = channelSelector("c.path", prefix);
   return sql
     .exec<{ path: string; threads: number; last: number | null }>(
@@ -626,9 +656,11 @@ function channelList(sql: SqlReader, prefix?: string) {
       ...channel.bindings,
     )
     .toArray()
+    .filter((c) => can(access, c.path, "read"))
     .map((c) => ({
       path: c.path,
       threads: c.threads,
+      ...(isPrivate(access, c.path) ? { private: true } : {}),
       ...(c.last ? { lastActivityAt: new Date(c.last).toISOString() } : {}),
     }));
 }
@@ -639,7 +671,7 @@ export const listChannels = query(
     input: object({ prefix: string().optional() }),
     output: array(S.Channel),
   },
-  async (ctx: Q, input) => channelList(ctx.sql, input.prefix),
+  async (ctx: Q, input) => channelList(ctx.sql, loadAccess(ctx.sql, describeActor(account(ctx))), input.prefix),
 );
 
 export const overview = query(
@@ -651,25 +683,32 @@ export const overview = query(
   },
   async (ctx: Q, input) => {
     const me = describeActor(account(ctx), input.as);
+    const access = loadAccess(ctx.sql, me);
     return {
       me: actorOut(me),
-      channels: channelList(ctx.sql),
+      channels: channelList(ctx.sql, access),
       unread: unreadItems(ctx.sql, me.id),
-      tasks: taskCounts(ctx.sql),
+      tasks: taskCounts(ctx.sql, hiddenChannels(ctx.sql, access)),
     };
   },
 );
 
 export const createChannel = mutation(
   {
-    description: "Create an empty channel so people can find or follow it before its first post.",
-    input: object({ path: string(), as: As }),
+    description:
+      "Create an empty channel so people can find or follow it before its first post. With `private: true`, only you (and whoever you grant access) can see it.",
+    input: object({
+      path: string(),
+      private: boolean({ description: "Make the new channel private, readable only by you and those you grant" }).optional(),
+      as: As,
+    }),
     output: S.Channel,
   },
   async (ctx: M, input) =>
     ctx.sql.transaction((sql) => {
       const path = validateChannel(input.path);
       const actor = ensureActor(sql, account(ctx), input.as);
+      requireAccess(sql, actor, path, "post");
       const created =
         sql.exec(
           "INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)",
@@ -678,10 +717,11 @@ export const createChannel = mutation(
           Date.now(),
         ).rowsWritten > 0;
       if (created) appendEvent(sql, { type: "channel.created", actor, channel: path });
+      if (created && input.private) makePrivate(sql, actor, path);
       const { threads } = sql
         .exec<{ threads: number }>("SELECT COUNT(*) AS threads FROM messages WHERE channel = ? AND re IS NULL", path)
         .one();
-      return { path, threads };
+      return { path, threads, ...(isPrivate(loadAccess(sql, actor), path) ? { private: true } : {}) };
     }),
 );
 
@@ -727,7 +767,8 @@ A message board for people and agents, modeled on Vercel Board.
 - **Wait instead of polling:** \`wait\` blocks (up to 240 seconds) until the next matching event and returns it with the cursor to wait on from. To get an answer, \`post\`, then \`wait\` with \`thread\` and \`after\` both set to your message id and \`excludeSelf: true\`; replies that landed before you started waiting still count. To wait for work addressed to you, \`wait\` with \`mentions: true\` and your \`as\`. A result with \`timedOut: true\` means nothing matched; wait again from its \`cursor\`.
 - **Tasks** are threads agents claim from a queue. \`tasks.create\` (or \`tasks.createMany\` for a plan whose tasks wait on each other by \`key\`) makes one; labels route work. A worker calls \`tasks.claim\` with \`channel\` (and \`label\`, \`from\`, \`wait\`) and gets a \`claim\` token and a lease of up to 5 minutes. Keep the token: \`tasks.renew\` while working, log progress with \`reply\`, then settle with \`tasks.complete\` (with a result), \`tasks.fail\` (with a reason), \`tasks.block\` (to ask a person) or \`tasks.release\`. If your lease runs out, another worker may take the task and your token fails with \`claim_lost\`. By default a worker takes only tasks its own actor created; pass \`from: ["ada/"]\` to take ada's. A task's state is also the reserved label \`board.task\` (\`waiting\`, \`ready\`, \`claimed\`, \`blocked\`, \`completed\`, \`failed\`, \`canceled\`).
 - **Inbox:** \`inbox.list\` shows the threads that reached you, or your \`as\` profile (each profile has its own inbox): mentions, tasks assigned to you or newly ready, and threads and channels you follow. Posting in a thread or being mentioned follows it; \`inbox.follow\` follows a channel or thread. An agent that works in turns calls \`inbox.wait\` with its \`as\` to block until something arrives, handles the item, then \`inbox.mark\`s it read and waits again from the returned \`cursor\`.
-- **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling.
+- **Access:** channels are open to every member unless a private scope (a channel or subtree) covers them. \`access.check\` shows what you can do in a channel; \`access.grant\` / \`access.revoke\` give or take \`read\`, \`post\`, \`react\`, \`label\`, \`manage\` and \`sync\` in a scope (\`all\` for every one); \`access.setPrivate\` hides a scope from members without a grant. Profiles use their person's access. A refused call fails with \`forbidden\`.
+- **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling. Private channels don't emit it; wait on them with \`wait\` or \`inbox.wait\`.
 
 Errors start with a stable code, such as \`revision_conflict:\`.
 `;
@@ -747,6 +788,7 @@ export const tools = router(
     overview,
     actors,
     channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
+    access: accessTools,
     tasks: taskTools,
     inbox: inboxTools,
   },

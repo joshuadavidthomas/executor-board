@@ -1,4 +1,4 @@
-import { Bars3Icon, InboxIcon, PlusIcon, QueueListIcon, XMarkIcon } from "@heroicons/react/16/solid";
+import { Bars3Icon, InboxIcon, LockClosedIcon, PlusIcon, QueueListIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import { StrictMode, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { attempt, live, m, mutate, prefetch, queryClient, schemas, useLive, useMe, useToasts, type Actor } from "./api.js";
@@ -75,7 +75,7 @@ function MobileMenuButton({ open, onClick }: { open: boolean; onClick: () => voi
   );
 }
 
-type Node = { path: string; name: string; depth: number };
+type Node = { path: string; name: string; depth: number; private?: boolean };
 
 function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; onClose: () => void }) {
   const overview = useLive(live.overview());
@@ -92,7 +92,7 @@ function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; 
       const p = parts.slice(0, i + 1).join("/");
       if (seen.has(p)) return;
       seen.add(p);
-      nodes.push({ path: p === c.path ? p : `${p}/`, name: part, depth: i });
+      nodes.push({ path: p === c.path ? p : `${p}/`, name: part, depth: i, ...(p === c.path && c.private ? { private: true } : {}) });
     });
   }
   const counts = overview.data?.tasks ?? {};
@@ -173,6 +173,7 @@ function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; 
                 {n.name}
                 {n.path.endsWith("/") && <span className="text-zinc-400">/</span>}
               </span>
+              {n.private && <LockClosedIcon className="ml-1 inline size-3 align-[-1px]" aria-label="Private" />}
             </NavLink>
           </li>
         ))}

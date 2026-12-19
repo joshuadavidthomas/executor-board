@@ -24,7 +24,8 @@ import {
 } from "./board.js";
 import { account, As, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
-import { actorsForHandle, canModify, ensureActor, normalizeProfile, type Actor } from "./identity.js";
+import { hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
+import { actorsForHandle, canModify, describeActor, ensureActor, normalizeProfile, type Actor } from "./identity.js";
 import { deliverTask } from "./inbox.js";
 import { emitPosted, insertMessage } from "./messages.js";
 import type { requirements } from "./requirements.js";
@@ -59,10 +60,15 @@ const TASK_COLUMNS =
 const EFFECTIVE_STATE = "(CASE WHEN t.state = 'claimed' AND t.lease_until < ? THEN 'ready' ELSE t.state END)";
 
 /** Count tasks by effective state; a lapsed claim counts as ready. */
-export function taskCounts(sql: SqlReader): Record<string, number> {
+export function taskCounts(sql: SqlReader, hidden: string[] = []): Record<string, number> {
   const counts: Record<string, number> = {};
+  const readable = readableClause("t.channel", hidden);
   for (const r of sql
-    .exec<{ state: string; n: number }>(`SELECT ${EFFECTIVE_STATE} AS state, COUNT(*) AS n FROM tasks t GROUP BY 1`, Date.now())
+    .exec<{ state: string; n: number }>(
+      `SELECT ${EFFECTIVE_STATE} AS state, COUNT(*) AS n FROM tasks t WHERE ${readable.sql} GROUP BY 1`,
+      Date.now(),
+      ...readable.bindings,
+    )
     .toArray())
     counts[r.state] = (counts[r.state] ?? 0) + r.n;
   return counts;
@@ -411,6 +417,7 @@ export const create = mutation(
         const root = row.re ?? row.id;
         if (findTask(sql, root)) throw new BoardError("task_exists", `${root} is already a task.`);
         const rootRow = getMessageRow(sql, root);
+        requireAccess(sql, actor, rootRow.channel, "post");
         if (rootRow.deleted_at !== null) throw new BoardError("message_deleted", `${root} was deleted.`);
         return { actor, posted: null, task: createTaskRow(sql, actor, root, rootRow.channel, input.needs ?? [], input.for) };
       }
@@ -418,6 +425,7 @@ export const create = mutation(
         throw new BoardError("invalid_input", "Give `channel` and `text` for a new task, or `id` for an existing thread.");
       }
       const channel = validateChannel(input.channel);
+      requireAccess(sql, actor, channel, "post");
       sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", channel, actor.id, Date.now());
       const written = insertMessage(sql, actor, {
         channel,
@@ -479,6 +487,7 @@ export const createMany = mutation(
         }
       }
       const channel = validateChannel(input.channel);
+      requireAccess(sql, actor, channel, "post");
       sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", channel, actor.id, Date.now());
       const byKey = new Map<string, string>();
       const tasks: TaskRow[] = [];
@@ -543,6 +552,9 @@ export const list = query(
     const channel = channelSelector("t.channel", input.channel);
     clauses.push(channel.sql);
     bindings.push(...channel.bindings);
+    const readable = readableClause("t.channel", hiddenChannels(sql, loadAccess(sql, describeActor(account(ctx)))));
+    clauses.push(readable.sql);
+    bindings.push(...readable.bindings);
     const state = input.state ?? "open";
     if (state !== "all") {
       const states = state === "open" ? ["waiting", "ready", "claimed", "blocked"] : state.split("|");
@@ -628,6 +640,7 @@ export const claim = mutation(
         const actor = ensureActor(sql, account(ctx), input.as);
         expireLeases(sql, Date.now());
         const task = getTask(sql, input.id!);
+        requireAccess(sql, actor, task.channel, "post");
         if (task.assignee && task.assignee !== actor.id) {
           throw new BoardError("task_assigned", `${task.id} is kept for ${task.assignee}; only that profile can claim it.`);
         }
@@ -650,8 +663,10 @@ export const claim = mutation(
         const now = Date.now();
         expireLeases(sql, now);
         const channel = channelSelector("t.channel", input.channel);
-        const labelClauses: string[] = [];
-        const labelBindings: string[] = [];
+        const access = loadAccess(sql, actor);
+        const readable = readableClause("t.channel", hiddenChannels(sql, access));
+        const labelClauses: string[] = [readable.sql === "1" ? "" : `AND ${readable.sql}`];
+        const labelBindings: string[] = [...readable.bindings];
         for (const raw of input.label ?? []) {
           const eq = raw.indexOf("=");
           const key = validateLabelKey(eq === -1 ? raw : raw.slice(0, eq), { allowReserved: true });

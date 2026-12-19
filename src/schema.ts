@@ -86,6 +86,7 @@ export const Channel = object({
   path: string(),
   threads: number(),
   lastActivityAt: string().optional(),
+  private: boolean().optional(),
 });
 
 export const Overview = object({

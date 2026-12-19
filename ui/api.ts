@@ -3,6 +3,7 @@ import { createAppClient, mutationReference, queryReference, type OperationRefer
 import { useAppQuery } from "apps/react";
 import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
+import * as A from "../src/access-tools.js";
 import type * as I from "../src/inbox.js";
 import * as S from "../src/schema.js";
 import type * as K from "../src/tasks.js";
@@ -24,6 +25,8 @@ export const q = {
   inbox: queryReference<typeof I.list>("inbox.list"),
   follows: queryReference<typeof I.follows>("inbox.follows"),
   tasks: queryReference<typeof K.list>("tasks.list"),
+  access: queryReference<typeof A.list>("access.list"),
+  check: queryReference<typeof A.check>("access.check"),
 };
 
 export const m = {
@@ -42,6 +45,9 @@ export const m = {
   unblock: mutationReference<typeof K.unblock>("tasks.unblock"),
   reopen: mutationReference<typeof K.reopen>("tasks.reopen"),
   cancel: mutationReference<typeof K.cancel>("tasks.cancel"),
+  grant: mutationReference<typeof A.grant>("access.grant"),
+  revoke: mutationReference<typeof A.revoke>("access.revoke"),
+  setPrivate: mutationReference<typeof A.setPrivate>("access.setPrivate"),
 };
 
 export const schemas = {
@@ -59,6 +65,8 @@ export const schemas = {
   task: S.Task,
   removed: S.InboxRemoved,
   followed: S.Followed,
+  access: A.AccessList,
+  check: A.Check,
 };
 
 // Live queries, cached by TanStack Query.
@@ -95,6 +103,8 @@ export const live = {
   channel: (channel: string) => spec("read", q.read, { target: channel, limit: 50 }, schemas.read),
   thread: (id: string) => spec("read", q.read, { target: id }, schemas.read),
   openTasks: () => spec("tasks", q.tasks, { state: "open" }, schemas.tasks),
+  access: (scope: string) => spec("access", q.access, { scope }, schemas.access),
+  check: (channel: string) => spec("check", q.check, { channel }, schemas.check),
   doneTasks: () => spec("tasks", q.tasks, { state: "completed|failed|canceled" }, schemas.tasks),
 };
 

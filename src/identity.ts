@@ -1,5 +1,6 @@
 import { defineProvider, object, plain, secrets, string } from "apps";
 import type { SqlReader } from "apps";
+import { ensureAdmin } from "./access.js";
 import { BoardError } from "./errors.js";
 
 const HANDLE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -144,6 +145,7 @@ export function ensureActor(sql: Writer, account: IdentityAccount, as?: string):
     now,
     now,
   );
+  ensureAdmin(sql, principal.id);
   // Keep profile handles in step if the member renamed themselves.
   sql.exec(
     `UPDATE actors SET handle = ? || '/' || profile, handle_lower = ? || '/' || profile, updated_at = ?
