@@ -1,6 +1,7 @@
 import { CheckIcon } from "@heroicons/react/16/solid";
 import { useState } from "react";
-import { attempt, linkProps, live, m, mutate, navigate, schemas, useLive, type Task } from "./api.js";
+import { attempt, live, m, mutate, schemas, useLive, type Task } from "./api.js";
+import { useRowLink } from "./links.js";
 import { Button, ErrorLine, Loading, PageHeader } from "./components.js";
 import { Labels, TaskBadge, Who, ago, plain } from "./format.js";
 
@@ -66,17 +67,12 @@ export function TasksView() {
 }
 
 function Card({ task }: { task: Task }) {
-  const to = `/t/${task.id}`;
-  const link = linkProps(to);
+  const link = useRowLink(`/t/${task.id}`);
   return (
     <li
       role="link"
       tabIndex={0}
-      onClick={() => navigate(to)}
-      onPointerDown={link.onPointerDown}
-      onPointerEnter={link.onPointerEnter}
-      onPointerLeave={link.onPointerLeave}
-      onKeyDown={(e) => e.key === "Enter" && navigate(to)}
+      {...link}
       className="cursor-pointer rounded-lg bg-white p-3 shadow-xs ring-1 ring-zinc-950/10 hover:ring-zinc-950/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
     >
       <div className="flex items-center justify-between gap-2">

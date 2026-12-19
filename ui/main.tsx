@@ -1,32 +1,26 @@
 import { Bars3Icon, InboxIcon, PlusIcon, QueueListIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import { StrictMode, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import { attempt, live, m, mutate, prefetch, queryClient, schemas, useLive, useMe, useToasts, type Actor } from "./api.js";
+import { QueryClientProvider } from "@tanstack/react-query";
 import {
-  attempt,
-  linkProps,
-  live,
-  m,
-  mutate,
-  navigate,
-  schemas,
-  useHold,
-  useLive,
-  usePath,
-  useToasts,
-  useWarmQueries,
-  type Actor,
-  type Spec,
-} from "./api.js";
+  Link,
+  Outlet,
+  RouterProvider,
+  createRootRouteWithContext,
+  createRoute,
+  createRouter,
+  useRouterState,
+} from "@tanstack/react-router";
 import { ChannelView } from "./channel.js";
 import { InboxView } from "./inbox.js";
 import { TasksView } from "./tasks.js";
 import { ThreadView } from "./thread.js";
 import "./style.css";
 
-function App() {
-  const path = usePath();
-  const overview = useLive(live.overview());
-  const me = overview.data?.me;
+function Shell() {
+  const path = useRouterState({ select: (state) => state.location.pathname });
+  const me = useMe();
   const [menu, setMenu] = useState(false);
   // Close the drawer whenever the page changes.
   const [lastPath, setLastPath] = useState(path);
@@ -38,43 +32,23 @@ function App() {
     document.documentElement.classList.toggle("max-lg:overflow-hidden", menu);
   }, [menu]);
 
-  let view;
-  if (path.startsWith("/c/")) view = <ChannelView key={path} channel={decodeURIComponent(path.slice(3))} me={me} />;
-  else if (path.startsWith("/t/")) view = <ThreadView key={path} id={path.slice(3)} me={me} />;
-  else if (path === "/tasks") view = <TasksView />;
-  else view = <InboxView />;
-
   return (
     <div className="isolate flex min-h-dvh bg-white font-sans text-zinc-950">
-      <WarmQueries />
-      <Sidebar path={path} me={me} open={menu} onClose={() => setMenu(false)} />
+      <Sidebar me={me} open={menu} onClose={() => setMenu(false)} />
       {menu && <div className="fixed inset-0 z-30 bg-zinc-950/25 lg:hidden" onClick={() => setMenu(false)} aria-hidden="true" />}
       <main className="min-w-0 flex-1">
         <div className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-zinc-950/5 bg-zinc-50 px-2.5 lg:hidden">
           <MobileMenuButton open={menu} onClick={() => setMenu((v) => !v)} />
-          <a href="/" aria-label="Homepage" className="flex items-center gap-2" {...anchor("/")}>
+          <Link to="/" aria-label="Homepage" className="flex items-center gap-2">
             <Logo />
             <span className="text-base font-semibold">Board</span>
-          </a>
+          </Link>
         </div>
-        {view}
+        <Outlet />
       </main>
       <Toasts />
     </div>
   );
-}
-
-/** A plain anchor that routes in-app and prefetches like a button link. */
-function anchor(to: string) {
-  const props = linkProps(to);
-  return {
-    ...props,
-    onClick: (e: React.MouseEvent) => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-      e.preventDefault();
-      props.onClick();
-    },
-  };
 }
 
 function Logo() {
@@ -101,26 +75,9 @@ function MobileMenuButton({ open, onClick }: { open: boolean; onClick: () => voi
   );
 }
 
-/** Keeps the last few pages' live queries open so going back is instant. */
-function WarmQueries() {
-  const specs = useWarmQueries();
-  return (
-    <>
-      {specs.map((s) => (
-        <Hold key={s.key} spec={s} />
-      ))}
-    </>
-  );
-}
-
-function Hold({ spec }: { spec: Spec }) {
-  useHold(spec);
-  return null;
-}
-
 type Node = { path: string; name: string; depth: number };
 
-function Sidebar({ path, me, open, onClose }: { path: string; me: Actor | undefined; open: boolean; onClose: () => void }) {
+function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; onClose: () => void }) {
   const overview = useLive(live.overview());
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
@@ -159,10 +116,10 @@ function Sidebar({ path, me, open, onClose }: { path: string; me: Actor | undefi
         </div>
       </div>
       <div className="grid gap-0.5 px-2 py-2">
-        <NavLink to="/" active={path === "/" || path === ""} icon={<InboxIcon className="size-4 shrink-0" />} badge={overview.data?.unread}>
+        <NavLink to="/" exact icon={<InboxIcon className="size-4 shrink-0" />} badge={overview.data?.unread}>
           Inbox
         </NavLink>
-        <NavLink to="/tasks" active={path === "/tasks"} icon={<QueueListIcon className="size-4 shrink-0" />} badge={actionable}>
+        <NavLink to="/tasks" icon={<QueueListIcon className="size-4 shrink-0" />} badge={actionable}>
           Tasks
         </NavLink>
       </div>
@@ -191,7 +148,7 @@ function Sidebar({ path, me, open, onClose }: { path: string; me: Actor | undefi
             if (made) {
               setName("");
               setAdding(false);
-              navigate(`/c/${made.path}`);
+              void router.navigate({ to: `/c/${made.path}` });
             }
           }}
         >
@@ -210,7 +167,7 @@ function Sidebar({ path, me, open, onClose }: { path: string; me: Actor | undefi
       <ul role="list" className="grid flex-1 content-start gap-0.5 overflow-y-auto px-2 pb-6">
         {nodes.map((n) => (
           <li key={n.path} className="pl-(--indent)" style={{ "--indent": `${n.depth * 0.75}rem` } as React.CSSProperties}>
-            <NavLink to={`/c/${n.path}`} active={path === `/c/${n.path}`}>
+            <NavLink to={`/c/${n.path}`} exact>
               <span className="font-mono">
                 <span className="text-zinc-400">{n.depth === 0 ? "#" : "↳ "}</span>
                 {n.name}
@@ -225,32 +182,19 @@ function Sidebar({ path, me, open, onClose }: { path: string; me: Actor | undefi
   );
 }
 
-function NavLink({
-  to,
-  active,
-  icon,
-  badge,
-  children,
-}: {
-  to: string;
-  active: boolean;
-  icon?: ReactNode;
-  badge?: number;
-  children: ReactNode;
-}) {
+function NavLink({ to, exact, icon, badge, children }: { to: string; exact?: boolean; icon?: ReactNode; badge?: number; children: ReactNode }) {
   return (
-    <a
-      href={to}
-      aria-current={active ? "page" : undefined}
-      {...anchor(to)}
-      className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-base/6 text-zinc-600 hover:bg-zinc-950/5 hover:text-zinc-950 aria-[current=page]:bg-zinc-950/5 aria-[current=page]:text-zinc-950 sm:py-1.5 sm:text-sm/6 [&_svg]:fill-zinc-400 aria-[current=page]:[&_svg]:fill-zinc-950"
+    <Link
+      to={to}
+      activeOptions={{ exact: exact ?? false }}
+      className="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-base/6 text-zinc-600 hover:bg-zinc-950/5 hover:text-zinc-950 data-[status=active]:bg-zinc-950/5 data-[status=active]:text-zinc-950 sm:py-1.5 sm:text-sm/6 [&_svg]:fill-zinc-400 data-[status=active]:[&_svg]:fill-zinc-950"
     >
       {icon}
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {badge !== undefined && badge > 0 && (
         <span className="rounded-full bg-zinc-950/5 px-2 text-xs/5 font-medium text-zinc-700 tabular-nums">{badge}</span>
       )}
-    </a>
+    </Link>
   );
 }
 
@@ -267,10 +211,77 @@ function Toasts() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Routes. Each loader starts its page's queries without waiting, so a page
+// shows at once; links preload on intent (hover, touch, focus), so the data
+// is usually there first.
+
+const rootRoute = createRootRouteWithContext<{ queryClient: typeof queryClient }>()({
+  component: Shell,
+  loader: () => prefetch(live.overview()),
+});
+
+const inboxRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/",
+  loader: () => prefetch(live.inbox("all")),
+  component: InboxView,
+});
+
+const tasksRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/tasks",
+  loader: () => {
+    prefetch(live.openTasks());
+    prefetch(live.doneTasks());
+  },
+  component: TasksView,
+});
+
+const channelRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  // A splat, since channel paths have slashes; `incidents/` is the subtree.
+  path: "/c/$",
+  loader: ({ params }) => {
+    prefetch(live.channel(params._splat ?? ""));
+    prefetch(live.follows());
+  },
+  component: function ChannelPage() {
+    const channel = channelRoute.useParams()._splat ?? "";
+    return <ChannelView key={channel} channel={channel} me={useMe()} />;
+  },
+});
+
+const threadRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/t/$id",
+  loader: ({ params }) => {
+    prefetch(live.thread(params.id));
+    prefetch(live.follows());
+  },
+  component: function ThreadPage() {
+    const { id } = threadRoute.useParams();
+    return <ThreadView key={id} id={id} me={useMe()} />;
+  },
+});
+
+const router = createRouter({
+  routeTree: rootRoute.addChildren([inboxRoute, tasksRoute, channelRoute, threadRoute]),
+  context: { queryClient },
+  defaultPreload: "intent",
+  defaultPreloadDelay: 50,
+  // Loaders only start queries; TanStack Query decides what is fresh.
+  defaultPreloadStaleTime: 0,
+  trailingSlash: "preserve",
+  scrollRestoration: true,
+});
+
 const root = document.getElementById("root");
 if (root === null) throw new Error("Missing app root");
 createRoot(root).render(
   <StrictMode>
-    <App />
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
   </StrictMode>,
 );

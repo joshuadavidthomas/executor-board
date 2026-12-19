@@ -1,4 +1,5 @@
-import { attempt, linkProps, live, m, mutate, navigate, schemas, useLive, type InboxFilter, type InboxItem } from "./api.js";
+import { attempt, live, m, mutate, schemas, useLive, type InboxFilter, type InboxItem } from "./api.js";
+import { useRowLink } from "./links.js";
 import { Column, Empty, ErrorLine, Loading, Menu, PageHeader, type MenuItem } from "./components.js";
 import { Avatar, Chip, TaskBadge, Who, ago, plain } from "./format.js";
 import { useState } from "react";
@@ -66,10 +67,9 @@ export function InboxView() {
 function Row({ item }: { item: InboxItem }) {
   const latest = item.last ?? item.first;
   const task = item.first.labels["board.task"];
-  const to = `/t/${item.thread}`;
-  const link = linkProps(to);
+  const link = useRowLink(`/t/${item.thread}`);
   const open = () => {
-    navigate(to);
+    link.onClick();
     if (item.unread) void attempt(() => mutate(m.mark, { id: item.item }, schemas.item));
   };
   const actions: MenuItem[] = item.snoozedUntil
@@ -91,10 +91,8 @@ function Row({ item }: { item: InboxItem }) {
     <li
       role="link"
       tabIndex={0}
+      {...link}
       onClick={open}
-      onPointerDown={link.onPointerDown}
-      onPointerEnter={link.onPointerEnter}
-      onPointerLeave={link.onPointerLeave}
       onKeyDown={(e) => e.key === "Enter" && open()}
       className="flex cursor-pointer gap-3 px-4 py-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-none sm:rounded-lg sm:px-3"
     >

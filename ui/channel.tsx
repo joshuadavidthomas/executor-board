@@ -1,4 +1,5 @@
-import { attempt, linkProps, live, m, mutate, navigate, schemas, useLive, type Actor, type ThreadSummary } from "./api.js";
+import { attempt, live, m, mutate, schemas, useLive, type Actor, type ThreadSummary } from "./api.js";
+import { useRowLink } from "./links.js";
 import { Button, Column, Composer, Empty, ErrorLine, Loading, PageHeader } from "./components.js";
 import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji, plain } from "./format.js";
 
@@ -52,18 +53,13 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
 function ThreadRow({ summary, showChannel }: { summary: ThreadSummary; showChannel: boolean }) {
   const { root, replyCount, latestReply } = summary;
   const task = root.labels["board.task"];
-  const to = `/t/${root.id}`;
-  const link = linkProps(to);
+  const link = useRowLink(`/t/${root.id}`);
   const hasLabels = Object.keys(root.labels).some((k) => k !== "board.task");
   return (
     <li
       role="link"
       tabIndex={0}
-      onClick={() => navigate(to)}
-      onPointerDown={link.onPointerDown}
-      onPointerEnter={link.onPointerEnter}
-      onPointerLeave={link.onPointerLeave}
-      onKeyDown={(e) => e.key === "Enter" && navigate(to)}
+      {...link}
       className="flex cursor-pointer gap-3 px-4 py-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-none sm:rounded-lg sm:px-3"
     >
       <Avatar handle={root.by.handle} />

@@ -1,6 +1,7 @@
 import { array, type Infer, type Schema } from "apps";
 import { createAppClient, mutationReference, queryReference, type OperationReference } from "apps/client";
 import { useAppQuery } from "apps/react";
+import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
 import { useEffect, useSyncExternalStore } from "react";
 import type * as I from "../src/inbox.js";
 import * as S from "../src/schema.js";
@@ -60,17 +61,15 @@ export const schemas = {
   followed: S.Followed,
 };
 
-// Live queries.
+// Live queries, cached by TanStack Query.
 //
-// Each live query is its own server stream, and the framework closes it when
-// the last component using it unmounts. Two things keep navigation fast:
-// - the last value of every query is kept, so a page you come back to renders
-//   at once while its stream reconnects;
-// - the queries of the last few pages stay subscribed in the background (see
-//   `WarmQueries`), and `prefetch` opens a page's queries before you arrive.
+// TanStack Query owns the cache: a page you come back to renders from it at
+// once, and the router prefetches a page's queries on hover or touch. The
+// framework's live stream (one per query, open while a page shows it) pushes
+// each new server value into that cache, so what you see stays current.
 
-export type Spec<Input = unknown, Output = unknown> = {
-  key: string;
+export type LiveSpec<Input, Output> = {
+  name: string;
   reference: OperationReference<Input, Output, "query">;
   input: Input;
   output: Schema<Output, boolean>;
@@ -81,13 +80,13 @@ function spec<Input, Output>(
   reference: OperationReference<Input, Output, "query">,
   input: Input,
   output: Schema<Output, boolean>,
-): Spec<Input, Output> {
-  return { key: `${name}:${JSON.stringify(input)}`, reference, input, output };
+): LiveSpec<Input, Output> {
+  return { name, reference, input, output };
 }
 
 export type InboxFilter = "all" | "unread" | "snoozed";
 
-/** Every query the UI runs, so pages and prefetching agree on inputs. */
+/** Every query the UI runs, so pages and the router's loaders agree on inputs. */
 export const live = {
   overview: () => spec("overview", q.overview, {}, schemas.overview),
   follows: () => spec("follows", q.follows, {}, schemas.follows),
@@ -99,98 +98,69 @@ export const live = {
   doneTasks: () => spec("tasks", q.tasks, { state: "completed|failed|canceled" }, schemas.tasks),
 };
 
-/** The queries a page needs. */
-function pageQueries(to: string): Spec[] {
-  if (to.startsWith("/c/")) return [live.channel(decodeURIComponent(to.slice(3))), live.follows()] as Spec[];
-  if (to.startsWith("/t/")) return [live.thread(to.slice(3)), live.follows()] as Spec[];
-  if (to === "/tasks") return [live.openTasks(), live.doneTasks()] as Spec[];
-  return [live.inbox("all")] as Spec[];
+export const queryClient = new QueryClient({
+  defaultOptions: {
+    // Live streams keep shown queries fresh; cached ones refresh when shown again.
+    queries: { staleTime: Infinity, gcTime: 10 * 60_000, refetchOnWindowFocus: false, retry: 1 },
+  },
+});
+
+/** TanStack Query options for a live spec: a one-shot read, for prefetching. */
+export function liveOptions<Input, Output>(s: LiveSpec<Input, Output>) {
+  return queryOptions({
+    queryKey: [s.name, s.input] as const,
+    queryFn: () => client.query(s.reference, s.input as never, s.output as never) as Promise<Output>,
+  });
+}
+
+/** Start loading a spec without waiting for it; the router's loaders use this. */
+export function prefetch<Input, Output>(s: LiveSpec<Input, Output>) {
+  void queryClient.prefetchQuery(liveOptions(s));
 }
 
 type QueryAtom = ReturnType<typeof client.queryAtom<unknown, unknown>>;
 const atoms = new Map<string, QueryAtom>();
-const lastValue = new Map<string, unknown>();
 
-function atomFor(s: Spec): QueryAtom {
-  let atom = atoms.get(s.key);
+function atomFor<Input, Output>(s: LiveSpec<Input, Output>): QueryAtom {
+  const key = JSON.stringify([s.name, s.input]);
+  let atom = atoms.get(key);
   if (!atom) {
-    atom = client.queryAtom(s.reference, s.input as never, s.output as never) as QueryAtom;
-    atoms.set(s.key, atom);
+    atom = client.queryAtom(s.reference as never, s.input as never, s.output as never) as QueryAtom;
+    atoms.set(key, atom);
   }
   return atom;
 }
 
-// Recently used queries, newest last, kept subscribed by <WarmQueries />.
-const WARM_LIMIT = 12;
-let warm: Spec[] = [];
-const warmListeners = new Set<() => void>();
-
-function keepWarm(specs: Spec[]) {
-  const keys = new Set(specs.map((s) => s.key));
-  const next = [...warm.filter((s) => !keys.has(s.key)), ...specs].slice(-WARM_LIMIT);
-  if (next.length === warm.length && next.every((s, i) => s.key === warm[i]!.key)) return;
-  warm = next;
-  warmListeners.forEach((l) => l());
+/** Read a live query: cached data at once, kept current by the live stream. */
+export function useLive<Input, Output>(s: LiveSpec<Input, Output>) {
+  const options = liveOptions(s);
+  // The stream does the fetching while mounted; the query only reads the cache.
+  const query = useQuery({ ...options, enabled: false });
+  const stream = useAppQuery(atomFor(s));
+  useEffect(() => {
+    if (stream.data !== undefined) queryClient.setQueryData(options.queryKey, stream.data as Output);
+  }, [stream.data]);
+  const data = query.data;
+  return { data, pending: data === undefined, error: data === undefined ? stream.error : undefined };
 }
 
-export function useWarmQueries(): Spec[] {
-  return useSyncExternalStore(
-    (l) => {
-      warmListeners.add(l);
-      return () => warmListeners.delete(l);
-    },
-    () => warm,
-  );
-}
-
-/** Hold one query open without rendering anything. */
-export function useHold(s: Spec) {
-  const result = useAppQuery(atomFor(s));
-  if (result.data !== undefined) lastValue.set(s.key, result.data);
-}
-
-/** Open a page's queries ahead of navigating to it. */
-export function prefetch(to: string) {
-  keepWarm(pageQueries(to));
+/** You, as the board sees you. */
+export function useMe(): Actor | undefined {
+  return useLive(live.overview()).data?.me;
 }
 
 /**
- * A thread's first message from any list already on screen (a channel or the
+ * A thread's first message from any list already cached (a channel or the
  * inbox), so a thread page can show it while its own query loads.
  */
 export function peekRoot(id: string): Message | undefined {
-  for (const value of lastValue.values()) {
-    const v = value as { threads?: ThreadSummary[]; items?: InboxItem[] } | undefined;
-    const fromChannel = v?.threads?.find((t) => t.root.id === id)?.root;
+  for (const [, value] of queryClient.getQueriesData<{ threads?: ThreadSummary[]; items?: InboxItem[] }>({})) {
+    const fromChannel = value?.threads?.find((t) => t.root.id === id)?.root;
     if (fromChannel) return fromChannel;
-    const fromInbox = v?.items?.find((i) => i.thread === id)?.first;
+    const fromInbox = value?.items?.find((i) => i.thread === id)?.first;
     if (fromInbox) return fromInbox;
   }
   return undefined;
-}
-
-/**
- * Click handlers for a link to `to`. A press (or a mouse resting on it)
- * opens the page's queries early, so the page often has data on arrival.
- */
-export function linkProps(to: string) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return {
-    onClick: () => navigate(to),
-    onPointerDown: () => prefetch(to),
-    onPointerEnter: (e: { pointerType: string }) => {
-      if (e.pointerType === "mouse") timer = setTimeout(() => prefetch(to), 120);
-    },
-    onPointerLeave: () => clearTimeout(timer),
-  };
-}
-
-export function useLive<Input, Output>(s: Spec<Input, Output>) {
-  const result = useAppQuery(atomFor(s as Spec) as never) as { data: Output | undefined; pending: boolean; error: string | undefined };
-  if (result.data !== undefined) lastValue.set(s.key, result.data);
-  useEffect(() => keepWarm([s as Spec]), [s.key]);
-  const data = result.data ?? (lastValue.get(s.key) as Output | undefined);
-  return { data, pending: data === undefined && result.pending, error: data === undefined ? result.error : undefined };
 }
 
 export const mutate = client.mutate;
@@ -234,33 +204,4 @@ export async function attempt<T>(work: () => Promise<T>): Promise<T | undefined>
     toast(code ? `${code.replace(/_/g, " ")}${detail ? ` — ${detail}` : ""}` : raw.slice(0, 200));
     return undefined;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Routing: /, /tasks, /c/<channel>, /t/<message id>
-
-let path = location.pathname;
-const routeListeners = new Set<() => void>();
-window.addEventListener("popstate", () => {
-  path = location.pathname;
-  routeListeners.forEach((l) => l());
-});
-
-export function navigate(to: string) {
-  if (to === path) return;
-  prefetch(to);
-  history.pushState(null, "", to);
-  path = to;
-  routeListeners.forEach((l) => l());
-  window.scrollTo(0, 0);
-}
-
-export function usePath() {
-  return useSyncExternalStore(
-    (l) => {
-      routeListeners.add(l);
-      return () => routeListeners.delete(l);
-    },
-    () => path,
-  );
 }

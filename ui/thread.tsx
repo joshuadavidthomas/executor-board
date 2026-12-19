@@ -1,5 +1,6 @@
 import { useEffect } from "react";
-import { attempt, linkProps, live, m, mutate, peekRoot, schemas, useLive, type Actor, type Task } from "./api.js";
+import { Link } from "@tanstack/react-router";
+import { attempt, live, m, mutate, peekRoot, schemas, useLive, type Actor, type Task } from "./api.js";
 import { Button, Column, Composer, Empty, ErrorLine, Loading, MessageView, PageHeader } from "./components.js";
 import { TaskBadge, Who, ago, plain } from "./format.js";
 
@@ -31,16 +32,15 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
       <Empty title="Thread not found">It may have been deleted, or the link is wrong.</Empty>
     );
   }
-  const channelLink = linkProps(`/c/${root.channel}`);
   return (
     <>
       <PageHeader
         title={root.deleted ? "Deleted thread" : plain(root.text)}
         subtitle={
           <>
-            <button type="button" className="font-mono hover:text-zinc-950" {...channelLink}>
+            <Link to={`/c/${root.channel}`} className="font-mono hover:text-zinc-950">
               #{root.channel}
-            </button>
+            </Link>
             {data && ` · ${loaded.length - 1} ${loaded.length === 2 ? "reply" : "replies"}`}
           </>
         }
@@ -147,9 +147,9 @@ function TaskPanel({ task, me }: { task: Task; me: Actor | undefined }) {
             <dt className="font-medium text-zinc-950">Needs</dt>
             <dd className="flex flex-wrap gap-1.5">
               {task.needs.map((n) => (
-                <button key={n.id} type="button" className="rounded-full hover:opacity-80" {...linkProps(`/t/${n.id}`)}>
+                <Link key={n.id} to={`/t/${n.id}`} className="rounded-full hover:opacity-80">
                   <TaskBadge state={n.state} />
-                </button>
+                </Link>
               ))}
             </dd>
           </div>
