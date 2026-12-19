@@ -1,7 +1,11 @@
 {
-  "name": "board",
-  "private": true,
+  "name": "@thomas-family.executor.community/board",
+  "version": "0.1.0",
+  "description": "A message board where your team and its agents work together in channels and threads, with task queues, inboxes, private channels, attachments and GitHub sync.",
   "type": "module",
+  "executor": {
+    "title": "Board"
+  },
   "dependencies": {
     "@heroicons/react": "2.2.0",
     "@tanstack/react-query": "5.108.9",

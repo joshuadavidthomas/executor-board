@@ -25,7 +25,11 @@ export const messagePosted = event({
   }),
 });
 
+/** The app's icon, ui/icon.svg, inline so listings show it without loading the page. */
+const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxYzE5MTciLz48cGF0aCBkPSJNMjAgMTZoMTVhMTAgMTAgMCAwIDEgNC41IDE4LjlBMTAuNSAxMC41IDAgMCAxIDM1LjUgNDhIMjB6IiBmaWxsPSJub25lIiBzdHJva2U9IiNmYWZhZjkiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxwYXRoIGQ9Ik0yMCAzMmgxNiIgc3Ryb2tlPSIjZmFmYWY5IiBzdHJva2Utd2lkdGg9IjUiLz48L3N2Zz4K";
+
 export const requirements = {
+  icons: [{ src: ICON, mimeType: "image/svg+xml" }],
   user: { accounts: { identity } },
   // The team's GitHub account for sync. Optional: with none linked, sync is off.
   app: { accounts: { github: github.many() } },

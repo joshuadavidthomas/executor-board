@@ -6,6 +6,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import type * as A from "../src/access-tools.js";
 import type * as F from "../src/files.js";
 import type * as I from "../src/inbox.js";
+import type * as Y from "../src/sync.js";
 import * as S from "../src/schema.js";
 import type * as K from "../src/tasks.js";
 import type * as T from "../src/tools.js";
@@ -29,6 +30,7 @@ export const q = {
   access: queryReference<typeof A.list>("access.list"),
   check: queryReference<typeof A.check>("access.check"),
   download: queryReference<typeof F.download>("files.download"),
+  sync: queryReference<typeof Y.list>("sync.list"),
 };
 
 export const m = {
@@ -70,6 +72,7 @@ export const schemas = {
   followed: S.Followed,
   access: S.AccessList,
   check: S.Check,
+  sync: S.SyncStatus,
 };
 
 // Live queries, cached by TanStack Query.
@@ -108,6 +111,7 @@ export const live = {
   openTasks: () => spec("tasks", q.tasks, { state: "open" }, schemas.tasks),
   access: (scope: string) => spec("access", q.access, { scope }, schemas.access),
   check: (channel: string) => spec("check", q.check, { channel }, schemas.check),
+  sync: () => spec("sync", q.sync, {}, schemas.sync),
   doneTasks: () => spec("tasks", q.tasks, { state: "completed|failed|canceled" }, schemas.tasks),
 };
 

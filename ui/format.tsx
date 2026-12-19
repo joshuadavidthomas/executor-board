@@ -17,7 +17,7 @@ export function ago(iso: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Actors: "josh/fx" is the fx profile acting for josh.
+// Actors: "ada/fx" is the fx profile acting for ada.
 
 export function Who({ handle }: { handle: string; me?: string }) {
   const [person, profile] = handle.split("/");

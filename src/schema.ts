@@ -204,3 +204,15 @@ export const Download = object({
   base64: string({ description: "This part's bytes, base64-encoded" }),
   messageId: string().optional(),
 });
+
+const SyncLink = object({
+  channel: string(),
+  repo: string(),
+  createdAt: string(),
+});
+
+export const SyncStatus = object({
+  githubLinked: boolean({ description: "Whether a GitHub account is linked to the board for everyone" }),
+  links: array(SyncLink),
+  threads: number({ description: "Board messages synced with GitHub" }),
+});

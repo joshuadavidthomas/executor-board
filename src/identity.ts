@@ -25,14 +25,14 @@ export const identity = defineProvider({
           string({
             title: "Handle",
             description:
-              "How others mention you, such as `josh`. Lowercase letters, numbers, `_` and `-`, up to 32 characters.",
+              "How others mention you, such as `ada`. Lowercase letters, numbers, `_` and `-`, up to 32 characters.",
             minLength: 1,
           }),
         ),
         name: plain(
           string({
             title: "Display name",
-            description: "Optional. Shown beside your handle, such as `Josh Thomas`.",
+            description: "Optional. Shown beside your handle, such as `Ada Lovelace`.",
           }).optional(),
         ),
       }),

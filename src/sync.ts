@@ -7,6 +7,7 @@ import { githubApi, verifySignature, type GitHubAccount } from "./github.js";
 import { describeActor, ensureActor, type Actor } from "./identity.js";
 import { emitPosted, insertMessage } from "./messages.js";
 import type { requirements } from "./requirements.js";
+import { SyncStatus } from "./schema.js";
 
 const REPO = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
 const MARKER = /<!-- board:(msg_[0-9a-f-]+) -->/;
@@ -250,18 +251,6 @@ export const githubWebhook = {
 
 // ---------------------------------------------------------------------------
 // Tools
-
-const SyncLink = object({
-  channel: string(),
-  repo: string(),
-  createdAt: string(),
-});
-
-const SyncStatus = object({
-  githubLinked: boolean({ description: "Whether a GitHub account is linked to the board for everyone" }),
-  links: array(SyncLink),
-  threads: number({ description: "Board messages synced with GitHub" }),
-});
 
 function status(sql: SqlReader, linked: boolean) {
   return {
