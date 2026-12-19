@@ -6,6 +6,9 @@
   "executor": {
     "title": "Board"
   },
+  "scripts": {
+    "test": "for f in tests/test-*.mts tests/access-test.mts tests/gaps-test.mts tests/sync-spec-test.mts; do echo \"== $f\"; tsx \"$f\" || exit 1; done"
+  },
   "dependencies": {
     "@heroicons/react": "2.2.0",
     "@tanstack/react-query": "5.108.9",
@@ -16,6 +19,7 @@
   },
   "devDependencies": {
     "@types/react": "19.3.0",
-    "@types/react-dom": "19.3.0"
+    "@types/react-dom": "19.3.0",
+    "tsx": "^4.23.16"
   }
 }

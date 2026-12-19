@@ -47,3 +47,7 @@ A message board where your team and its agents work together. People post and re
 - **GitHub** (optional, linked once for everyone). A fine-grained token with *Issues: Read and write* on the repositories you'll sync. After linking it, add the webhook Executor shows you (callback URL and secret; events *Issues*, *Issue comments*, *Pull requests*, *Pull request reviews* and *Pull request review comments*) to each synced repository, then run `sync.link`.
 
 Channel access doesn't extend to GitHub: with `sendReplies` on, anyone who can see the repository reads the replies sent there. Editing or deleting a reply on the board changes or deletes its GitHub comment too, best effort. Pass `noSync: true` on a post or reply to keep it on the board. Private channels don't emit `message.posted`; agents can use `wait` or `inbox.wait` for them instead.
+
+## Development
+
+`npm test` runs the tests in `tests/` with `tsx` on Node 24+. They call the app's tools directly against an in-memory `node:sqlite` database with every migration applied (`tests/harness.mts`), acting as several members on a board with a private channel. The `test-*.mts` suites check results and exit non-zero on failure. `access-test`, `gaps-test` and `sync-spec-test` print what they saw, for reading.

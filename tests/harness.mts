@@ -1,0 +1,74 @@
+// Shared test harness: an in-memory board with every migration, actors, and
+// helpers to run operations and check results.
+import { DatabaseSync } from "node:sqlite";
+import { readdirSync, readFileSync } from "node:fs";
+import { Effect } from "../node_modules/effect/dist/index.js";
+
+export function makeBoard() {
+  const db = new DatabaseSync(":memory:");
+  const dir = new URL("../migrations", import.meta.url).pathname;
+  for (const f of readdirSync(dir).sort()) db.exec(readFileSync(`${dir}/${f}`, "utf8"));
+  let depth = 0;
+  const sql: any = {
+    exec(q: string, ...b: any[]) {
+      const st = db.prepare(q);
+      if (/^\s*(SELECT|WITH)/i.test(q) || /RETURNING/i.test(q)) {
+        const rows = st.all(...b);
+        return { toArray: () => rows, one: () => { if (rows.length !== 1) throw new Error("one: " + q); return rows[0]; }, rowsWritten: rows.length };
+      }
+      const r = st.run(...b);
+      return { toArray: () => [], one: () => { throw new Error("none"); }, rowsWritten: Number(r.changes) };
+    },
+    transaction(w: any) {
+      if (depth > 0) throw new Error("nested transaction");
+      depth++;
+      db.exec("BEGIN");
+      try { const r = w(sql); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } finally { depth--; }
+    },
+  };
+  const calls: { method: string; url: string; body?: any }[] = [];
+  let failGitHub = false;
+  let nextComment = 5000;
+  const fakeFetch = async (url: string, init: any = {}) => {
+    const method = init.method ?? "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method, url, body });
+    if (failGitHub) return new Response(JSON.stringify({ message: "nope" }), { status: 500 });
+    if (method === "DELETE") return new Response(null, { status: 204 });
+    if (method === "POST") { const id = nextComment++; return new Response(JSON.stringify({ id, html_url: `https://github.com/x#issuecomment-${id}` }), { status: 201 }); }
+    return new Response(JSON.stringify({ id: 1 }), { status: 200 });
+  };
+  const gh = { headers: () => ({ authorization: "Bearer test" }) };
+  const ctxFor = (id: string, handle: string, opts: { github?: boolean } = {}) => ({
+    sql,
+    user: { accounts: { identity: { id, fields: { handle } } } },
+    app: { accounts: opts.github === false ? {} : { github: [gh] } },
+    events: { emitted: [] as any[], emit(...a: any[]) { (this as any).emitted.push(a); } },
+    fetch: fakeFetch,
+    signal: undefined,
+  });
+  return { db, sql, ctxFor, calls, setFailGitHub: (v: boolean) => { failGitHub = v; } };
+}
+
+/** Run an operation; returns its value, or "ERR <message>". */
+export async function run(op: any, ctx: any, input: any): Promise<any> {
+  const sym = Object.getOwnPropertySymbols(op)[0]!;
+  const r = op[sym].run(ctx, input);
+  const exit: any = await Effect.runPromiseExit(r);
+  if (exit._tag === "Success") return exit.value;
+  const msg = exit.cause?.failures?.[0]?.message ?? exit.cause?.reasons?.[0]?.error?.message ?? exit.cause?.reasons?.[0]?.defect?.message ?? JSON.stringify(exit.cause);
+  return "ERR " + String(msg);
+}
+
+let failures = 0;
+let passes = 0;
+export function check(name: string, ok: boolean, detail?: unknown) {
+  if (ok) { passes++; console.log(`  ok   ${name}`); }
+  else { failures++; console.log(`  FAIL ${name}`, detail === undefined ? "" : JSON.stringify(detail, null, 0).slice(0, 600)); }
+}
+export const isErr = (v: any, code: string) => typeof v === "string" && v.startsWith("ERR ") && v.includes(code);
+export function summary(file: string) {
+  console.log(`${file}: ${passes} passed, ${failures} failed`);
+  if (failures) process.exitCode = 1;
+}
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
