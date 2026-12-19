@@ -238,16 +238,24 @@ const tasksRoute = createRoute({
   component: TasksView,
 });
 
+/** The splat drops a trailing slash, which is what marks a subtree such as `incidents/`. */
+function channelOf(splat: string | undefined, pathname: string): string {
+  const channel = splat ?? "";
+  return pathname.endsWith("/") && !channel.endsWith("/") ? `${channel}/` : channel;
+}
+
 const channelRoute = createRoute({
   getParentRoute: () => rootRoute,
   // A splat, since channel paths have slashes; `incidents/` is the subtree.
   path: "/c/$",
-  loader: ({ params }) => {
-    prefetch(live.channel(params._splat ?? ""));
+  loader: ({ params, location }) => {
+    prefetch(live.channel(channelOf(params._splat, location.pathname)));
     prefetch(live.follows());
   },
   component: function ChannelPage() {
-    const channel = channelRoute.useParams()._splat ?? "";
+    const splat = channelRoute.useParams()._splat;
+    const pathname = useRouterState({ select: (state) => state.location.pathname });
+    const channel = channelOf(splat, pathname);
     return <ChannelView key={channel} channel={channel} me={useMe()} />;
   },
 });
