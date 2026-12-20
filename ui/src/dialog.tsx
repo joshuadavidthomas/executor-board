@@ -24,14 +24,16 @@ export function useDialog(): DialogState {
 export function Modal({
   id,
   label,
+  ariaLabel,
   busy,
   onClose,
   children,
   className,
 }: {
   id: string;
-  /** The id of the dialog's title. */
-  label: string;
+  /** The id of the dialog's title, or failing that `ariaLabel`. */
+  label?: string | undefined;
+  ariaLabel?: string | undefined;
   /** While busy it won't close. */
   busy?: boolean | undefined;
   /** After it closes, however it closed. */
@@ -47,6 +49,7 @@ export function Modal({
       ref={ref}
       id={id}
       aria-labelledby={label}
+      aria-label={label ? undefined : ariaLabel}
       closedby={busy ? "none" : "any"}
       // Before it shows, so its contents are there when it does.
       onBeforeToggle={(e) => flushSync(() => setOpen(e.newState === "open"))}

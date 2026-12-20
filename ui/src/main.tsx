@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { followChanges } from "./changes.ts";
 import { live, prefetch, queryClient, useMe } from "./live.ts";
@@ -15,7 +15,7 @@ import {
 import { ChannelView } from "./channel.tsx";
 import { InboxView } from "./inbox.tsx";
 import { Toasts } from "./layout.tsx";
-import { Logo, MobileMenuButton, Sidebar } from "./sidebar.tsx";
+import { Logo, MobileMenuButton, NavDrawer, Sidebar } from "./sidebar.tsx";
 import { TasksView } from "./tasks.tsx";
 import { SettingsView } from "./settings.tsx";
 import { ThreadView } from "./thread.tsx";
@@ -24,21 +24,6 @@ import "./style.css";
 function Shell() {
   const path = useRouterState({ select: (state) => state.location.pathname });
   const me = useMe();
-  const [menu, setMenu] = useState(false);
-  // Close the drawer whenever the page changes.
-  const [lastPath, setLastPath] = useState(path);
-  if (lastPath !== path) {
-    setLastPath(path);
-    setMenu(false);
-  }
-  useEffect(() => {
-    document.documentElement.classList.toggle("max-lg:overflow-hidden", menu);
-    if (!menu) return;
-    const escape = (e: KeyboardEvent) => e.key === "Escape" && setMenu(false);
-    document.addEventListener("keydown", escape);
-    return () => document.removeEventListener("keydown", escape);
-  }, [menu]);
-
   return (
     <div className="isolate flex min-h-dvh bg-white font-sans text-zinc-950 dark:bg-zinc-950 dark:text-white">
       <a
@@ -47,11 +32,11 @@ function Shell() {
       >
         Skip to content
       </a>
-      <Sidebar me={me} open={menu} onClose={() => setMenu(false)} />
-      {menu && <div className="fixed inset-0 z-30 bg-zinc-950/25 lg:hidden dark:bg-black/60" onClick={() => setMenu(false)} aria-hidden="true" />}
-      <main id="main" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none" inert={menu ? true : undefined}>
+      <Sidebar me={me} />
+      <NavDrawer me={me} path={path} />
+      <main id="main" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
         <div className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-zinc-950/5 bg-zinc-50 px-2.5 lg:hidden dark:border-white/10 dark:bg-zinc-900">
-          <MobileMenuButton open={menu} onClick={() => setMenu((v) => !v)} />
+          <MobileMenuButton />
           <Link to="/" aria-label="Board, inbox" className="flex items-center gap-2 rounded-lg py-2 pr-2 focus-visible:outline-2 focus-visible:outline-blue-500">
             <Logo />
             <span className="text-base font-semibold">Board</span>

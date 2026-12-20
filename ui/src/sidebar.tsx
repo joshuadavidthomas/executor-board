@@ -6,6 +6,7 @@ import { useAction } from "./toasts.ts";
 import type { Actor } from "./types.ts";
 import { TouchTarget } from "./buttons.tsx";
 import { cx } from "./cx.ts";
+import { Modal, useDialog } from "./dialog.tsx";
 
 export function Logo() {
   return (
@@ -18,20 +19,57 @@ export function Logo() {
   );
 }
 
-export function MobileMenuButton({ open, onClick }: { open: boolean; onClick: () => void }) {
-  const Icon = open ? XMarkIcon : Bars3Icon;
+/** The nav drawer's id: the menu button opens it, its close button closes it. */
+export const DRAWER = "nav-drawer";
+
+const MENU_BUTTON =
+  "relative grid size-9 place-items-center rounded-lg hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:bg-white/10";
+
+/** Opens the nav drawer on small screens. */
+export function MobileMenuButton() {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={open ? "Close menu" : "Open menu"}
-      aria-expanded={open}
-      aria-controls="sidebar"
-      className="relative grid size-9 place-items-center rounded-lg hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:bg-white/10"
-    >
+    <button type="button" command="show-modal" commandfor={DRAWER} aria-label="Open menu" className={MENU_BUTTON}>
       <TouchTarget />
-      <Icon className="size-4 fill-zinc-700 dark:fill-zinc-300" />
+      <Bars3Icon className="size-4 fill-zinc-700 dark:fill-zinc-300" />
     </button>
+  );
+}
+
+/**
+ * The sidebar on small screens: a modal <dialog> sliding in from the left,
+ * opened by `MobileMenuButton`. The browser traps focus in it, makes the page
+ * inert, and closes it on Escape or a click on the backdrop; following a link
+ * in it closes it too. Keyed by the page's path, so a page change from
+ * anywhere (a form, the back button) closes it.
+ */
+export function NavDrawer({ me, path }: { me: Actor | undefined; path: string }) {
+  return (
+    <Modal
+      key={path}
+      id={DRAWER}
+      ariaLabel="Board"
+      className="m-0 h-dvh max-h-dvh w-72 max-w-[calc(100vw-3rem)] bg-zinc-50 p-0 text-zinc-950 shadow-xl backdrop:bg-zinc-950/25 lg:hidden dark:bg-zinc-900 dark:text-white dark:shadow-none dark:backdrop:bg-black/60"
+    >
+      <DrawerContents me={me} />
+    </Modal>
+  );
+}
+
+function DrawerContents({ me }: { me: Actor | undefined }) {
+  const dialog = useDialog();
+  return (
+    // A followed link closes the drawer; the page it opens shows behind it at once.
+    <div className="contents" onClick={(e) => (e.target as Element).closest("a[href]") && dialog.close()}>
+      <SidebarContents
+        me={me}
+        close={
+          <button type="button" command="close" commandfor={DRAWER} aria-label="Close menu" className={MENU_BUTTON}>
+            <TouchTarget />
+            <XMarkIcon className="size-4 fill-zinc-700 dark:fill-zinc-300" />
+          </button>
+        }
+      />
+    </div>
   );
 }
 
@@ -156,30 +194,34 @@ function NewChannelForm({ onClose }: { onClose: () => void }) {
   );
 }
 
-export function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; onClose: () => void }) {
+/** The sidebar on large screens, beside the page. */
+export function Sidebar({ me }: { me: Actor | undefined }) {
+  return (
+    <nav
+      aria-label="Board"
+      className="sticky top-0 flex h-dvh w-64 shrink-0 flex-col border-r border-zinc-950/5 bg-zinc-50 max-lg:hidden dark:border-white/10 dark:bg-zinc-900"
+    >
+      <SidebarContents me={me} />
+    </nav>
+  );
+}
+
+/** What the sidebar and the drawer show; `close` is the drawer's close button. */
+function SidebarContents({ me, close }: { me: Actor | undefined; close?: ReactNode }) {
   const overview = useLive(live.overview());
   const [adding, setAdding] = useState(false);
   const nodes = channelTree(overview.data?.channels ?? []);
   const counts = overview.data?.tasks ?? {};
   const actionable = (counts.ready ?? 0) + (counts.blocked ?? 0);
   return (
-    <nav
-      id="sidebar"
-      aria-label="Board"
-      className={cx(
-        "top-0 flex h-dvh w-72 max-w-[calc(100vw-3rem)] shrink-0 flex-col border-r border-zinc-950/5 bg-zinc-50 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:shadow-xl lg:sticky lg:w-64 dark:border-white/10 dark:bg-zinc-900 dark:max-lg:shadow-none",
-        !open && "max-lg:hidden",
-      )}
-    >
+    <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-14 items-center gap-2.5 px-4 lg:h-16">
         <Logo />
         <div className="min-w-0 flex-1">
           <p className="text-sm/5 font-semibold text-zinc-950 dark:text-white">Board</p>
           <p className="truncate text-sm/4 text-zinc-500 sm:text-xs/4 dark:text-zinc-400">{me ? `@${me.handle}` : "\u00a0"}</p>
         </div>
-        <div className="lg:hidden">
-          <MobileMenuButton open onClick={onClose} />
-        </div>
+        {close}
       </div>
       <div className="grid grid-cols-1 gap-0.5 p-2">
         <NavLink to="/" exact icon={<InboxIcon className="size-4 shrink-0" />} badge={overview.data?.unread} badgeLabel={`${overview.data?.unread} unread`}>
@@ -219,6 +261,6 @@ export function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: bo
           Settings
         </NavLink>
       </div>
-    </nav>
+    </div>
   );
 }

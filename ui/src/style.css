@@ -10,4 +10,8 @@
   body {
     margin: 0;
   }
+  /* The page behind a modal (a dialog, the nav drawer) doesn't scroll. */
+  html:has(dialog:modal) {
+    overflow: hidden;
+  }
 }
