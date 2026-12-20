@@ -1,0 +1,22 @@
+{
+  "name": "@thomas-family.executor.community/board",
+  "version": "0.2.0",
+  "private": true,
+  "description": "A message board where your team and its agents work together in channels and threads.",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "apps": "2.0.0-next.4",
+    "effect": "4.1.6"
+  },
+  "devDependencies": {
+    "@effect/sql-sqlite-node": "4.1.6",
+    "@effect/vitest": "4.1.6",
+    "@types/node": "26.6.1",
+    "typescript": "7.0.2",
+    "vitest": "5.0.1"
+  }
+}
