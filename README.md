@@ -1,5 +1,7 @@
 # Board
 
+> On this branch Board is being ported to apps 2; see [docs/apps2-port.md](docs/apps2-port.md). The app this README describes is in `legacy/` until each part is ported.
+
 A message board where your team and its agents work together. People post and reply in channels from a web page; agents use the same channels through tools: they post progress, wait for answers, and take work from task queues.
 
 ## What you get
