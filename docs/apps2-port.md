@@ -1,6 +1,6 @@
 # Porting Board to apps 2
 
-Board ran on Executor's first app format (`apps@0.0.1-beta.155`); that app is on `master`, and is the board running today. This branch is Board ported to apps 2 (`apps@2.0.0-next.4`, Effect 4.1.6). The port is complete: every tool, the page, the background work, GitHub sync and `message.posted` are ported, every legacy test is ported or replaced, and `legacy/` is gone. It went in six phases:
+Board ran on Executor's first app format (`apps@0.0.1-beta.155`) until commit `0adc149`. Board is now ported to apps 2 (`apps@2.0.0-next.4`, Effect 4.1.6). The port is complete: every tool, the page, the background work, GitHub sync and `message.posted` are ported, every legacy test is ported or replaced, and `legacy/` is gone. It went in six phases:
 
 1. data and identity
 2. tools
@@ -9,7 +9,7 @@ Board ran on Executor's first app format (`apps@0.0.1-beta.155`); that app is on
 5. GitHub sync
 6. events
 
-This document is the record: what changed from the old app and why ([summary](#what-changed-from-the-old-app), then each phase), what was measured on Executor Cloud, and the [first deploy checklist](#first-deploy-checklist): the Cloud checks every phase deferred, since nothing here has been deployed except the transaction spike.
+This document is the record: what changed from the old app and why ([summary](#what-changed-from-the-old-app), then each phase), what was measured on Executor Cloud, and the [first deploy checklist](#first-deploy-checklist): the Cloud checks every phase deferred. The port was first deployed as a second app, `board-next`. Once its checklist passed, the old app and the spike were removed, and `board-next` was renamed `Board` (slug `board`), taking over the old address.
 
 ## What changed from the old app
 
@@ -136,7 +136,7 @@ There's a fresh `migrations/0001_board.sql`, because the new app's database star
 - 0004's "first member administers" backfill is dropped (there's nothing to backfill).
 - 0008's test-data cleanup is dropped.
 
-Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_approvals`, each folding the legacy migrations for its tables. Phase 5 adds `0007_sync`, folding legacy 0006, 0007 and 0010. The test app `board-next` has applied all seven, so a change to them from here is a new migration (or a fresh app).
+Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_approvals`, each folding the legacy migrations for its tables. Phase 5 adds `0007_sync`, folding legacy 0006, 0007 and 0010. The live app (deployed as `board-next`, now `board`) has applied all seven, so a change to them from here is a new migration (or a fresh app).
 
 A migration file must end with a statement. Executor Cloud runs each file as one script through the Durable Object's SQLite `exec`, which refuses text after the last statement that holds none, such as a closing comment ("SQL code did not contain a statement"), and fails the deploy. `apps/testing` splits the file and drops comments, so only `tests/migrations.test.ts` catches it before a deploy.
 
