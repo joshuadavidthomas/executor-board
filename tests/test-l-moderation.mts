@@ -77,10 +77,10 @@ const otherIssue = { ...issue, number: 10, html_url: "https://github.com/acme/we
 const [fresh] = deliver("issues", { action: "opened", issue: otherIssue });
 check("other issues still sync", typeof fresh?.id === "string" && row(fresh.id).deleted_at === null, fresh);
 
-console.log("84. channels.remove asks Executor to confirm, and a manager can empty a channel now");
+console.log("84. channels.remove declares no Executor approval, and a manager can empty a channel now");
 const sym = Object.getOwnPropertySymbols(removeChannel)[0]!;
 const def: any = (removeChannel as any)[sym];
-check("channels.remove declares an approval", typeof def?.approval === "function", Object.keys(def ?? {}));
+check("channels.remove declares no Executor approval (the app's UI can't call one that does)", def?.approval === undefined, Object.keys(def ?? {}));
 await run(Tools.createChannel, ada, { path: "trash" });
 await run(A.grant, ada, { to: "carol", scope: "trash", can: ["manage"] });
 const t1 = await run(Tools.post, bob, { channel: "trash", text: "one" });

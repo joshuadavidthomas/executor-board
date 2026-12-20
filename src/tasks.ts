@@ -1,4 +1,3 @@
-import { always } from "apps/operations/approval";
 import {
   array,
   boolean,
@@ -1172,7 +1171,8 @@ export const approve = mutation(
       as: As,
     }),
     output: S.Task,
-    approval: always(),
+    // No Executor approval: the app's own UI can't call a tool that declares one (it fails with operation_failed).
+    // The UI asks in its own dialog; the board's checks are the real ones.
   },
   async (ctx: M, input) =>
     approvalChange(ctx, input, (sql, actor, task) => {

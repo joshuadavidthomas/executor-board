@@ -52,10 +52,7 @@ check("a claim by id fails with approval_required", isErr(await claimBy(gated.id
 check("a channel claim skips it", (await run(T.claim, dan, { channel: "work", from: ["ada"], as: "worker" })).claimed === false);
 check("in the agent-created channel, a channel claim takes the member's task", (await run(T.claim, dan, { channel: "agents", from: ["ada/"], as: "worker" })).claim?.task.id === byMember.id);
 check("and skips the profile's", (await run(T.claim, dan, { channel: "agents", from: ["ada/"], as: "worker" })).claimed === false);
-check("Executor asks for a human on tasks.approve (approval: always)", await (async () => {
-  const native: any = (T.approve as any)[Object.getOwnPropertySymbols(T.approve)[0]!];
-  return (await Effect.runPromise(native.approval({ toolName: "tasks.approve", toolInput: {}, signal: new AbortController().signal }))) === "user-approval";
-})());
+check("tasks.approve declares no Executor approval (the app's UI can't call one that does)", (T.approve as any)[Object.getOwnPropertySymbols(T.approve)[0]!].approval === undefined);
 check("tasks.revokeApproval declares no Executor approval (it only tightens)", (T.revokeApproval as any)[Object.getOwnPropertySymbols(T.revokeApproval)[0]!].approval === undefined);
 const approved = await run(T.approve, bob, { id: gated.id, note: "read it; fine" });
 check("bob approves it: approval { by, at, revision }", approved.approval?.by?.handle === "bob" && approved.approval.revision === 1 && typeof approved.approval.at === "string", approved.approval);
