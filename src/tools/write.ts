@@ -15,12 +15,14 @@ const opt = Schema.optionalKey;
 
 const MessageText = described(
   Schema.String,
-  "GitHub-flavored Markdown, up to 10,000 characters. `@handle` mentions an actor.",
+  "GitHub-flavored Markdown, up to 10,000 characters; empty only with `files`. `@handle` mentions an actor.",
 );
+const Files = opt(Schema.Array(described(Schema.String, "Ids of complete uploads from `files.upload` to attach, up to 10")));
 const WriteFields = {
   text: MessageText,
   labels: opt(described(Schema.Record(Schema.String, Schema.String), "key=value labels; setting them takes the `label` permission too")),
   blocks: opt(described(Schema.Array(Schema.Unknown), "Structured data, each `{ schema, version, data }`")),
+  files: Files,
   noSync: opt(
     described(Schema.Boolean, "Keep this message off every synced platform, such as GitHub. On a new thread, the whole thread stays on the board."),
   ),
