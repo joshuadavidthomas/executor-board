@@ -15,7 +15,9 @@ import { requireTrustedRoot, trustedSql, trustOfMessage } from "./trust.js";
 // current revision: editing the root makes it stop counting. A valid approval
 // clears the `risk` hold (and `risk-pending` for a failed or skipped score) and
 // the `unapproved` hold. It never clears untrusted content, grants, or a score
-// still pending: pending waits for its score.
+// still pending: pending waits for its score. Where risk is enforced, a high
+// score the approver didn't see (the approval recorded another risk label in
+// `risk_seen`) cancels the approval.
 //
 // The board enforces who may approve (approval-tools in tasks.ts) and which
 // revision. It can't tell whether a person pressed the button.
@@ -32,18 +34,31 @@ export function approvalPolicyFor(sql: SqlReader, target: string): ApprovalPolic
 
 export type ValidApproval = { id: string; revision: number; approvedBy: string; approvedAt: number };
 
-/** Each task's approval that counts: not revoked, and for its root's current revision. */
+/**
+ * Each task's approval that counts: not revoked, for its root's current
+ * revision, and not overtaken by a high risk score the approver didn't see
+ * where risk is enforced (an approval given while the score was pending
+ * doesn't stand once the score comes back high).
+ */
 export function validApprovals(sql: SqlReader, ids: readonly string[]): Map<string, ValidApproval> {
   if (ids.length === 0) return new Map();
   const rows = sql
-    .exec<{ id: string; task_id: string; revision: number; approved_by: string; approved_at: number }>(
-      `SELECT a.id, a.task_id, a.revision, a.approved_by, a.approved_at FROM task_approvals a
+    .exec<{ id: string; task_id: string; revision: number; approved_by: string; approved_at: number; channel: string; risk_seen: string | null; max_score: number | null }>(
+      `SELECT a.id, a.task_id, a.revision, a.approved_by, a.approved_at, m.channel, a.risk_seen, r.max_score FROM task_approvals a
        JOIN messages m ON m.id = a.task_id AND m.revision = a.revision
+       LEFT JOIN message_risk r ON r.message_id = a.task_id AND r.revision = a.revision AND r.status = 'scored'
        WHERE a.revoked_at IS NULL AND a.task_id IN (SELECT value FROM json_each(?))`,
       JSON.stringify(ids),
     )
     .toArray();
-  return new Map(rows.map((r) => [r.task_id, { id: r.id, revision: r.revision, approvedBy: r.approved_by, approvedAt: r.approved_at }]));
+  const overtaken = (r: (typeof rows)[number]) => {
+    if (r.max_score === null || r.risk_seen === "high") return false;
+    const policy = policyFor(sql, r.channel);
+    return policy.enforce && r.max_score >= policy.threshold;
+  };
+  return new Map(
+    rows.filter((r) => !overtaken(r)).map((r) => [r.task_id, { id: r.id, revision: r.revision, approvedBy: r.approved_by, approvedAt: r.approved_at }]),
+  );
 }
 
 export type Hold = "external-untrusted" | "risk" | "risk-pending" | "unapproved";
@@ -151,8 +166,11 @@ export function gateSql(sql: SqlReader, alias: string, channels: readonly string
   const pending = riskAt("rr.status = 'pending'");
   const riskNeeds = riskAt(`rr.status IN ('failed', 'skipped') OR (rr.status = 'scored' AND rr.max_score >= ${threshold})`);
   const policyNeeds = `(${setting("r")} IS 'all' OR (${setting("r")} IS 'agent-created' AND instr(${alias}.owner, '+') > 0))`;
+  // Mirrors validApprovals: a high score the approver didn't see cancels the approval where risk is enforced.
   const approved = `EXISTS (SELECT 1 FROM task_approvals ta JOIN messages am ON am.id = ta.task_id AND am.revision = ta.revision
-      WHERE ta.task_id = ${alias}.id AND ta.revoked_at IS NULL)`;
+      WHERE ta.task_id = ${alias}.id AND ta.revoked_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM message_risk ar WHERE ar.message_id = ta.task_id AND ar.revision = ta.revision
+          AND ar.status = 'scored' AND ${threshold} IS NOT NULL AND ar.max_score >= ${threshold} AND ta.risk_seen IS NOT 'high'))`;
   const trusted = trustedSql(`${alias}.id`);
   // Every placeholder here is the settings JSON.
   const bind = (text: string) => ({ sql: text, bindings: Array<string>(text.split("?").length - 1).fill(json) });

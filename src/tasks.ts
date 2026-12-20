@@ -1194,14 +1194,23 @@ export const approve = mutation(
       requireNotSelf(sql, actor, task);
       if (!g.approval) {
         const now = Date.now();
+        // An active approval a later high score overtook still holds the revision's slot: retire it.
         sql.exec(
-          "INSERT INTO task_approvals (id, task_id, revision, approved_by, approved_at, note) VALUES (?, ?, ?, ?, ?, ?)",
+          "UPDATE task_approvals SET revoked_at = ?, revoked_by = ?, revoke_note = 'overtaken by a later high risk score' WHERE task_id = ? AND revision = ? AND revoked_at IS NULL",
+          now,
+          BOARD_ACTOR.id,
+          task.id,
+          g.revision,
+        );
+        sql.exec(
+          "INSERT INTO task_approvals (id, task_id, revision, approved_by, approved_at, note, risk_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
           `apr_${crypto.randomUUID()}`,
           task.id,
           g.revision,
           actor.id,
           now,
           input.note ?? null,
+          g.risk?.revision === g.revision ? g.risk.status : null,
         );
         approvalEvent(sql, actor, task, "task.approved", { revision: g.revision, ...(input.note ? { note: input.note } : {}) });
       }

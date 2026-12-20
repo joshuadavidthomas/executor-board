@@ -15,6 +15,8 @@ CREATE TABLE task_approvals (
   approved_by TEXT NOT NULL,           -- a member's actor id (never a profile)
   approved_at INTEGER NOT NULL,
   note TEXT,
+  risk_seen TEXT,                      -- the root's risk label when approved (pending, low, high, failed, skipped), or NULL if unscored;
+                                       -- a high score the approver didn't see cancels the approval where risk is enforced
   revoked_at INTEGER,
   revoked_by TEXT,
   revoke_note TEXT
