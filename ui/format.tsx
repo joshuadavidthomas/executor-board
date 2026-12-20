@@ -51,7 +51,7 @@ export function Avatar({ handle, size = "md" }: { handle: string; size?: "sm" | 
       className={`grid shrink-0 place-items-center font-semibold outline-1 -outline-offset-1 outline-black/5 ${box} ${
         AVATAR_COLORS[hash % AVATAR_COLORS.length]
       } ${profile ? "rounded-md" : "rounded-full"}`}
-      title={profile ? `${profile}, an agent acting for ${person}` : person}
+      title={profile ? `${profile}, a profile of ${person}` : person}
       aria-hidden="true"
     >
       {profile ? <CpuChipIcon className="size-4 fill-current opacity-70" /> : name.slice(0, 1).toUpperCase()}
