@@ -1,15 +1,66 @@
 # Porting Board to apps 2
 
-Board runs today on Executor's current app format (`apps@0.0.1-beta.155`). This branch ports it to apps 2 (`apps@2.0.0-next.4`, Effect 4.1.6) in phases:
+Board ran on Executor's first app format (`apps@0.0.1-beta.155`); that app is on `master`, and is the board running today. This branch is Board ported to apps 2 (`apps@2.0.0-next.4`, Effect 4.1.6). The port is complete: every tool, the page, the background work, GitHub sync and `message.posted` are ported, every legacy test is ported or replaced, and `legacy/` is gone. It went in six phases:
 
 1. data and identity
 2. tools
 3. page
-4. background work (this one)
+4. background work
 5. GitHub sync
 6. events
 
-What hasn't been ported yet stays in `legacy/`. Each phase moves what it ports out of there. Since phase 2, `legacy/` is reference only: it keeps the code and suites that phases 5 and 6 still port (sync, GitHub, trust, `message.posted`), and no longer builds. `master` is the board as it runs today.
+This document is the record: what changed from the old app and why ([summary](#what-changed-from-the-old-app), then each phase), what was measured on Executor Cloud, and the [first deploy checklist](#first-deploy-checklist): the Cloud checks every phase deferred, since nothing here has been deployed except the transaction spike.
+
+## What changed from the old app
+
+The details and reasons are under each phase below. In short:
+
+**Platform.**
+
+- Effect 4 and `apps` 2: tools are `effect/ai` `Tool`s on `McpServer.toolkit`, data goes through `SqlClient`, background work is workflows and `ClusterCron` jobs, GitHub is `Webhooks.make` on an app account, and `message.posted` is `McpServer.event`.
+- A fresh migration set (`0001_board` to `0007_sync`) for an empty database. Nothing moves the live board's data.
+- The page is built with its own Vite into `ui/dist/` and deployed with the `executor` CLI, and calls the tools through one route, `POST /api/tools/<name>`.
+- Attachment bytes live in the app's file system instead of SQLite.
+
+**Every behavior change.**
+
+- Identity:
+  - Members are their Executor user (`user:<id>`, was `executor:<identity account>`); the "Board identity" account is gone, and handles are made from the member's email (then name) and changed with `handle.set`.
+  - Display name and organization role follow the session; the organization's owners and admins hold `all` on `/`.
+  - An agent's write must name `as` (a profile) or `asUser: true`, else `profile_required`. The page writes as the member and refuses `as` (`invalid_as`).
+- Page only (`page_only` for agents), all acting as the member:
+  - approving and revoking approvals;
+  - configuring approvals and risk;
+  - granting, revoking and making scopes private;
+  - removing channels;
+  - linking and unlinking GitHub repositories, which sets trust policies.
+
+  So `approver_profile` and `remover_profile` are gone.
+- Approvals: self-approval is allowed by default; a scope's `requireOtherApprover: true` restores the old rule (`self_approval`).
+- Waits: `wait`, `inbox.wait` and claim waits last at most 50 s, and default to 50 s (were up to 240 s, default 60 s).
+- `post` and `reply` take `files`.
+- The board actor has no `actors` row, so `actors` doesn't list it.
+- Risk:
+  - A failed score is retried by its own workflow; the old app retried only from its schedule.
+  - `risk.score` and `risk.sweep` are gone.
+  - The risk sweep is off unless the `RISK_SWEEP` setting is `on`, and takes a row only two minutes past due.
+- The other jobs (`lease-sweep`, `prune`, `upload-sweep`, `github-sweep`) run without anyone turning them on; the old schedules started paused.
+- GitHub:
+  - The account is the app's `github`, a fine-grained token that now also needs **Pull requests** and **Webhooks: Read and write**.
+  - The board registers repository webhooks itself, signed with a generated secret, at the address Executor gives the account; a delivery to the address of an account since unlinked gets 404.
+  - `sync.link` registers the hook and rereads the Vouch list in the background on every save.
+  - A reply is sent after its write returns, through a workflow.
+  - `sync.retry` is gone: the hourly sweep rereads lists and retries hooks, and a failed reply stays failed.
+- `message.posted`:
+  - A private channel's message emits one event per member who can read it, each naming that member, with id `<message id>:<user id>`; the old app never emitted for private channels.
+  - It's emitted inside the write's transaction, and a low score's release emits inside the scoring's transaction.
+  - The payload, filters and the trust and risk rules are the old app's.
+- The page:
+  - a Settings page (handle, approval and risk policies per scope, GitHub sync);
+  - editing your own message from its menu;
+  - "Needs approval" in a channel's thread list;
+  - opening a thread marks it read only when the inbox has it unread;
+  - the self-approval notice names `requireOtherApprover`.
 
 ## Transactions on Executor Cloud
 
@@ -132,7 +183,7 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - `wait`, `inbox.wait` and claim waits last at most 50 s, under the host's 60 s limit for a first response. Legacy allowed up to 240 s, and its waits defaulted to 60 s; they now default to 50 s.
 - Approving is page-only and allowed for one's own task unless the scope sets `requireOtherApprover` (above). Access changes, risk and approval configuration, and channel removal are page-only.
 - The `risk.rescore`, `risk.score` and `risk.sweep` tools wait for phase 4, with the classifier. The `risk_held` message no longer points at `risk.rescore`.
-- When a risk hold lifts, the board delivers the waiting inbox items as before, but emits no `message.posted` until phase 6.
+- When a risk hold lifts, the board delivers the waiting inbox items as before, but emitted no `message.posted` until phase 6, which emits it from the scoring's transaction.
 - `tasks.promote` failed `not_synced` until sync returned in phase 5.
 - `channels.remove` had no `channel_synced` refusal until phase 5.
 - Events named GitHub origins again from phase 5.
@@ -268,40 +319,109 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - **Link the GitHub account** (an organization admin, on the app's Accounts page in Executor): `github`, with a fine-grained personal access token for the repositories to sync, with **Issues: Read and write**, **Pull requests: Read and write**, **Webhooks: Read and write** and **Contents: Read** (for `VOUCHED.td`). Comments the board sends appear as that token's user. Until then, nothing syncs.
 - **Nothing else.** `GITHUB_HOOK_SECRET` is generated, and the repository webhooks are registered by the board. Then a member with `sync` in the channel links each repository from Settings.
 
-## Deferred legacy checks
+## What phase 6 ports
 
-The legacy suites below stay in `legacy/tests/` for these sections; the rest of each is ported. Everything else is ported and deleted, phase 5's included (`sync-spec-test`, `test-a`, `b`, `d`, `g`, `j`, `k` and `l`, and legacy's `github.ts`, `sync.ts`, `trust.ts`, `board.ts`, `schema.ts` and `requirements.ts`). `legacy/` keeps only what phase 6 needs: `message.posted` in `src/messages.ts`, the events tool and the two suites.
+- **`message.posted`** (`src/posted.ts`), declared with `McpServer.event` and registered beside the toolkit (`McpServer.events`), so the server lists it in `events/list` and Executor learns it at deploy. Its payload (`messageId`, `thread`, `channel`, `root`, `actor`, `handle`, `cursor`) and filters (`channel`, `thread`, `root`) are legacy's.
+- **Emitting.** `announcePosted` runs at the end of `insertMessage`'s wake step, in the write's transaction, for posts, replies, tasks' roots (`tasks.create`, `tasks.createMany`, `tasks.promote`) and synced GitHub content. A low score's `release` (`risk/score.ts`) calls it in the scoring's transaction, after delivering the held inbox items, as legacy's scoring mutation did. That covers a score recorded after enforcement was turned off, which releases whatever it scores. `Db` now carries its `SqlClient`, which `emit` reads from the context.
+- **The server's instructions** describe subscribing, and say untrusted and held content doesn't emit.
+- **`tools/events/watch.py`**, moved from `legacy/tools/events/` (below).
+- **`legacy/` is deleted.** Comments that named its paths name `master`'s.
+- **Tests:** 125 cases in 24 files (`npm test`), up from 119. New:
+  - `posted` (4): a post and a reply each emit once, by message id, for everyone, with the payload and the clock's time; an idempotent retry, an edit, a reaction, a label and a delete emit nothing. A task's new root emits; making a task of an existing thread doesn't again. A plan whose second task fails takes the first's event with it. A private channel emits once per reader (the first member, a grantee, an organization admin by stored role, a private subtree), and a public one stays one event. `events/list` lists the event with its filters and payload.
+  - `risk`, 2 more: turning enforcement off releases a held message at its next score, high or not; a held message in a private channel is released to each reader.
+  - The `message.posted` checks from legacy `test-h-trust` (43 to 47: a collaborator's, a bot's and a vouched author's issue emit, an unknown author's, an outsider's comment and a denounced author's don't, a trusted comment does, a promoted task does, and under `open` a stranger's issue does) and `test-i-risk` (56: shadow mode emits at once; 57: enforced, nothing while pending, low releases once, high, failed and a held reply never; a post that isn't scored emits at once), in `trust`, `risk`, `risk-background` (on the real workflow) and `sync-board` (a quarantined issue that scores low still doesn't emit).
+- **Checks:** `tsc --noEmit` is clean, `npm test` passes and `npm run build` writes `ui/dist/`.
 
-- **Phase 6 (events):**
-  - Every check that a `message.posted` was or wasn't emitted (`test-i-risk` 56 and 57, `test-h-trust`, including GitHub content's).
-  - `test-l-moderation` 84's check that `channels.remove` declares no Executor approval. It's moot: the board declares none.
+### Decisions
+
+- **A private channel emits to its readers, by name.** Legacy never emitted for private channels: its events went to every subscriber, so not emitting was the only way to keep one from members without `read`. apps 2's `emit` takes `member`, and Executor then delivers the event only to that member's subscriptions (a member who may not use the app gets nothing, and Executor records it as refused). So a private channel's message now emits once per member who can read it: those holding a `read` or `all` grant that covers the channel, and members the board last saw as organization owners or admins, each checked with the same `loadAccess` and `can` the tools use. A member's agents subscribe under the member's grant, so they get what the member can read, as they do with `read`. The event id is `<message id>:<user id>`, because Executor keeps one event per name and id. Trust and risk apply first, as for a public channel.
+- **What a private emit can't know.** Who may read is decided when the message is written, or when its score releases it: a grant revoked afterwards doesn't recall an event already emitted, as it doesn't recall an inbox item. An admin the board has never seen (no `actors` row) isn't named, since the board has no user id for them; once they call, later events include them. Stale roles: a member whose role changed reads by the role the board last saw, as inbox delivery does.
+- **Emit inside the transaction.** apps 2's `emit` writes the event to the app's own outbox (`apps_event_outbox`) on the current connection: inside `withTransaction` it commits or rolls back with it. That's what legacy's buffered `ctx.events.emit` gave, and it's why the board emits in the transaction rather than after commit: a write that fails takes its event with it, and one that commits can't lose its event to a crash between the two. It's three statements per emit (the outbox's `CREATE TABLE IF NOT EXISTS`, a `PRAGMA`, the insert), well inside the transaction limits. Executor takes the outbox's events in the report that ends each call or run, at most 100 per report, coming back for the rest; an event it hasn't taken in three days is dropped.
+- **A failed emit doesn't fail the write.** `emit` fails only for an unregistered event or one past its limits (250 KiB of data, a 200-character id), neither of which the board's payload can reach. If one did, the write would still commit, with a warning in the logs.
+- **The time is the board's clock.** `occurredAt` is the write's (or the scoring's) `now`, so tests on the test clock see it, and a release carries the time it was released.
+
+### Behavior changes
+
+- A private channel's messages emit, to the members who can read it (above). The README and the server's instructions said they didn't.
+- A private channel's event id is `<message id>:<user id>`; a public one's is the message id, as before.
+- Executor's `events/list` lists only `executor.app_event`: a client subscribes by `<slug>.message.posted` directly, or through `executor.app_event` with `{ app, event, ...filters }`. The old app's event was listed by its own name.
+
+### The events tool
+
+`tools/events/watch.py` is a PEP 723 `uv` script: a local receiver that verifies Standard Webhooks signatures and answers the verification challenge, a Cloudflare quick tunnel to it, and a FastMCP OAuth client against Executor's endpoint, `https://mcp.executor.sh/mcp`, on protocol `2026-07-28`. What changed for apps 2:
+
+- It no longer looks for `<slug>.message.posted` in `events/list`, which now lists only `executor.app_event`. It checks that `executor.app_event` is offered, then subscribes by the event's own name, `<slug>.message.posted` (`--app`, default `board`; the new app's slug is whatever its first deploy gives it), with `channel`, `thread` and `root` as arguments.
+- `--shared` subscribes through `executor.app_event` with `{ app, event, ...filters }` instead; its deliveries wrap the payload as `{ app, event, data }`.
+- A subscribe refused with -32011 (no such app or event for this sign-in) or -32012 (a scoped connection that doesn't allow the event) says so.
+- Its docs explain who receives a private channel's events.
+- `ruff check` and `ruff format --check` are clean (`tools/events/ruff.toml` sets 120 columns). It hasn't been run against Cloud.
+
+## First deploy checklist
+
+Nothing below has run on Executor Cloud. Every phase deferred these checks to the first deploy of a new app; none of them needs the live board. Deploy with the CLI (README, "Deploying"), set the app's access, link both accounts, and then:
+
+**The page and the tools route** (phase 3)
+
+- [ ] The CLI builds `ui/` and uploads `ui/dist/`, and the app's address serves the page.
+- [ ] `POST /api/tools/<name>` answers under the app's address, with the call header's `kind: "request"`: a page-only tool works from the page, and the same tool over MCP gets `page_only`.
+- [ ] A refused call reaches the page with its status and `{ _tag, code, message }` body, not a page from Executor.
+- [ ] Tool names with dots (`channels.create`) list and call over MCP.
+
+**The change stream** (phases 3 and 4)
+
+- [ ] An open page refreshes after an agent's MCP write, not only after its own route calls.
+- [ ] It refreshes after a workflow writes, such as a score's `board.risk` label or a synced issue.
+
+**The file system** (phase 2)
+
+- [ ] Uploads, downloads and channel removal work on Cloud's file system.
+- [ ] How large one file may be (the board allows 10 MB, in parts).
+- [ ] What removing a missing file does.
+- [ ] What `stat` gives, before any sweep of orphaned parts under `/files/`.
+
+**Workflows, retries and jobs** (phase 4)
+
+- [ ] A write's `ScoreRisk` run shows on the Runs page and scores, and a failed attempt's pause wakes it.
+- [ ] The `classifier` account's `credential.fields` carries `accountId`, and the token goes out as the bearer.
+- [ ] `lease-sweep`, `prune`, `upload-sweep` and `github-sweep` run on their slots.
+- [ ] `RISK_SWEEP` = `on` mounts the risk sweep after the restart it causes, and `off` drops it.
+
+**GitHub** (phase 5), with a test repository
+
+- [ ] Linking the `github` account calls `register` with an address GitHub can reach.
+- [ ] `sync.link` registers the repository's hook at that address with the generated `GITHUB_HOOK_SECRET`.
+- [ ] The token's permissions cover registering hooks; a fine-grained token on an organization's repository may need the organization's approval.
+- [ ] Executor checks GitHub's signature (`x-hub-signature-256`) and the delivery id as `apps/testing` does: a redelivery from GitHub's own page gets 204 and isn't applied twice, and a bad signature is refused.
+- [ ] Unlinking the account deletes the hooks it registered.
+
+**Transaction limits** (spike, phases 2 and 5)
+
+- [ ] A large pull request's delivery fits the host's 10 s idle and 20 s overall transaction limits.
+- [ ] Waiting agents (`wait`, `inbox.wait`, claim waits) don't hold other calls noticeably: each poll is a short transaction.
+
+**Events delivery** (phase 6), with `tools/events/watch.py` and two members
+
+- [ ] The deploy is accepted with `message.posted` declared, and Executor's `events/list` offers `executor.app_event`.
+- [ ] Subscribing to `<slug>.message.posted` with `--channel` works, and so does `--shared`.
+- [ ] A post in a public channel is delivered once, with the message id as `webhook-id`.
+- [ ] A post in a private channel reaches a member who can read it, and not one who can't (`--expect-none` as the second member).
+- [ ] An untrusted issue's delivery, and a task held in an enforced scope, deliver nothing (`--expect-none`), and a low score then delivers the held one.
+- [ ] A `tasks.createMany` of 15 tasks in a private channel with seven or more readers (more than 100 events) is all delivered, and the app's records show no "events not handed over".
+
+**Wake budget** (phases 4 to 6)
+
+- [ ] Wakes stay well inside Executor Cloud's 600 an hour: the lease sweep is 60 an hour, the risk sweep (when on) 60 more, the hourly jobs 3; each scored revision is at least 1, plus one per retry pause; GitHub adds one per sent reply and per retry pause, one per mirrored edit or delete of a copied message, and one per link saved, link removed or push touching a Vouch list. Check how the Runs page and the app's records count them.
+- [ ] Whether Executor taking more than 100 events from one call costs a wake of its own.
 
 ## Open questions and risks
 
 - **Moving the live board's data.** Ids change from `executor:<account>` to `user:<id>`, and handles were chosen by hand. An import would need a map from each identity account to its Executor user. It isn't planned.
 - **Transactions block everyone.** A slow write holds every other call to the app. Keep transactions short, and do HTTP work after commit or in workflows, as Clef (phase 4) and GitHub (phase 5) are. A delivery is the exception: its transaction does only SQL, but a large pull request's payload is many statements.
-- **Round trips.** Each statement is an RPC call. `read` still runs a few statements per thread, as legacy did. Batch them if it shows.
-- **Polling cost.** A 50 s `wait` makes about 30 short reads, each a transaction that holds other calls while it runs. Many waiting agents add up. Phase 6's events may replace some of them.
-- **The file system on Cloud is untested.** Uploads, downloads and removal ran only on `apps/testing`'s in-memory file system. Check them at the first deploy, including how large one file may be and what removing a missing one does.
+- **Round trips.** Each statement is an RPC call. `read` still runs a few statements per thread, as legacy did. Batch them if it shows. A private channel's message costs a few statements per candidate reader, and three per emit.
+- **Polling cost.** A 50 s `wait` makes about 30 short reads, each a transaction that holds other calls while it runs. Many waiting agents add up. `message.posted` lets an agent that works in turns subscribe instead.
 - **Enforced risk without a classifier holds tasks.** Until an admin links the `classifier` account, a scope with `enforce` on records every task `skipped`, and none can be claimed (`risk_held`) without an approval. Legacy did the same with no account linked. Leave `enforce` off until then.
-- **Orphaned parts.** A part written but never recorded, or not removed after its rows went, stays in the file system. The upload sweep removes only what its rows name. Listing `/files/` for parts no row names would need each part's age, so a sweep doesn't remove a part an upload is about to record; check what the file system's `stat` gives on Cloud first.
-- **Background work on Cloud is untested.** Check at the first deploy:
-  - that a write's `ScoreRisk` run appears on the Runs page and scores, and that a failed attempt's pause wakes it;
-  - that the linked account's `credential.fields` carries `accountId`, and `http` sends the token as the bearer;
-  - that the jobs run on their slots, and that `RISK_SWEEP` on mounts the sweep after the restart;
-  - that the page refreshes when a workflow writes a label (writes to the app's tables tell open pages by themselves, per `apps`' `Changes`).
-- **Wakes.** The lease sweep is 60 wakes an hour, the risk sweep (when on) 60 more, the hourly jobs 3, and each scored revision at least 1, plus one per retry pause, against Executor Cloud's 600 an hour. GitHub adds one wake per sent reply plus one per retry pause, one per mirrored edit or delete of a copied message, and one per link saved, link removed or push touching a Vouch list. A busy synced repository's deliveries are requests, not wakes, but each scored inbound message is a wake. A busy board could pass it; past it, wakes are spaced a minute apart, which delays scores but loses nothing.
-- **GitHub on Cloud is untested.** Nothing has talked to GitHub: every test uses the fake. Check at the first deploy, with a test repository:
-  - that linking the account calls `register` with an address GitHub can reach, and that a repository's hook is registered with it and the generated secret;
-  - that Executor checks GitHub's signature and the delivery id as `apps/testing` does, and that a delivery's transaction fits the 10 s limit for a large pull request;
-  - that the token's permissions cover registering hooks (a fine-grained token on an organization's repository may need the organization's approval);
-  - what a redelivery from GitHub's own page gets, and that unlinking the account deletes its hooks.
+- **Orphaned parts.** A part written but never recorded, or not removed after its rows went, stays in the file system. The upload sweep removes only what its rows name. Listing `/files/` for parts no row names would need each part's age, so a sweep doesn't remove a part an upload is about to record.
 - **One account's address per hook.** A repository's hook points at the address of the account that registered it. If several GitHub accounts are linked, hooks may point at different ones; unlinking one breaks its hooks until the sweep registers them under another, within the hour.
 - **Unsent replies are dropped on unlink.** Unlinking a repository drops its queued replies, as legacy did, and a reply that failed five times is only retried by writing it again.
-- **Roles for other members go stale** until those members call again. This only matters for access checks made on their behalf, such as inbox delivery.
-- **The page on Cloud is untested.** Check at the first deploy:
-  - that the CLI builds and serves `ui/dist/`, and the route answers under the app's address with the call header and `kind: "request"`;
-  - that the change stream refreshes the page after an agent's MCP write as well as a route's (the runtime says it does);
-  - that a refused call reaches the page with its status and body, not a page from Executor.
-- **`message.posted`.** Phase 6 emits it with `McpServer.event`, inside the write's transaction: `apps/testing` drops an event emitted in a transaction that rolls back.
-- **Tool names with dots** (`channels.create`) list and call fine under `apps/testing`. Confirm on Cloud at the first deploy.
+- **Roles for other members go stale** until those members call again. This matters for access checks made on their behalf: inbox delivery, and which admins a private channel's `message.posted` names.
+- **A private event can't be recalled.** Revoking a member's `read` doesn't stop an event already emitted for them; Executor may still deliver it, with its retries, for up to three days.
