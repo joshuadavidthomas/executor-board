@@ -113,7 +113,7 @@ export type Delivery = {
   mentioned: string[];
   /**
    * Reaches members' own inboxes but no profile's: GitHub content that wasn't
-   * trusted when it arrived (phase 5), or a message whose wake waits on its
+   * trusted when it arrived, or a message whose wake waits on its
    * risk score where risk is enforced.
    */
   quarantine?: boolean;

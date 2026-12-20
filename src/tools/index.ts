@@ -4,6 +4,7 @@ import { Toolkit } from "effect/ai";
 import { Db } from "../db.ts";
 import { toFailure, type BoardError } from "../errors.ts";
 import { RiskScoring, scoreQueued } from "../risk/scoring.ts";
+import { GitHubSync } from "../sync/workflow.ts";
 import * as Access from "./access.ts";
 import * as Actors from "./actors.ts";
 import * as Approvals from "./approvals.ts";
@@ -17,6 +18,7 @@ import * as InboxChange from "./inbox-change.ts";
 import * as Overview from "./overview.ts";
 import * as Read from "./read.ts";
 import * as Risk from "./risk.ts";
+import * as Sync from "./sync.ts";
 import * as TaskOwner from "./task-owner.ts";
 import * as TaskQueue from "./task-queue.ts";
 import * as Tasks from "./tasks.ts";
@@ -79,27 +81,36 @@ export const BoardTools = Toolkit.make(
   Follows.Follow,
   Follows.Unfollow,
   Follows.List,
+  Sync.List,
+  Sync.Link,
+  Sync.Unlink,
+  Sync.Where,
 );
 
 /**
  * The handlers, with what they need captured when the layer is built: the MCP
  * server is request-scoped, and a handler can require nothing it doesn't
  * declare. A write that may queue risk scoring is `scored`: after its
- * transaction commits, the revisions it queued go to the scorer.
+ * transaction commits, the revisions it queued go to the scorer. A reply's
+ * queued GitHub send starts after its commit too, as does mirroring an edit
+ * or delete of a reply already on GitHub.
  */
 export const BoardToolsLive = BoardTools.toLayer(
   Effect.gen(function* () {
     const db = yield* Db;
     const fs = yield* FileSystem.FileSystem;
     const scorer = yield* RiskScoring;
+    const sync = yield* GitHubSync;
     const run = <A, R>(effect: Effect.Effect<A, BoardError, R>) => toFailure(effect);
     const scored = <A, R>(effect: Effect.Effect<A, BoardError, R>) => run(Effect.tap(effect, () => scoreQueued(db, scorer)));
+    const mirrored = (id: string, change: "edit" | "delete") => <A, R>(effect: Effect.Effect<A, BoardError, R>) =>
+      Effect.tap(effect, () => sync.mirror(db, id, change));
     return {
       post: (input) => scored(Write.post(db, input)),
-      reply: (input) => scored(Write.reply(db, input)),
+      reply: (input) => scored(Effect.tap(Write.reply(db, input), () => sync.send(db))),
       read: (input) => run(Read.read(db, input)),
-      edit: (input) => scored(Change.edit(db, input)),
-      remove: (input) => run(Change.remove(db, input)),
+      edit: (input) => scored(mirrored(input.id, "edit")(Change.edit(db, input))),
+      remove: (input) => run(mirrored(input.id, "delete")(Change.remove(db, input))),
       label: (input) => run(Change.label(db, input)),
       react: (input) => run(Change.react(db, input)),
       events: (input) => run(Events.events(db, input)),
@@ -150,6 +161,10 @@ export const BoardToolsLive = BoardTools.toLayer(
       "inbox.follow": (input) => run(Follows.follow(db, input)),
       "inbox.unfollow": (input) => run(Follows.unfollow(db, input)),
       "inbox.follows": (input) => run(Follows.follows(db, input)),
+      "sync.list": (input) => run(Sync.list(db, sync, input)),
+      "sync.link": (input) => run(Sync.link(db, sync, input)),
+      "sync.unlink": (input) => run(Sync.unlink(db, sync, input)),
+      "sync.where": (input) => run(Sync.where(db, input)),
     };
   }),
 );

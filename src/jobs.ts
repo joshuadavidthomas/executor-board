@@ -8,6 +8,8 @@
  *   upload-sweep  hourly, :30    remove uploads nobody attached within a day
  *   risk-sweep    every minute   score revisions no workflow finished; only
  *                                with the RISK_SWEEP setting on
+ *   github-sweep  hourly, :15    reread Vouch lists, retry repository webhooks
+ *                                and restart replies no workflow sent
  *
  * The risk sweep is off by default, as legacy's schedule started paused.
  * Off, it isn't mounted at all, so it costs the app no wakes (Executor Cloud
@@ -22,6 +24,8 @@ import { Db } from "./db.ts";
 import { prune, sweepLeases, sweepUploads } from "./retention.ts";
 import { sweepRisk } from "./risk/sweep.ts";
 import { currentClassifier } from "./risk/workflow.ts";
+import { sweepGitHub } from "./sync/sweep.ts";
+import { GitHubSync } from "./sync/workflow.ts";
 
 export const settings = Settings.declare({
   RISK_SWEEP: Settings.text("Risk sweep", {
@@ -64,6 +68,14 @@ export const RiskSweep = ClusterCron.make({
   }),
 });
 
+export const GitHubSweep = ClusterCron.make({
+  name: "github-sweep",
+  cron: every("0 15 * * * *"),
+  execute: Effect.gen(function* () {
+    yield* sweepGitHub(yield* Db, yield* GitHubSync);
+  }),
+});
+
 /** Whether a RISK_SWEEP value turns the sweep on. */
 export const sweepOn = (value: string) => value.trim().toLowerCase() === "on";
 
@@ -71,5 +83,6 @@ export const Jobs = Layer.mergeAll(
   LeaseSweep,
   Prune,
   UploadSweep,
+  GitHubSweep,
   Layer.unwrap(Effect.map(Effect.orDie(settings.RISK_SWEEP), (value) => (sweepOn(value) ? RiskSweep : Layer.empty))),
 );

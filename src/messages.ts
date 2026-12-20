@@ -3,10 +3,10 @@
  * event that records them. Everything here runs inside the write's
  * transaction (acting.ts `transactAs`).
  *
- * Files attach after the insert, the risk queue and GitHub trust (phase 5)
- * decide whether the message wakes agents, and inbox delivery runs last.
- * Sync (phase 5) records an inbound message's origin here, and phase 6 emits
- * `message.posted` after the commit.
+ * Files attach after the insert, sync records an inbound message's origin,
+ * then GitHub trust and the risk queue decide whether the message wakes
+ * agents, and inbox delivery runs last. Phase 6 emits `message.posted` after
+ * the commit.
  */
 import { Effect } from "effect";
 import { hiddenChannels, loadAccess, requireAccess, visibleActorClause } from "./access.ts";
@@ -37,6 +37,11 @@ export type PostInput = {
   resolveMentions?: boolean | undefined;
   /** The message is about to become a task's root, so it's scored (risk) like one. */
   task?: boolean | undefined;
+  /**
+   * Sync records where an inbound message came from here, given its new id,
+   * before it's delivered: delivery judges its trust from that record.
+   */
+  recordOrigin?: ((id: string) => Effect.Effect<void>) | undefined;
 };
 
 /** What a post, reply or task's root takes beyond where it goes. */
@@ -105,8 +110,8 @@ const validated = (input: PostInput) =>
 
 /**
  * Decide, once and here, whether the new message wakes agents, and deliver it
- * to the inboxes it reaches. Untrusted GitHub content (phase 5) never reaches
- * a profile's inbox; where risk is enforced, a scorable message waits for its
+ * to the inboxes it reaches. Untrusted GitHub content never reaches a
+ * profile's inbox; where risk is enforced, a scorable message waits for its
  * score to reach them.
  */
 const wake = (db: Db, actor: Actor, input: PostInput, id: string, seq: number, mentioned: string[], now: number) =>
@@ -146,6 +151,7 @@ export const insertMessage = (db: Db, actor: Actor, input: PostInput, now: numbe
       now,
     );
     if (input.files?.length) yield* attachFiles(db, actor, id, input.files);
+    if (input.recordOrigin) yield* input.recordOrigin(id);
     for (const [key, value] of labels) yield* db.run("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, key, value);
     for (const mentioned of mentions.mentioned) {
       yield* db.run("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", id, mentioned);

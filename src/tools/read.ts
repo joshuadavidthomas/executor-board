@@ -4,7 +4,7 @@ import { Tool } from "effect/ai";
 import { ReadAsField, readAs } from "../acting.ts";
 import { can, hiddenChannels, loadAccess, readableClause, requireAccess, type Access } from "../access.ts";
 import type { Db } from "../db.ts";
-import { BoardFailure, pure } from "../errors.ts";
+import { BoardFailure, boardError, pure } from "../errors.ts";
 import { getMessageRow, hydrate, messageRows, type Message } from "../hydrate.ts";
 import { actorsForHandle, type Actor } from "../identity.ts";
 import { decodeCursor, encodeCursor, headSeq } from "../log.ts";
@@ -13,6 +13,7 @@ import * as S from "../shapes.ts";
 import { described } from "../shapes.ts";
 import { ReadResult } from "../shapes/tasks.ts";
 import { taskForThread } from "../tasks/out.ts";
+import { messageForLink } from "../sync/copies.ts";
 import { UNTRUSTED } from "./text.ts";
 
 const opt = Schema.optionalKey;
@@ -21,7 +22,7 @@ export const Read = Tool.make("read", {
   description: `Read a channel or subtree (\`www/\`) as a list of threads, or a whole thread by any message id in it. ${UNTRUSTED}`,
   parameters: Schema.Struct({
     target: opt(
-      described(Schema.String, "A channel such as `dev`, a subtree such as `www/`, a message id (`msg_…`), or omit for every channel"),
+      described(Schema.String, "A channel such as `dev`, a subtree such as `www/`, a message id (`msg_…`), a GitHub link to a synced issue, pull request or comment, or omit for every channel"),
     ),
     label: opt(Schema.Array(described(Schema.String, "`key`, `key=value` or `key=a|b`"))),
     by: opt(described(Schema.String, "Only threads with a message by this handle; `ada/` also matches ada's profiles")),
@@ -110,14 +111,21 @@ const readChannel = (db: Db, actor: Actor, access: Access, input: ReadInput, aft
     return yield* Effect.forEach(roots, (id) => summary(db, actor, byId.get(id)!));
   });
 
+/** The board message a GitHub link names: a thread, or a comment or review in one. */
+const linkedThread = (db: Db, link: string) =>
+  Effect.flatMap(messageForLink(db, link), (id) =>
+    id ? Effect.succeed(id) : Effect.fail(boardError("not_synced", `No board thread is synced with ${link}.`)),
+  );
+
 export const read = (db: Db, input: ReadInput) =>
   readAs(db, input, (actor, now) =>
     Effect.gen(function* () {
       const cursor = encodeCursor(yield* headSeq(db));
       const access = yield* loadAccess(db, actor);
       const after = input.after ? yield* decodeCursor(db, input.after, (c) => can(access, c, "read")) : null;
-      if (input.target?.startsWith("msg_")) {
-        const messages = yield* readThread(db, actor, access, input.target, after);
+      const target = input.target?.startsWith("https://") ? yield* linkedThread(db, input.target) : input.target;
+      if (target?.startsWith("msg_")) {
+        const messages = yield* readThread(db, actor, access, target, after);
         const task = yield* taskForThread(db, messages[0]!.id, actor, access);
         return { kind: "thread", messages, ...(task ? { task } : {}), cursor };
       }

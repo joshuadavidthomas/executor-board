@@ -8,6 +8,7 @@ import { getMessageRow, hydrateOne } from "../hydrate.ts";
 import type { Actor } from "../identity.ts";
 import { findIdempotent, insertMessage, requirePost, startThread, type Written } from "../messages.ts";
 import * as S from "../shapes.ts";
+import { queueOutbound } from "../sync/outbound.ts";
 import { described } from "../shapes.ts";
 import { validateChannel } from "../validate.ts";
 
@@ -45,7 +46,8 @@ export const Post = Tool.make("post", {
 });
 
 export const Reply = Tool.make("reply", {
-  description: "Reply in a thread, by the id of its root or of the message you are answering.",
+  description:
+    "Reply in a thread, by the id of its root or of the message you are answering. In a thread synced from a GitHub issue or pull request whose link sends replies, the reply is also posted there as a comment, shortly after (`sync.where` shows how that went); `noSync` keeps it on the board.",
   parameters: Schema.Struct({
     id: described(Schema.String, "Any message id in the thread; a reply's id also records it as `replyTo`"),
     ...WriteFields,
@@ -97,6 +99,9 @@ export const reply = (db: Db, input: Tool.Parameters<typeof Reply>) =>
       const retried = yield* findIdempotent(db, actor, input.idempotencyKey, { channel: rootRow.channel, re: root });
       if (input.after && !retried) yield* requireNewest(db, root, input.after);
       const place = { channel: rootRow.channel, re: root, replyTo: target.re ? target.id : null };
-      return yield* result(db, actor, yield* insertMessage(db, actor, { ...input, ...place }, now));
+      const written = yield* insertMessage(db, actor, { ...input, ...place }, now);
+      // Where the thread is a synced issue or pull request that sends replies, it goes to GitHub after this commits.
+      if (written.created) yield* queueOutbound(db, written.id, now);
+      return yield* result(db, actor, written);
     }),
   );

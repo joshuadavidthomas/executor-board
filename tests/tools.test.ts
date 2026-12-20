@@ -11,6 +11,7 @@ const TOOLS = [
   "inbox.add", "inbox.follow", "inbox.follows", "inbox.list", "inbox.mark", "inbox.remove",
   "inbox.snooze", "inbox.unfollow", "inbox.unsnooze", "inbox.wait",
   "label", "overview", "post", "react", "read", "remove", "reply", "risk.configure", "risk.rescore", "risk.status",
+  "sync.link", "sync.list", "sync.unlink", "sync.where",
   "tasks.approve", "tasks.assign", "tasks.block", "tasks.cancel", "tasks.claim", "tasks.complete",
   "tasks.create", "tasks.createMany", "tasks.fail", "tasks.list", "tasks.needs", "tasks.promote",
   "tasks.release", "tasks.renew", "tasks.reopen", "tasks.revokeApproval", "tasks.unblock",
@@ -19,13 +20,13 @@ const TOOLS = [
 
 const READ_ONLY = [
   "access.check", "access.list", "actors", "approvals.status", "channels.list", "events", "files.download",
-  "inbox.follows", "inbox.list", "inbox.wait", "overview", "read", "risk.status", "tasks.list", "wait", "whoami",
+  "inbox.follows", "inbox.list", "inbox.wait", "overview", "read", "risk.status", "sync.list", "sync.where", "tasks.list", "wait", "whoami",
 ];
 
 /** Page-only: a person on the board's page does these as themselves, so they take no `as` or `asUser`. */
 const PAGE_ONLY = [
   "access.grant", "access.revoke", "access.setPrivate", "approvals.configure", "channels.remove",
-  "risk.configure", "tasks.approve", "tasks.revokeApproval",
+  "risk.configure", "sync.link", "sync.unlink", "tasks.approve", "tasks.revokeApproval",
 ];
 
 it.effect("lists the tools, marking the ones that only read", () =>

@@ -13,7 +13,7 @@ import { encodeCursor } from "./log.ts";
 import { wakeDeferredSql } from "./risk/queue.ts";
 import { channelSelector, labelFilterSql, parseLabelFilter, type Clause } from "./selectors.ts";
 import type { Event } from "./shapes/events.ts";
-import { trustedSql } from "./trust.ts";
+import { trustedSql, type MessageTrust } from "./trust.ts";
 
 export type EventFilters = {
   all?: boolean | undefined;
@@ -104,10 +104,7 @@ const eventClauses = (db: Db, me: Actor, filters: EventFilters, seen: Visibility
     return clauses;
   });
 
-/**
- * What wakes no profile: untrusted GitHub content (phase 5; the stub trusts
- * everything) and a message whose wake waits on its risk score.
- */
+/** What wakes no profile: untrusted GitHub content, and a message whose wake waits on its risk score. */
 const skipUnwoken = (): Clause[] => [
   { sql: `(e.type NOT IN (${WAKES}) OR e.message_id IS NULL OR ${trustedSql("e.message_id")})`, bindings: [] },
   { sql: `(e.type NOT IN (${WAKES}) OR e.message_id IS NULL OR NOT ${wakeDeferredSql("e.message_id")})`, bindings: [] },
@@ -141,9 +138,16 @@ export const matchingEvents = (
     );
   });
 
-/** Who caused an event. GitHub origins and trust come back with sync (phase 5). */
-const eventProvenance = (r: EventRow, message: Message | undefined): Provenance =>
-  provenanceOf({ id: r.actor, principal: r.principal, profile: r.profile }, message?.revision ?? 0);
+/**
+ * Who caused an event; a GitHub user's change carries where its message came
+ * from, and the message's trust when its author caused it.
+ */
+const eventProvenance = (r: EventRow, message: Message | undefined): Provenance => {
+  const github = message?.provenance.origin === "github" ? message.provenance : undefined;
+  const { trust, trustReason } = github ?? {};
+  const own = trust && trustReason && message?.by.id === r.actor ? ({ trust, trustReason } as MessageTrust) : undefined;
+  return provenanceOf({ id: r.actor, principal: r.principal, profile: r.profile }, message?.revision ?? 0, github, own);
+};
 
 /** Events as `viewer` may read them, each with its message. */
 export const eventsOut = (db: Db, rows: EventRow[], viewer: Viewer): Effect.Effect<Event[]> =>

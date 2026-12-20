@@ -3,8 +3,8 @@
  * own. Only an empty channel goes: every message deleted (tombstones are
  * fine), no channels under it, and no open task in it. Then everything tied
  * to the channel goes with it, in one transaction; its attachments' bytes are
- * removed from the file system after that commits. GitHub sync's tables and
- * its `channel_synced` refusal come back with sync (phase 5).
+ * removed from the file system after that commits. A channel a GitHub
+ * repository syncs into stays until the repository is unlinked.
  */
 import { Effect } from "effect";
 import type { Db } from "./db.ts";
@@ -45,6 +45,14 @@ const requireEmpty = (db: Db, path: string) =>
 /** Fail unless the channel may go: each refusal says what to do first. */
 export const requireRemovable = (db: Db, path: string): Effect.Effect<void, BoardError> =>
   Effect.gen(function* () {
+    yield* refuseIf(
+      db,
+      "channel_synced",
+      (named) => `GitHub syncs into #${path}: ${named}. Unlink it with sync.unlink, or link it to another channel, then remove #${path}.`,
+      "SELECT repo AS name FROM sync_repos WHERE pulls_channel = ? OR issues_channel = ? ORDER BY repo",
+      path,
+      path,
+    );
     yield* refuseIf(
       db,
       "channel_has_children",
@@ -98,7 +106,7 @@ export const purgeChannel = (db: Db, path: string) =>
     // Rows tied to the channel's messages. Deleted messages' attachments too:
     // a tombstone keeps them, but the channel is going.
     yield* run(`DELETE FROM file_parts WHERE file_id IN (SELECT id FROM files WHERE message_id IN ${MESSAGES_IN})`);
-    for (const table of ["files", "labels", "reactions", "mentions", "message_risk"]) {
+    for (const table of ["files", "labels", "reactions", "mentions", "message_risk", "sync_copies", "sync_outbox"]) {
       yield* run(`DELETE FROM ${table} WHERE message_id IN ${MESSAGES_IN}`);
     }
 

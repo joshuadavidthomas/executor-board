@@ -1,8 +1,7 @@
 /**
  * What the board's tools take and return, as Effect Schemas. Imports only
- * `effect`, so the page (a later phase) can share them. Tasks, inbox,
- * events and files have their own modules under shapes/. Later phases add
- * optional fields (`syncError`, `withheld`) without changing these.
+ * `effect`, so the page can share them. Tasks, inbox, events, files and
+ * sync have their own modules under shapes/.
  */
 import { Schema } from "effect";
 
@@ -45,11 +44,18 @@ export const Provenance = Schema.Struct({
   origin: described(Schema.String, "`github` for content that came in through sync; `board` for everything written here"),
   actorId: Schema.String,
   principal: opt(described(Schema.String, "The member who acted; says nothing about whether a person or an agent did")),
-  repository: opt(Schema.String),
-  externalId: opt(Schema.String),
-  url: opt(Schema.String),
-  trust: opt(Schema.String),
-  trustReason: opt(Schema.String),
+  repository: opt(described(Schema.String, "For GitHub content: the repository, `owner/name`")),
+  externalId: opt(described(Schema.String, "For GitHub content: its kind and GitHub id, such as `comment:123`")),
+  url: opt(described(Schema.String, "For GitHub content: the original on GitHub")),
+  trust: opt(
+    described(
+      Schema.String,
+      "For GitHub content: `trusted`, `quarantined` (wakes no agent, can't become a task; see `tasks.promote`) or `denounced` (also withheld from profiles)",
+    ),
+  ),
+  trustReason: opt(
+    described(Schema.String, "Why: `collaborator`, `bot`, `vouched`, `policy-open`, `unknown`, `policy-quarantine` or `denounced`"),
+  ),
   revision: described(Schema.Finite, "The content's revision this describes"),
 });
 export type Provenance = typeof Provenance.Type;
@@ -86,16 +92,23 @@ export const Message = Schema.Struct({
   replyTo: opt(Schema.String),
   by: Author,
   from: opt(Schema.String),
-  text: described(Schema.String, "Markdown; empty only on a message with files or a deleted one"),
+  text: described(Schema.String, "Markdown; empty only on a message with files, a deleted one, or a withheld one"),
   labels: Schema.Record(Schema.String, Schema.String),
   reactions: Schema.Array(Schema.Struct({ emoji: Schema.String, by: Schema.Array(Schema.String) })),
   mentions: Schema.Array(ActorRef),
   blocks: Schema.Array(Schema.Unknown),
   files: Schema.Array(FileRef),
   noSync: opt(Schema.Boolean),
+  syncError: opt(described(Schema.String, "Why this reply never reached GitHub, after the board gave up retrying")),
   revision: Schema.Finite,
   deleted: Schema.Boolean,
   deletedBy: opt(ActorRef),
+  withheld: opt(
+    described(
+      Schema.Boolean,
+      "GitHub content from an author the repository's Vouch list denounces: its text and blocks are withheld from profiles. Read it as yourself (without `as`) to see it.",
+    ),
+  ),
   cursor: Schema.String,
   createdAt: Schema.String,
   editedAt: opt(Schema.String),

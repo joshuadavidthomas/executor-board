@@ -1,8 +1,8 @@
 /**
  * Reading messages: rows into the Message tools return, with labels,
  * reactions, mentions, authors and provenance, in a few statements for any
- * number of rows, with files and risk scores. Later phases add GitHub origins
- * and trust, and sync errors here, each as one more batch query.
+ * number of rows, with files, risk scores, GitHub origins and trust, and
+ * replies GitHub never took (sync/origins.ts).
  */
 import { Clock, Effect } from "effect";
 import type { Db } from "./db.ts";
@@ -12,6 +12,8 @@ import { renderText } from "./mentions.ts";
 import { riskOf, type RiskOut } from "./risk/policy.ts";
 import { labelValueSql } from "./selectors.ts";
 import type * as S from "./shapes.ts";
+import { loadSyncParts, withheldFor, type Origin, type SyncParts } from "./sync/origins.ts";
+import type { MessageTrust } from "./trust.ts";
 
 export type ActorRef = typeof S.ActorRef.Type;
 export type Author = typeof S.Author.Type;
@@ -53,22 +55,31 @@ export const messageRows = (db: Db, where: string, ...bindings: (string | number
 /** The board's own actor id (BOARD_ACTOR in identity.ts). */
 const SYSTEM_ACTOR_ID = "board";
 
-/** Synced GitHub users, `github:<id>` (the sync phase brings them back). */
+/** Synced GitHub users, `github:<id>`. */
 export const isExternalActor = (id: string) => id === "github" || id.startsWith("github:");
 
+/**
+ * Who wrote something and where it came from. GitHub content carries where
+ * on GitHub (`origin`) and its trust; board content has neither.
+ */
 export function provenanceOf(
   actor: { id: string; principal?: string | null; profile?: string | null },
   revision: number,
+  origin?: Partial<Origin>,
+  trust?: MessageTrust,
 ): Provenance {
   const external = isExternalActor(actor.id);
   const actorKind = actor.id === SYSTEM_ACTOR_ID ? "system" : external ? "external" : actor.profile ? "profile" : "principal";
-  return {
-    actorKind,
-    origin: external ? "github" : "board",
-    actorId: actor.id,
-    ...(actor.principal ? { principal: actor.principal } : {}),
-    revision,
-  };
+  const where = external
+    ? {
+        origin: "github",
+        ...(origin?.repository ? { repository: origin.repository } : {}),
+        ...(origin?.externalId ? { externalId: origin.externalId } : {}),
+        ...(origin?.url ? { url: origin.url } : {}),
+        ...(trust ?? {}),
+      }
+    : { origin: "board" };
+  return { actorKind, ...where, actorId: actor.id, ...(actor.principal ? { principal: actor.principal } : {}), revision };
 }
 
 /** Group rows by their message, mapping each to a value, in row order. */
@@ -107,14 +118,15 @@ function groupReactions(rows: { emoji: string; actor: string }[], handle: (id: s
 }
 
 /**
- * Who a read is for, as an actor id. In the trust phase a profile reads
- * denounced GitHub content withheld; a principal reads everything.
+ * Who a read is for, as an actor id. A profile (written with `as`, so an
+ * agent by the board's convention) reads denounced GitHub content withheld;
+ * a principal, or the board itself, reads everything.
  */
 export type Viewer = string;
 
 type FileOut = { id: string; name: string; contentType: string; size: number };
 
-type Parts = {
+type Parts = SyncParts & {
   files: Map<string, FileOut[]>;
   risk: Map<string, RiskOut>;
   labels: Map<string, (readonly [string, string])[]>;
@@ -159,15 +171,19 @@ const loadParts = (db: Db, rows: MessageRow[]): Effect.Effect<Parts> =>
       reactions: byMessage(reactionRows, (r) => r),
       mentions: byMessage(mentionRows, (m) => m.actor),
       ...(yield* loadActors(db, new Set(named))),
+      ...(yield* loadSyncParts(db, ids)),
     };
   });
 
-function messageOut(row: MessageRow, parts: Parts): Message {
+function messageOut(row: MessageRow, parts: Parts, viewer: Viewer): Message {
   const deleted = row.deleted_at !== null;
   const ref = (id: string): ActorRef => parts.actors.get(id) ?? { id, handle: id };
   const handles = new Map([...parts.actors].map(([id, a]) => [id, a.handle]));
   const by = parts.authors.get(row.author) ?? { id: row.author, handle: row.author, principal: row.author };
-  const provenance = provenanceOf(by, row.revision);
+  const trust = parts.trust.get(row.id);
+  const provenance = provenanceOf(by, row.revision, parts.origins.get(row.id), trust);
+  const withheld = withheldFor(viewer, trust);
+  const syncError = parts.syncErrors.get(row.id);
   const risk = parts.risk.get(row.id);
   return {
     id: row.id,
@@ -177,17 +193,19 @@ function messageOut(row: MessageRow, parts: Parts): Message {
     by,
     // Every message that came in through sync is by a GitHub user.
     ...(isExternalActor(row.author) ? { from: "github" } : {}),
-    text: deleted ? "" : renderText(row.text, handles),
+    text: deleted || withheld ? "" : renderText(row.text, handles),
     labels: Object.fromEntries(parts.labels.get(row.id) ?? []),
     reactions: groupReactions(parts.reactions.get(row.id) ?? [], (id) => ref(id).handle),
     mentions: (parts.mentions.get(row.id) ?? []).map(ref),
-    blocks: deleted ? [] : (JSON.parse(row.blocks) as unknown[]),
+    blocks: deleted || withheld ? [] : (JSON.parse(row.blocks) as unknown[]),
     // A file is attached by the message's author, in the same write.
     files: deleted ? [] : (parts.files.get(row.id) ?? []).map((f) => ({ ...f, provenance })),
     ...(row.no_sync ? { noSync: true } : {}),
+    ...(syncError ? { syncError } : {}),
     revision: row.revision,
     deleted,
     ...(deleted && row.deleted_by && row.deleted_by !== row.author ? { deletedBy: ref(row.deleted_by) } : {}),
+    ...(withheld ? { withheld: true } : {}),
     cursor: encodeCursor(row.posted_seq),
     createdAt: new Date(row.created_at).toISOString(),
     ...(row.edited_at ? { editedAt: new Date(row.edited_at).toISOString() } : {}),
@@ -197,10 +215,10 @@ function messageOut(row: MessageRow, parts: Parts): Message {
 }
 
 /** Messages as `viewer` may read them, in row order. */
-export const hydrate = (db: Db, rows: MessageRow[], _viewer: Viewer): Effect.Effect<Message[]> =>
+export const hydrate = (db: Db, rows: MessageRow[], viewer: Viewer): Effect.Effect<Message[]> =>
   rows.length === 0
     ? Effect.succeed([])
-    : Effect.map(loadParts(db, rows), (parts) => rows.map((row) => messageOut(row, parts)));
+    : Effect.map(loadParts(db, rows), (parts) => rows.map((row) => messageOut(row, parts, viewer)));
 
 export const hydrateOne = (db: Db, id: string, viewer: Viewer): Effect.Effect<Message, BoardError> =>
   Effect.flatMap(getMessageRow(db, id), (row) => Effect.map(hydrate(db, [row], viewer), (messages) => messages[0]!));

@@ -125,7 +125,7 @@ const promotedFrom = (db: Db, id: string) =>
     (r) => r?.value,
   );
 
-/** Until sync comes back (phase 5) nothing is synced, so every promote fails `not_synced`. */
+/** A task of the caller's own from a synced thread; board threads fail `not_synced`, denounced ones `denounced`. */
 export const promote = (db: Db, input: Tool.Parameters<typeof Promote>) =>
   makeTask(db, input, (actor, now) =>
     Effect.gen(function* () {
