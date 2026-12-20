@@ -33,7 +33,7 @@ it.effect("a lease runs out on Effect's clock: the task reads ready, and another
   }).pipe(Effect.scoped),
 );
 
-it.effect("the lease sweep records lapsed claims; prune drops old task changes", () =>
+it.effect("the lease sweep job records lapsed claims; prune drops old task changes", () =>
   Effect.gen(function* () {
     const board = yield* makeBoard();
     const { ada } = yield* crew(board, "ada");
@@ -41,8 +41,10 @@ it.effect("the lease sweep records lapsed claims; prune drops old task changes",
     const t = yield* ada("tasks.create", { channel: "work", text: "job" });
     yield* ada("tasks.claim", { id: t.id, lease: 10 });
     expect(yield* sweepLeases(db)).toEqual({ expired: 0 });
+    // The lease-sweep job (jobs.ts) runs each minute, so it records the lapse by itself.
     yield* board.advance("1 minute");
-    expect(yield* sweepLeases(db)).toEqual({ expired: 1 });
+    expect((yield* ada("events", { after: "cur_0", types: ["task.expired"] })).events).toHaveLength(1);
+    expect(yield* sweepLeases(db)).toEqual({ expired: 0 });
     expect((yield* ada("tasks.list", { channel: "work" }))[0].state).toBe("ready");
     // Thirty days on the test clock is slow to step through: age the rows instead.
     const MONTH = 31 * 24 * 60 * 60 * 1000;
