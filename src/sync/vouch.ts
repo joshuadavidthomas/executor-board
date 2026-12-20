@@ -115,10 +115,11 @@ export const refreshVouchList = (db: Db, via: Via, repo: string): Effect.Effect<
 export const dropVouchList = (db: Db, repo: string) =>
   Effect.andThen(db.run("DELETE FROM vouch_lists WHERE repo = ?", repo), db.run("DELETE FROM vouch_entries WHERE repo = ?", repo));
 
-export const REFRESH_EVERY_MS = 60 * 60 * 1000;
+/** A list read longer ago than this is due; a little under an hour, so each hourly sweep rereads it. */
+export const REFRESH_EVERY_MS = 55 * 60 * 1000;
 const REFRESH_PER_SWEEP = 5;
 
-/** Linked repositories whose list wasn't checked in the last hour, oldest first. */
+/** Linked repositories whose list is due, oldest first. */
 export const dueVouchLists = (db: Db, now: number) =>
   Effect.map(
     db.all<{ repo: string }>(

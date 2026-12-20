@@ -14,7 +14,8 @@ import { Effect } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { app } from "../index.ts";
 import { fakeClef } from "./clef.ts";
-import { MIGRATIONS, type Board } from "./harness.ts";
+import { makeDb } from "../src/db.ts";
+import { crew, MIGRATIONS, type Board } from "./harness.ts";
 
 export const HOOK_SECRET = "hook-secret-from-executor";
 export const BOT = { id: 9000, login: "board-bot", html_url: "https://github.com/board-bot" };
@@ -36,6 +37,8 @@ export const fakeGitHub = () => {
     failComments: 0,
     /** Answer every request with 500. */
     down: false,
+    /** Refuse to register webhooks, as for a token without Webhooks access. */
+    failHooks: false,
   };
   let nextId = 4000;
   const route = (method: string, path: string, body: any): Response => {
@@ -49,6 +52,7 @@ export const fakeGitHub = () => {
     if (method === "GET" && rest === "") return json({ full_name: repo });
     const hooks = state.hooks.get(repo) ?? [];
     if (rest === "/hooks" && method === "POST") {
+      if (state.failHooks) return json({ message: "Resource not accessible by personal access token" }, 403);
       if (hooks.some((h) => h.url === body.config.url)) return json({ message: "Validation Failed" }, 422);
       const hook = { id: nextId++, url: body.config.url, secret: body.config.secret, events: body.events };
       state.hooks.set(repo, [...hooks, hook]);
@@ -101,21 +105,25 @@ export const fakeGitHub = () => {
 export type FakeGitHub = ReturnType<typeof fakeGitHub>;
 
 /** The board with GitHub faked. The `github` account is linked unless `linked` is false; the classifier only with `classifier`. */
-export const makeGitHubBoard = (options: { linked?: boolean; classifier?: boolean; settings?: Record<string, string> } = {}) =>
+export const makeGitHubBoard = (
+  options: { linked?: boolean | "listed"; classifier?: boolean; settings?: Record<string, string>; now?: Date } = {},
+) =>
   Effect.gen(function* () {
     const github = fakeGitHub();
     const board = yield* Testing.make(app, {
       migrations: MIGRATIONS,
       print: "errors",
       http: github.http,
+      ...(options.now ? { now: options.now } : {}),
       settings: { GITHUB_HOOK_SECRET: HOOK_SECRET, ...options.settings },
       tokens: {
         "github#gh": "gh-token",
         ...(options.classifier ? { "classifier#cf": { token: "cf-token", fields: { accountId: "acct123", token: "cf-token" } } } : {}),
       },
     });
-    if (options.linked !== false) yield* board.link("github#gh");
-    else yield* board.endLink("github#gh");
+    // `"listed"`: Executor lists the account, but its link hook hasn't run yet.
+    if (options.linked === undefined || options.linked === true) yield* board.link("github#gh");
+    else if (options.linked === false) yield* board.endLink("github#gh");
     return { board, github };
   });
 
@@ -170,3 +178,36 @@ export const gh = {
     ...extra,
   }),
 };
+
+/**
+ * A board with GitHub faked, ada (the admin) and bob, and acme/web linked to
+ * `dev` from ada's page with `link`'s options. `send` delivers an event for
+ * acme/web; `idOf` finds the board message a GitHub link names.
+ */
+export const syncBoard = (link: Record<string, unknown> = {}, options: Parameters<typeof makeGitHubBoard>[0] = {}) =>
+  Effect.gen(function* () {
+    const { board, github } = yield* makeGitHubBoard(options);
+    const c = yield* crew(board, "ada", "bob");
+    yield* c.page.ada("sync.link", { repo: "acme/web", channel: "dev", ...link });
+    yield* board.settle;
+    const db = makeDb(board.sql);
+    const send = (event: string, payload: Record<string, unknown>, opts: { id?: string } = {}) =>
+      deliver(board, github, event, { repository: gh.repository, ...payload }, opts);
+    const idOf = (url: string) =>
+      Effect.map(
+        db.first<{ message_id: string }>(
+          "SELECT message_id FROM sync_copies WHERE url = ? OR (kind IN ('issue', 'pull') AND url = ?)",
+          url,
+          url,
+        ),
+        (r) => r?.message_id,
+      );
+    /** Open issue `number` by `user` with an `author_association`; returns its thread's root id. */
+    const openIssue = (number: number, user: { id: number; login: string; type?: string }, association = "NONE", extra: Record<string, unknown> = {}) =>
+      Effect.gen(function* () {
+        const issue = gh.issue(number, user, { author_association: association, ...extra });
+        yield* send("issues", { action: "opened", issue, sender: user });
+        return { issue, id: (yield* idOf(issue.html_url))! };
+      });
+    return { board, github, db, send, idOf, openIssue, ...c };
+  });

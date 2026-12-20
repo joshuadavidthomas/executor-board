@@ -2,8 +2,8 @@
 // tests drive by hand (tests/scoring.ts), so the order of a write and its
 // score is fixed. From legacy/tests test-i-risk, less the Clef request, the
 // workflow's retries, risk.rescore and the sweep (risk-background.test.ts and
-// jobs.test.ts, on the real workflow), GitHub content (phase 5) and
-// `message.posted` emits (phase 6).
+// jobs.test.ts, on the real workflow), GitHub content (sync-board.test.ts)
+// and `message.posted` emits (phase 6).
 import { expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { makeDb } from "../src/db.ts";

@@ -1,6 +1,6 @@
 // Provenance (legacy test-g-provenance sections 35, 39 and 40, and the actor kinds
 // of 38), the event log, and that a refused write leaves nothing behind. The
-// GitHub sections (36-38) come with sync (phase 5).
+// GitHub sections (36-38) are in sync-inbound.test.ts and sync-outbound.test.ts.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { provenanceOf } from "../src/hydrate.ts";

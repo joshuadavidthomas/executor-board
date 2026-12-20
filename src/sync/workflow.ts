@@ -29,8 +29,8 @@ export const SendReply = Workflow.make("SendReply", {
 });
 
 export const MirrorChange = Workflow.make("MirrorChange", {
-  payload: { id: Schema.String, change: Schema.Literals(["edit", "delete"]), at: Schema.Finite },
-  idempotencyKey: ({ id, change, at }) => `${id}:${change}:${at}`,
+  payload: { id: Schema.String, change: Schema.Literals(["edit", "delete"]), revision: Schema.Finite },
+  idempotencyKey: ({ id, change, revision }) => `${id}:${change}:${revision}`,
 });
 
 export const SyncRepo = Workflow.make("SyncRepo", {
@@ -150,9 +150,9 @@ export const GitHubSyncLive = Layer.effect(GitHubSync)(
       mirror: (db, id, change) =>
         run(
           Effect.gen(function* () {
-            if (!(yield* mirrorTarget(db, id))) return;
-            const at = yield* Clock.currentTimeMillis;
-            yield* started(`mirroring ${id}`)(MirrorChange.execute({ id, change, at }, { discard: true }));
+            const target = yield* mirrorTarget(db, id);
+            if (!target) return;
+            yield* started(`mirroring ${id}`)(MirrorChange.execute({ id, change, revision: target.revision }, { discard: true }));
           }).pipe(Effect.orDie),
         ),
       syncRepo: (repo, key) => run(started(`syncing ${repo}`)(SyncRepo.execute({ repo, key }, { discard: true }))),

@@ -1,7 +1,7 @@
-// Managers delete others' messages. From legacy/tests test-l-moderation, less
-// GitHub content (section 83, phase 5). channels.remove is page-only now, and
-// Executor approval annotations are no longer the board's to declare, so 84
-// checks only that a manager can empty a channel and then remove it.
+// Managers delete others' messages. From legacy/tests test-l-moderation;
+// GitHub content (section 83) is in sync-inbound.test.ts. channels.remove is
+// page-only now, and Executor approval annotations are no longer the board's
+// to declare, so 84 checks only that a manager can empty a channel and then remove it.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";

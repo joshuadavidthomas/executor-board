@@ -1,7 +1,7 @@
 // Private-channel leaks through follows, waits, events, cursors and the
 // inbox. From legacy/tests test-a-leaks sections 1-3, 9 and 10; the rest of
-// it is in access.test.ts and task-permissions.test.ts, and sync (5) comes
-// with phase 5.
+// it is in access.test.ts and task-permissions.test.ts, and sync links (5)
+// in sync-link.test.ts.
 import { expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { makeDb } from "../src/db.ts";

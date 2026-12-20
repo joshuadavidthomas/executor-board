@@ -169,8 +169,8 @@ export const sendAttempt = (db: Db, via: Via, messageId: string): Effect.Effect<
 /** A board reply's own copy on GitHub, where changes to it are still sent. */
 export const mirrorTarget = (db: Db, messageId: string) =>
   Effect.gen(function* () {
-    const copy = yield* db.first<{ repo: string; external_id: number }>(
-      `SELECT c.repo, c.external_id FROM sync_copies c JOIN messages m ON m.id = c.message_id
+    const copy = yield* db.first<{ repo: string; external_id: number; revision: number }>(
+      `SELECT c.repo, c.external_id, m.revision FROM sync_copies c JOIN messages m ON m.id = c.message_id
        WHERE c.message_id = ? AND c.provider = 'github' AND c.kind = 'comment' AND m.author NOT LIKE 'github:%'`,
       messageId,
     );

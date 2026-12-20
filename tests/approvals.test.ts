@@ -2,8 +2,8 @@
 // (a worker), eve (a member). From legacy/tests test-j-approvals, with the
 // rules apps 2 changed: approving, revoking and configuring are page-only,
 // and a member may approve their own task unless the policy sets
-// `requireOtherApprover`. The trust section (untrusted GitHub roots) comes
-// with sync (phase 5).
+// `requireOtherApprover`. The trust section (untrusted GitHub roots) is in
+// sync-board.test.ts.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";

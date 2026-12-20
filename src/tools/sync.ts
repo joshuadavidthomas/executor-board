@@ -181,12 +181,10 @@ export const link = (db: Db, sync: Syncer, input: Tool.Parameters<typeof Link>) 
     const t = yield* pure(() => target(input));
     yield* transactAsPage(db, "link repositories to GitHub", (actor) => requireSync(db, actor, t.repo, t.channels));
     yield* requireVisible(yield* sync.via, t.repo);
-    const saved = yield* transactAsPage(db, "link repositories to GitHub", (actor, now) =>
-      Effect.map(saveLink(db, t, input.sendReplies === true, actor, now), (out) => ({ out, now })),
-    );
-    // The webhook, if it has none, and the Vouch list, in the background.
-    yield* sync.syncRepo(t.repo, `link:${saved.now}`);
-    return saved.out;
+    const out = yield* transactAsPage(db, "link repositories to GitHub", (actor, now) => saveLink(db, t, input.sendReplies === true, actor, now));
+    // The webhook, if it has none, and the Vouch list, in the background. Each save rereads them.
+    yield* sync.syncRepo(t.repo, `link:${crypto.randomUUID()}`);
+    return out;
   });
 
 export const unlink = (db: Db, sync: Syncer, input: Tool.Parameters<typeof Unlink>) =>

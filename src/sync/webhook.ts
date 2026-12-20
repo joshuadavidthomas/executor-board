@@ -3,7 +3,7 @@
  * address, `/webhooks/github/<subscription>`, and calls `register` with it
  * when the account is linked: the board notes it and registers the webhooks
  * of linked repositories that lack one (hooks.ts). Unlinking the account
- * deletes the hooks it registered; deliveries to its address then get 410.
+ * deletes the hooks it registered, and Executor forgets its address.
  *
  * Every repository hook is signed with the app's generated
  * `GITHUB_HOOK_SECRET`, which Executor checks before `handle` runs, and

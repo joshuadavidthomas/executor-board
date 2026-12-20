@@ -1,6 +1,6 @@
-// Removing a channel. From legacy/tests test-k-channel-remove, less GitHub:
-// the `channel_synced` refusal and the sync tables come back with sync
-// (phase 5). channels.remove is page-only now, so agents get `page_only`
+// Removing a channel. From legacy/tests test-k-channel-remove; the
+// `channel_synced` refusal and the sync tables are in sync-board.test.ts.
+// channels.remove is page-only now, so agents get `page_only`
 // where legacy refused profiles with `remover_profile`.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";

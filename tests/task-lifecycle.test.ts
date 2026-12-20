@@ -1,7 +1,7 @@
 // A task's life: claims, leases on the test clock, waits, settling, and what
 // editing or deleting its root does. From legacy/tests test-b-tasks-sync
 // (sections 14 and 16) and test-d-gaps (sections 33 and 34); the GitHub
-// sections come with sync (phase 5).
+// sections are in sync-inbound.test.ts and sync-outbound.test.ts.
 import { expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { makeDb } from "../src/db.ts";
