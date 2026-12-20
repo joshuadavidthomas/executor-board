@@ -1,5 +1,6 @@
 import { ArrowDownTrayIcon, DocumentIcon, XMarkIcon } from "@heroicons/react/16/solid";
-import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { fileUrl } from "./file-transfer.ts";
 import { toast } from "./toasts.ts";
 import type { FileRef } from "./types.ts";
@@ -41,14 +42,8 @@ export function Attachments({ files }: { files: readonly FileRef[] }) {
 }
 
 function ImageFile({ file }: { file: FileRef }) {
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    let live = true;
-    fileUrl(file).then((u) => live && setUrl(u), () => {});
-    return () => {
-      live = false;
-    };
-  }, [file.id]);
+  // fileUrl keeps each file's blob URL, so a refetch after a change costs nothing.
+  const { data: url } = useQuery({ queryKey: ["file-url", file.id], queryFn: () => fileUrl(file), staleTime: Infinity });
   return (
     <a
       href={url}

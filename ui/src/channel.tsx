@@ -1,7 +1,7 @@
 import { ArrowPathIcon, LockClosedIcon } from "@heroicons/react/16/solid";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
-import { live, useLive, write } from "./live.ts";
+import { dropChannelReads, forgetChannels, live, useLive, write } from "./live.ts";
 import { attempt, toast, useAction } from "./toasts.ts";
 import { AccessPanel } from "./access.tsx";
 import { Button } from "./buttons.tsx";
@@ -170,9 +170,10 @@ function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open
       onConfirm={async () => {
         const done = await remove.run(() => write("channels.remove", { channel }));
         if (!done) return;
+        forgetChannels(done.channels);
         onClose();
         toast(done.channels.length > 1 ? `Deleted #${done.path} and ${count(done.channels.length - 1, "channel")} under it.` : `Deleted #${done.path}.`);
-        void router.navigate({ to: "/" });
+        void router.navigate({ to: "/" }).then(() => dropChannelReads(done.channels));
       }}
     >
       {!p ? (
