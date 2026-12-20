@@ -32,6 +32,19 @@ type FileRow = {
   created_at: number;
 };
 
+/**
+ * Where a file is: uploading (parts still coming), complete (every part in,
+ * not attached), or attached to a message. Only a complete file attaches, so
+ * an attached one is complete too. An attached file's message may be deleted
+ * later; the file stays, for fewer readers (see `download`).
+ */
+type FileState = "uploading" | "complete" | "attached";
+
+function fileState(row: Pick<FileRow, "complete" | "message_id">): FileState {
+  if (row.message_id) return "attached";
+  return row.complete === 1 ? "complete" : "uploading";
+}
+
 function getFile(sql: SqlReader, id: string): FileRow {
   const row = sql.exec<FileRow>("SELECT * FROM files WHERE id = ?", id).toArray()[0];
   if (!row) throw new BoardError("file_not_found", `No file ${id}.`);
@@ -67,8 +80,9 @@ export function attachFiles(sql: SqlReader, actor: Actor, messageId: string, ids
   for (const id of new Set(ids)) {
     const row = getFile(sql, id);
     if (row.uploader !== actor.principal) throw new BoardError("file_not_yours", `${id} was uploaded by someone else.`);
-    if (row.complete !== 1) throw new BoardError("file_incomplete", `${id} is still uploading; send its last part with \`done: true\`.`);
-    if (row.message_id !== null) throw new BoardError("file_attached", `${id} is already attached to ${row.message_id}.`);
+    const state = fileState(row);
+    if (state === "uploading") throw new BoardError("file_incomplete", `${id} is still uploading; send its last part with \`done: true\`.`);
+    if (state === "attached") throw new BoardError("file_attached", `${id} is already attached to ${row.message_id}.`);
     sql.exec("UPDATE files SET message_id = ? WHERE id = ?", messageId, id);
   }
 }
@@ -99,7 +113,7 @@ export const upload = mutation(
       if (input.file) {
         row = getFile(sql, input.file);
         if (row.uploader !== actor.principal) throw new BoardError("file_not_yours", `${row.id} was uploaded by someone else.`);
-        if (row.complete === 1) throw new BoardError("file_complete", `${row.id} is complete; start a new upload.`);
+        if (fileState(row) !== "uploading") throw new BoardError("file_complete", `${row.id} is complete; start a new upload.`);
       } else {
         if (!input.name) throw new BoardError("invalid_file", "Give the file a `name` on its first part.");
         const contentType = (input.contentType ?? "application/octet-stream").trim().toLowerCase().slice(0, 100);
@@ -150,8 +164,8 @@ export const download = query(
     const sql = ctx.sql;
     const actor = describeActor(account(ctx), input.as);
     const row = getFile(sql, input.id);
-    if (row.message_id) {
-      const message = getMessageRow(sql, row.message_id);
+    if (fileState(row) === "attached") {
+      const message = getMessageRow(sql, row.message_id!);
       if (message.deleted_at !== null) {
         // A deleted message's files stay for their uploader and for those who read every channel.
         if (row.uploader !== actor.principal && !readsEverything(loadAccess(sql, actor))) {

@@ -61,6 +61,33 @@ function recordChange(sql: SqlReader, actor: string, item: string, change: strin
 }
 
 // ---------------------------------------------------------------------------
+// Item state. From `snoozed_until` and now, an item is awake (never snoozed, or
+// woken by a write), snoozed (hidden until a time), or returned (that time
+// passed; it shows again, as unread, until read or woken). Apart from that it
+// is unread when it has unread messages (counted from `read_upto_seq`) or an
+// unread task (`unread_task`). Each SQL fragment binds now as its one `?`.
+
+type Snooze = "awake" | "snoozed" | "returned";
+type ItemState = { snooze: Snooze; unread: boolean };
+
+/** SQL true when the item's snooze ran out: it returned. */
+const returnedSql = (col = "snoozed_until") => `(${col} IS NOT NULL AND ${col} <= ?)`;
+const RETURNED_SQL = returnedSql();
+/** SQL true when the item is still snoozed, hidden from every list but the snoozed one. */
+const SNOOZED_SQL = "snoozed_until > ?";
+/** SQL true when the item shows in lists: awake, or returned. */
+const SHOWN_SQL = "(snoozed_until IS NULL OR snoozed_until <= ?)";
+/** SQL true when the item has something unread: messages, a task, or a return. */
+const UNREAD_SQL = `(unread_count > 0 OR unread_task IS NOT NULL OR ${RETURNED_SQL})`;
+/** SQL assignment that clears a snooze that returned, as reading the item does. */
+const CLEAR_RETURNED_SQL = `snoozed_until = CASE WHEN ${RETURNED_SQL} THEN NULL ELSE snoozed_until END`;
+
+function itemState(r: { snoozed_until: number | null; unread_count: number; unread_task: string | null }, now: number): ItemState {
+  const snooze: Snooze = r.snoozed_until === null ? "awake" : r.snoozed_until <= now ? "returned" : "snoozed";
+  return { snooze, unread: r.unread_count > 0 || r.unread_task !== null || snooze === "returned" };
+}
+
+// ---------------------------------------------------------------------------
 // Follows
 
 function followRow(sql: SqlReader, actor: string, kind: "channel" | "thread", target: string, how: string) {
@@ -205,8 +232,7 @@ export function deliverMessage(
   followRow(sql, message.author, "thread", message.thread, "posted");
   // Replying reads your item up to your reply, including a snooze that ran out.
   sql.exec(
-    `UPDATE inbox_items SET read_upto_seq = MAX(read_upto_seq, ?), unread_task = NULL,
-       snoozed_until = CASE WHEN snoozed_until <= ? THEN NULL ELSE snoozed_until END
+    `UPDATE inbox_items SET read_upto_seq = MAX(read_upto_seq, ?), unread_task = NULL, ${CLEAR_RETURNED_SQL}
      WHERE actor = ? AND item = ?`,
     message.seq,
     Date.now(),
@@ -259,7 +285,7 @@ function listItems(
     .exec<ListedItem>(
       `WITH items AS (
          SELECT i.*,
-           CASE WHEN i.snoozed_until IS NOT NULL AND i.snoozed_until <= ? THEN MAX(i.sort_at, i.snoozed_until) ELSE i.sort_at END AS eff_sort,
+           CASE WHEN ${returnedSql("i.snoozed_until")} THEN MAX(i.sort_at, i.snoozed_until) ELSE i.sort_at END AS eff_sort,
            (SELECT COUNT(*) FROM (
               SELECT 1 FROM messages m
               -- An added reply, or a thread only added (followed by nothing), counts its own message alone.
@@ -281,12 +307,10 @@ function listItems(
     .toArray();
 }
 
-const UNREAD_SQL = "(unread_count > 0 OR unread_task IS NOT NULL OR (snoozed_until IS NOT NULL AND snoozed_until <= ?))";
-
 /** How many visible inbox items have something unread. */
 export function unreadItems(sql: SqlReader, actor: string): number {
   const now = Date.now();
-  return listItems(sql, actor, ["(snoozed_until IS NULL OR snoozed_until <= ?)", UNREAD_SQL], [now, now], 1000).length;
+  return listItems(sql, actor, [SHOWN_SQL, UNREAD_SQL], [now, now], 1000).length;
 }
 
 function itemsOut(sql: SqlReader, rows: ListedItem[]) {
@@ -296,7 +320,7 @@ function itemsOut(sql: SqlReader, rows: ListedItem[]) {
     hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(ids))).map((m) => [m.id, m]),
   );
   return rows.map((r) => {
-    const returned = r.snoozed_until !== null && r.snoozed_until <= now;
+    const state = itemState(r, now);
     const last = r.last_message ?? (r.item !== r.thread ? r.item : null);
     return {
       item: r.item,
@@ -305,10 +329,10 @@ function itemsOut(sql: SqlReader, rows: ListedItem[]) {
       first: messages.get(r.thread)!,
       ...(last && last !== r.thread && messages.has(last) ? { last: messages.get(last)! } : {}),
       reasons: JSON.parse(r.reasons) as string[],
-      unread: r.unread_count > 0 || r.unread_task !== null || returned,
+      unread: state.unread,
       unreadCount: r.unread_count,
       ...(r.unread_task ? { unreadTask: r.unread_task } : {}),
-      ...(r.snoozed_until !== null && !returned ? { snoozedUntil: new Date(r.snoozed_until).toISOString() } : {}),
+      ...(state.snooze === "snoozed" ? { snoozedUntil: new Date(r.snoozed_until!).toISOString() } : {}),
       updatedAt: new Date(r.eff_sort).toISOString(),
     };
   });
@@ -335,13 +359,8 @@ export const list = query(
     const now = Date.now();
     const where: string[] = [];
     const bindings: (string | number | null)[] = [];
-    if (input.snoozed) {
-      where.push("snoozed_until > ?");
-      bindings.push(now);
-    } else {
-      where.push("(snoozed_until IS NULL OR snoozed_until <= ?)");
-      bindings.push(now);
-    }
+    where.push(input.snoozed ? SNOOZED_SQL : SHOWN_SQL);
+    bindings.push(now);
     if (input.unread) {
       where.push(UNREAD_SQL);
       bindings.push(now);
@@ -424,7 +443,7 @@ export const wait = query(
       const returned = listItems(
         sql,
         me,
-        ["snoozed_until <= ?", "(snoozed_until > ? OR (snoozed_until = ? AND item > ?))"],
+        [RETURNED_SQL, "(snoozed_until > ? OR (snoozed_until = ? AND item > ?))"],
         [now, cursor.snoozeAt, cursor.snoozeAt, cursor.snoozeItem],
         1,
         "snoozed_until, item",
@@ -518,8 +537,7 @@ export const mark = mutation(
                 .one().seq
             : msg.posted_seq;
         sql.exec(
-          `UPDATE inbox_items SET read_upto_seq = ?, unread_task = NULL,
-             snoozed_until = CASE WHEN snoozed_until <= ? THEN NULL ELSE snoozed_until END
+          `UPDATE inbox_items SET read_upto_seq = ?, unread_task = NULL, ${CLEAR_RETURNED_SQL}
            WHERE actor = ? AND item = ?`,
           upto,
           now,

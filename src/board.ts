@@ -1,6 +1,7 @@
 import type { Infer, SqlReader, SqlRow } from "apps";
 import type * as S from "./schema.js";
 import { BoardError } from "./errors.js";
+import { leaseLapsedSql } from "./task-state.js";
 import type { Actor } from "./identity.js";
 
 // ---------------------------------------------------------------------------
@@ -98,7 +99,7 @@ export const NOW_MS_SQL = "CAST((julianday('now') - 2440587.5) * 86400000 AS INT
 /** A label row's value as callers see it, over a `labels` alias. */
 export function labelValueSql(alias: string): string {
   return `(CASE WHEN ${alias}.key = 'board.task' AND ${alias}.value = 'claimed' AND EXISTS (
-    SELECT 1 FROM tasks lt WHERE lt.id = ${alias}.message_id AND lt.state = 'claimed' AND lt.lease_until < ${NOW_MS_SQL})
+    SELECT 1 FROM tasks lt WHERE lt.id = ${alias}.message_id AND ${leaseLapsedSql("lt", NOW_MS_SQL)})
     THEN 'ready' ELSE ${alias}.value END)`;
 }
 
@@ -118,6 +119,27 @@ export function labelFilterSql(raw: string, messageIds: string[]): { sql: string
     bindings: [key, values === null ? "*" : "", JSON.stringify(values ?? [])],
   };
 }
+
+// ---------------------------------------------------------------------------
+// GitHub outbox statuses, shared by sync.ts (which moves them) and hydrate
+// (which reports failures).
+
+/**
+ * A queued reply's place in `sync_outbox.status`:
+ *   pending  due at `next_at`: new, or waiting to retry after a failed attempt
+ *   sending  claimed by a send; `next_at` is when a crashed send's claim lapses
+ *   done     on GitHub: sent, or found already copied
+ *   failed   gave up after its last attempt (sync.ts); `last_error` says why
+ *   dropped  no longer wanted there: deleted, unlinked, or replies no longer sent
+ * pending → sending → done | dropped | pending (retry) | failed. A lapsed
+ * sending is claimed again. Unlinking a repository deletes pending and sending rows.
+ */
+export type OutboxStatus = "pending" | "sending" | "done" | "failed" | "dropped";
+
+/** A status as an SQL literal. */
+export const outboxSql = (status: OutboxStatus) => `'${status}'`;
+/** SQL list of the statuses a send may still claim. */
+export const OUTBOX_DUE_SQL = (["pending", "sending"] as const satisfies readonly OutboxStatus[]).map(outboxSql).join(", ");
 
 // ---------------------------------------------------------------------------
 // Channel selectors: "dev" is one channel, "www/" is www and its subtree.
@@ -385,7 +407,7 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
   );
   const syncErrorRows = select<{ message_id: string; last_error: string | null }>(
     // A later delivery that succeeds clears the error (sync.ts).
-    "SELECT message_id, last_error FROM sync_outbox WHERE status = 'failed' AND last_error IS NOT NULL AND message_id IN (SELECT value FROM json_each(?))",
+    `SELECT message_id, last_error FROM sync_outbox WHERE status = ${outboxSql("failed")} AND last_error IS NOT NULL AND message_id IN (SELECT value FROM json_each(?))`,
   );
 
   const labels = byMessage(labelRows, (l) => [l.key, l.value] as const);

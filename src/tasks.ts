@@ -30,12 +30,24 @@ import { deliverTask } from "./inbox.js";
 import { emitPosted, findIdempotent, insertMessage, startThread } from "./messages.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
+import {
+  claimLost,
+  effectiveState,
+  effectiveStateSql,
+  leaseLapsed,
+  leaseLapsedSql,
+  permits,
+  requireTransition,
+  targetState,
+  TRANSITIONS,
+  type TaskAction,
+  type TaskState,
+} from "./task-state.js";
 
 const LEASE_MAX_SECONDS = 300;
 const MAX_WAIT_SECONDS = 240;
 /** One write creates at most this much: each task, label, file and prerequisite counts one. */
 const MAX_WRITE = 15;
-const FINISHED = new Set(["completed", "failed", "canceled"]);
 
 type TaskRow = {
   id: string;
@@ -56,9 +68,8 @@ type TaskRow = {
 const TASK_COLUMNS =
   "id, channel, owner, assignee, state, holder, claim_id, lease_until, result, reason, block_kind, created_at, updated_at";
 
-// A claimed task whose lease ran out is ready, whether or not the sweep has
-// recorded it yet.
-const EFFECTIVE_STATE = "(CASE WHEN t.state = 'claimed' AND t.lease_until < ? THEN 'ready' ELSE t.state END)";
+/** Over the alias `t`, with now bound as `?`. */
+const EFFECTIVE_STATE = effectiveStateSql("t", "?");
 
 /** Count tasks by effective state; a lapsed claim counts as ready. */
 export function taskCounts(sql: SqlReader, hidden: string[] = []): Record<string, number> {
@@ -73,10 +84,6 @@ export function taskCounts(sql: SqlReader, hidden: string[] = []): Record<string
     .toArray())
     counts[r.state] = (counts[r.state] ?? 0) + r.n;
   return counts;
-}
-
-function effectiveState(task: TaskRow, now: number): string {
-  return task.state === "claimed" && (task.lease_until ?? 0) < now ? "ready" : task.state;
 }
 
 function findTask(sql: SqlReader, id: string): TaskRow | undefined {
@@ -100,16 +107,22 @@ function incompleteNeeds(sql: SqlReader, id: string): number {
     .one().n;
 }
 
-/** Move a task to a new state, keep its board.task label in step, and log the change. */
+/**
+ * Move a task by `action` to the state its transition names, keep its
+ * board.task label in step, and log the change. The only writer of task state;
+ * callers check the action is allowed first (see `requireTransition`).
+ */
 function transition(
   sql: SqlReader,
   task: TaskRow,
-  patch: Partial<TaskRow> & { state: string },
+  action: TaskAction,
+  patch: Partial<Omit<TaskRow, "state">>,
   actor: Actor,
-  type: string,
   payload: Record<string, unknown> = {},
 ): TaskRow {
-  const next: TaskRow = { ...task, ...patch, updated_at: Date.now() };
+  const type = TRANSITIONS[action].event;
+  const state = targetState(action, task.state, () => resumeState(sql, task));
+  const next: TaskRow = { ...task, ...patch, state, updated_at: Date.now() };
   sql.exec(
     `UPDATE tasks SET assignee = ?, state = ?, holder = ?, claim_id = ?, lease_until = ?, result = ?, reason = ?,
        block_kind = ?, updated_at = ? WHERE id = ?`,
@@ -156,13 +169,18 @@ const CLAIM_CLEARED = { holder: null, claim_id: null, lease_until: null } as con
 /** Record lapsed leases as ready again. Returns how many lapsed. */
 function expireLeases(sql: SqlReader, now: number): number {
   const lapsed = sql
-    .exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE state = 'claimed' AND lease_until < ?`, now)
+    .exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE ${leaseLapsedSql("tasks", "?")}`, now)
     .toArray();
-  for (const task of lapsed) {
-    transition(sql, task, { state: "ready", ...CLAIM_CLEARED }, BOARD_ACTOR, "task.expired", { holder: task.holder });
-  }
+  for (const task of lapsed) expire(sql, task);
   return lapsed.length;
 }
+
+/** Record one lapsed claim as ready. */
+const expire = (sql: SqlReader, task: TaskRow) =>
+  transition(sql, task, "expire", CLAIM_CLEARED, BOARD_ACTOR, { holder: task.holder });
+
+/** Back to ready, or waiting while a prerequisite hasn't completed. */
+const resumeState = (sql: SqlReader, task: TaskRow): TaskState => (incompleteNeeds(sql, task.id) > 0 ? "waiting" : "ready");
 
 /** Completing a task readies the tasks that waited only for it. */
 function readyDependents(sql: SqlReader, completedId: string, actor: Actor) {
@@ -175,7 +193,7 @@ function readyDependents(sql: SqlReader, completedId: string, actor: Actor) {
     .toArray();
   for (const task of waiting) {
     if (incompleteNeeds(sql, task.id) === 0) {
-      transition(sql, task, { state: "ready" }, actor, "task.ready", { after: completedId });
+      transition(sql, task, "ready", {}, actor, { after: completedId });
       deliverTask(sql, task, "ready", actor);
     }
   }
@@ -190,18 +208,13 @@ function requireOwner(sql: SqlReader, actor: Actor, task: TaskRow) {
   );
 }
 
-function requireOpen(task: TaskRow) {
-  if (FINISHED.has(task.state)) throw new BoardError("task_finished", `${task.id} is ${task.state}.`);
-}
+type ClaimAction = "renew" | "release" | "complete" | "fail" | "block";
+type OwnerAction = "hold" | "unblock" | "reopen" | "cancel" | "assign" | "needs";
 
-/** A claim that is over can't change the task. */
-function requireClaim(actor: Actor, task: TaskRow, claim: string, now: number) {
-  if (task.state !== "claimed" || task.claim_id !== claim || (task.lease_until ?? 0) < now) {
-    throw new BoardError(
-      "claim_lost",
-      `That claim on ${task.id} is over (its lease ran out, or the task was released, held, canceled or claimed again). Nothing changed.`,
-    );
-  }
+/** A claim that is over can't change the task: `action` takes a live claim, and this one. */
+function requireClaim(action: ClaimAction, actor: Actor, task: TaskRow, claim: string, now: number) {
+  requireTransition(action, task, now);
+  if (task.claim_id !== claim) throw new BoardError(...claimLost(task));
   if (task.holder !== actor.id) {
     throw new BoardError("claim_not_held", `${task.id} is held by ${task.holder}, not ${actor.id}. Use the same \`as\` you claimed with.`);
   }
@@ -288,9 +301,8 @@ function createTaskRow(
     now,
   );
   setNeeds(sql, actor, id, needs);
-  const state = incompleteNeeds(sql, id) > 0 ? "waiting" : "ready";
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, id).one();
-  const created = transition(sql, task, { state }, actor, "task.created", {
+  const created = transition(sql, task, "create", {}, actor, {
     ...(needs.length ? { needs: [...needs] } : {}),
     ...(assignee ? { assignee } : {}),
   });
@@ -317,8 +329,7 @@ function actorRefs(sql: SqlReader, ids: string[]): Map<string, ActorRef> {
 /** A prerequisite's state as `access` may see it; a lapsed claim reads as ready. */
 function needState(n: { state: string | null; lease_until: number | null; channel: string | null }, access: Access, now: number): string {
   if (n.channel !== null && !can(access, n.channel, "read")) return "hidden";
-  if (n.state === "claimed" && (n.lease_until ?? 0) < now) return "ready";
-  return n.state ?? "missing";
+  return effectiveState(n, now) ?? "missing";
 }
 
 function leaseOut(leaseUntil: number, now: number) {
@@ -390,21 +401,15 @@ export function taskForThread(sql: SqlReader, root: string, access: Access) {
  */
 export function onRootDeleted(sql: SqlReader, root: string, actor: Actor) {
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, root).toArray()[0];
-  if (!task || task.state === "completed" || task.state === "canceled") return;
-  transition(sql, task, { state: "canceled", ...CLAIM_CLEARED, reason: "root message deleted" }, actor, "task.canceled");
+  if (!task || !permits("rootDeleted", task, Date.now())) return;
+  transition(sql, task, "rootDeleted", { ...CLAIM_CLEARED, reason: "root message deleted" }, actor);
 }
 
 /** When someone other than the owner edits the root, hold the task so the owner can review it. */
 export function onRootEdited(sql: SqlReader, root: string, actor: Actor) {
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, root).toArray()[0];
-  if (!task || FINISHED.has(task.state) || canModify(actor, task.owner)) return;
-  transition(
-    sql,
-    task,
-    { state: "blocked", ...CLAIM_CLEARED, reason: `root edited by ${actor.handle}`, block_kind: "edited" },
-    actor,
-    "task.blocked",
-  );
+  if (!task || !permits("rootEdited", task, Date.now()) || canModify(actor, task.owner)) return;
+  transition(sql, task, "rootEdited", { ...CLAIM_CLEARED, reason: `root edited by ${actor.handle}`, block_kind: "edited" }, actor);
 }
 
 // ---------------------------------------------------------------------------
@@ -700,13 +705,10 @@ function claimPlaces(sql: SqlReader, actor: Actor, target: string, from: readonl
 
 function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
   const now = Date.now();
-  const lapsed = task.state === "claimed" && (task.lease_until ?? 0) < now;
-  if (lapsed) {
-    task = transition(sql, task, { state: "ready", ...CLAIM_CLEARED }, BOARD_ACTOR, "task.expired", { holder: task.holder });
-  }
+  if (leaseLapsed(task, now)) task = expire(sql, task);
   const claim = `clm_${crypto.randomUUID()}`;
   const leaseUntil = now + lease;
-  const next = transition(sql, task, { state: "claimed", holder: actor.id, claim_id: claim, lease_until: leaseUntil }, actor, "task.claimed", {
+  const next = transition(sql, task, "claim", { holder: actor.id, claim_id: claim, lease_until: leaseUntil }, actor, {
     holder: actor.id,
     leaseUntil: new Date(leaseUntil).toISOString(),
   });
@@ -744,11 +746,7 @@ export const claim = mutation(
         if (task.assignee && task.assignee !== actor.id) {
           throw new BoardError("task_assigned", `${task.id} is kept for ${task.assignee}; only that profile can claim it.`);
         }
-        const state = effectiveState(task, Date.now());
-        if (state !== "ready") {
-          const code = state === "claimed" ? "task_claimed" : state === "waiting" ? "task_waiting" : "task_not_ready";
-          throw new BoardError(code, `${task.id} is ${state}.`);
-        }
+        requireTransition("claim", task, Date.now());
         return claimOne(sql, actor, task, lease);
       });
       return { claimed: true, claim: claimed };
@@ -794,18 +792,32 @@ export const claim = mutation(
   },
 );
 
-/** Run `work` on a task you hold, inside one transaction. */
-function withClaim(ctx: M, input: { id: string; claim: string; as?: string }, work: (sql: SqlReader, actor: Actor, task: TaskRow) => TaskRow) {
+/** One allowed action on a task: `move` makes its transition, with the rest of the row's changes. */
+type Step = {
+  sql: SqlReader;
+  actor: Actor;
+  task: TaskRow;
+  move: (patch: Partial<Omit<TaskRow, "state">>, payload?: Record<string, unknown>) => TaskRow;
+};
+
+/** Run `work` for `action`, already allowed, and return the task as the actor sees it. */
+function step(sql: SqlReader, actor: Actor, task: TaskRow, action: TaskAction, work: (step: Step) => TaskRow) {
+  const next = work({ sql, actor, task, move: (patch, payload) => transition(sql, task, action, patch, actor, payload) });
+  return taskOut(sql, next, loadAccess(sql, actor));
+}
+
+/** Run `work` for `action` on a task you hold, inside one transaction. */
+function withClaim(ctx: M, action: ClaimAction, input: { id: string; claim: string; as?: string }, work: (step: Step) => TaskRow) {
   return transactAs(ctx, input.as, (sql, actor) => {
     const now = Date.now();
     const task = getTask(sql, input.id);
-    requireClaim(actor, task, input.claim, now);
-    return taskOut(sql, work(sql, actor, task), loadAccess(sql, actor));
+    requireClaim(action, actor, task, input.claim, now);
+    return step(sql, actor, task, action, work);
   });
 }
 
-/** Run `work` on a task you own or manage, inside one transaction. */
-function asOwner(ctx: M, input: { id: string; as?: string }, work: (sql: SqlReader, actor: Actor, task: TaskRow) => TaskRow) {
+/** Run `work` for `action` on a task you own or manage, inside one transaction. */
+function asOwner(ctx: M, action: OwnerAction, input: { id: string; as?: string }, work: (step: Step) => TaskRow) {
   return transactAs(ctx, input.as, (sql, actor) => {
     expireLeases(sql, Date.now());
     const task = getTask(sql, input.id);
@@ -814,8 +826,19 @@ function asOwner(ctx: M, input: { id: string; as?: string }, work: (sql: SqlRead
     if (getMessageRow(sql, task.id).deleted_at !== null) {
       throw new BoardError("message_deleted", `${task.id} was deleted, so its task can't change.`);
     }
-    return taskOut(sql, work(sql, actor, task), loadAccess(sql, actor));
+    requireTransition(action, task, Date.now());
+    return step(sql, actor, task, action, work);
   });
+}
+
+/** End the task with a reason, which the change logs too; any claim on it ends. */
+const endWith = ({ move }: Step, reason: string) => move({ ...CLAIM_CLEARED, reason }, { reason });
+
+/** Complete the task with its result; tasks that waited only for it become ready. */
+function completeWith({ sql, actor, move }: Step, result: string | undefined) {
+  const done = move({ ...CLAIM_CLEARED, result: result ?? null }, result ? { result } : {});
+  readyDependents(sql, done.id, actor);
+  return done;
 }
 
 export const renew = mutation(
@@ -825,9 +848,7 @@ export const renew = mutation(
     output: S.Task,
   },
   async (ctx: M, input) =>
-    withClaim(ctx, input, (sql, actor, task) =>
-      transition(sql, task, { state: "claimed", lease_until: Date.now() + leaseMs(input.lease) }, actor, "task.renewed"),
-    ),
+    withClaim(ctx, "renew", input, ({ move }) => move({ lease_until: Date.now() + leaseMs(input.lease) })),
 );
 
 export const release = mutation(
@@ -837,9 +858,7 @@ export const release = mutation(
     output: S.Task,
   },
   async (ctx: M, input) =>
-    withClaim(ctx, input, (sql, actor, task) =>
-      transition(sql, task, { state: "ready", ...CLAIM_CLEARED }, actor, "task.released"),
-    ),
+    withClaim(ctx, "release", input, ({ move }) => move(CLAIM_CLEARED)),
 );
 
 export const complete = mutation(
@@ -848,19 +867,7 @@ export const complete = mutation(
     input: object({ id: TaskId, claim: ClaimToken, result: string().optional(), as: As }),
     output: S.Task,
   },
-  async (ctx: M, input) =>
-    withClaim(ctx, input, (sql, actor, task) => {
-      const done = transition(
-        sql,
-        task,
-        { state: "completed", ...CLAIM_CLEARED, result: input.result ?? null },
-        actor,
-        "task.completed",
-        input.result ? { result: input.result } : {},
-      );
-      readyDependents(sql, done.id, actor);
-      return done;
-    }),
+  async (ctx: M, { result, ...input }) => withClaim(ctx, "complete", input, (step) => completeWith(step, result)),
 );
 
 export const fail = mutation(
@@ -869,12 +876,7 @@ export const fail = mutation(
     input: object({ id: TaskId, claim: ClaimToken, reason: string(), as: As }),
     output: S.Task,
   },
-  async (ctx: M, input) =>
-    withClaim(ctx, input, (sql, actor, task) =>
-      transition(sql, task, { state: "failed", ...CLAIM_CLEARED, reason: input.reason }, actor, "task.failed", {
-        reason: input.reason,
-      }),
-    ),
+  async (ctx: M, { reason, ...input }) => withClaim(ctx, "fail", input, (step) => endWith(step, reason)),
 );
 
 export const block = mutation(
@@ -891,55 +893,34 @@ export const block = mutation(
     output: S.Task,
   },
   async (ctx: M, input) => {
-    const hold = (sql: SqlReader, actor: Actor, task: TaskRow) =>
-      transition(
-        sql,
-        task,
-        { state: "blocked", ...CLAIM_CLEARED, reason: input.reason, block_kind: input.kind ?? null },
-        actor,
-        "task.blocked",
+    // A worker blocks with its claim; an owner holds a task no one claimed.
+    const hold = ({ move }: Step) =>
+      move(
+        { ...CLAIM_CLEARED, reason: input.reason, block_kind: input.kind ?? null },
         { reason: input.reason, ...(input.kind ? { kind: input.kind } : {}) },
       );
-    if (input.claim) return withClaim(ctx, { id: input.id, claim: input.claim, ...(input.as ? { as: input.as } : {}) }, hold);
-    return asOwner(ctx, input, (sql, actor, task) => {
-      const state = effectiveState(task, Date.now());
-      if (state !== "ready" && state !== "waiting") {
-        throw new BoardError("task_not_blockable", `${task.id} is ${state}; only the worker holding it can block it now.`);
-      }
-      return hold(sql, actor, task);
-    });
+    if (input.claim) return withClaim(ctx, "block", { id: input.id, claim: input.claim, ...(input.as ? { as: input.as } : {}) }, hold);
+    return asOwner(ctx, "hold", input, hold);
   },
 );
 
-/** Back to ready, or waiting while a prerequisite hasn't completed. */
-const resumeState = (sql: SqlReader, task: TaskRow) => (incompleteNeeds(sql, task.id) > 0 ? "waiting" : "ready");
+/** A tool that returns a task you own (or one in a channel you manage) to the queue, clearing `cleared`. */
+const resumeTool = (action: "unblock" | "reopen", description: string, cleared: Partial<Omit<TaskRow, "state">>) =>
+  mutation(
+    { description, input: object({ id: TaskId, as: As }), output: S.Task },
+    async (ctx: M, input) => asOwner(ctx, action, input, ({ move }) => move(cleared)),
+  );
 
-export const unblock = mutation(
-  {
-    description: "Lift a hold on a task you own (or one in a channel you manage), returning it to the queue. A reply alone doesn't unblock.",
-    input: object({ id: TaskId, as: As }),
-    output: S.Task,
-  },
-  async (ctx: M, input) =>
-    asOwner(ctx, input, (sql, actor, task) => {
-      if (task.state !== "blocked") throw new BoardError("task_not_blocked", `${task.id} is ${task.state}.`);
-      return transition(sql, task, { state: resumeState(sql, task), reason: null, block_kind: null }, actor, "task.unblocked");
-    }),
+export const unblock = resumeTool(
+  "unblock",
+  "Lift a hold on a task you own (or one in a channel you manage), returning it to the queue. A reply alone doesn't unblock.",
+  { reason: null, block_kind: null },
 );
 
-export const reopen = mutation(
-  {
-    description: "Make a failed or canceled task you own (or one in a channel you manage) ready to claim again.",
-    input: object({ id: TaskId, as: As }),
-    output: S.Task,
-  },
-  async (ctx: M, input) =>
-    asOwner(ctx, input, (sql, actor, task) => {
-      if (task.state !== "failed" && task.state !== "canceled") {
-        throw new BoardError("task_not_reopenable", `${task.id} is ${task.state}; only failed or canceled tasks reopen.`);
-      }
-      return transition(sql, task, { state: resumeState(sql, task), reason: null, result: null }, actor, "task.reopened");
-    }),
+export const reopen = resumeTool(
+  "reopen",
+  "Make a failed or canceled task you own (or one in a channel you manage) ready to claim again.",
+  { reason: null, result: null },
 );
 
 export const cancel = mutation(
@@ -949,12 +930,7 @@ export const cancel = mutation(
     output: S.Task,
   },
   async (ctx: M, input) =>
-    asOwner(ctx, input, (sql, actor, task) => {
-      requireOpen(task);
-      return transition(sql, task, { state: "canceled", ...CLAIM_CLEARED, reason: input.reason }, actor, "task.canceled", {
-        reason: input.reason,
-      });
-    }),
+    asOwner(ctx, "cancel", input, (step) => endWith(step, input.reason)),
 );
 
 export const assign = mutation(
@@ -969,11 +945,10 @@ export const assign = mutation(
     output: S.Task,
   },
   async (ctx: M, input) =>
-    asOwner(ctx, input, (sql, actor, task) => {
-      requireOpen(task);
+    asOwner(ctx, "assign", input, ({ sql, actor, task, move }) => {
       if (!input.pool === !input.to) throw new BoardError("invalid_input", "Give either `to` or `pool: true`.");
       const assignee = input.to ? profileOf(sql, task.owner, input.to) : null;
-      const assigned = transition(sql, task, { state: task.state, assignee }, actor, "task.assigned", { assignee });
+      const assigned = move({ assignee }, { assignee });
       if (assignee) deliverTask(sql, assigned, "assigned", actor);
       return assigned;
     }),
@@ -986,14 +961,9 @@ export const needs = mutation(
     output: S.Task,
   },
   async (ctx: M, input) =>
-    asOwner(ctx, input, (sql, actor, task) => {
-      requireOpen(task);
-      if (effectiveState(task, Date.now()) === "claimed") {
-        throw new BoardError("task_claimed", `${task.id} is held; change its prerequisites once no one holds it.`);
-      }
+    asOwner(ctx, "needs", input, ({ sql, actor, task, move }) => {
       setNeeds(sql, actor, task.id, input.needs);
-      const state = task.state === "blocked" ? "blocked" : resumeState(sql, task);
-      return transition(sql, task, { state }, actor, "task.needs_changed", { needs: [...input.needs] });
+      return move({}, { needs: [...input.needs] });
     }),
 );
 

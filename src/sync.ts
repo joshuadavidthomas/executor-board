@@ -12,7 +12,7 @@ import {
   type WebhookContext,
 } from "apps";
 import { can, loadAccess, requireAccess, type Access } from "./access.js";
-import { appendEvent, getMessageRow, hydrateOne, validateChannel } from "./board.js";
+import { appendEvent, getMessageRow, hydrateOne, OUTBOX_DUE_SQL, outboxSql, validateChannel, type OutboxStatus } from "./board.js";
 import { account, As, transactAs, BOARD_ACTOR, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
 import { githubApi, verifySignature, type GitHubAccount } from "./github.js";
@@ -496,7 +496,7 @@ export function queueOutbound(sql: SqlReader, messageId: string): boolean {
   if (!thread || !repoRow(sql, thread.repo)?.send_replies) return false;
   const now = Date.now();
   sql.exec(
-    "INSERT OR IGNORE INTO sync_outbox (message_id, provider, status, attempts, next_at, created_at) VALUES (?, 'github', 'pending', 0, ?, ?)",
+    `INSERT OR IGNORE INTO sync_outbox (message_id, provider, status, attempts, next_at, created_at) VALUES (?, 'github', ${outboxSql("pending")}, 0, ?, ?)`,
     messageId,
     now,
     now,
@@ -542,8 +542,8 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
   // Claim it: a crashed send's claim lapses after two minutes.
   const claimed =
     ctx.sql.exec(
-      `UPDATE sync_outbox SET status = 'sending', attempts = attempts + 1, next_at = ?
-       WHERE message_id = ? AND status IN ('pending', 'sending') AND next_at <= ?`,
+      `UPDATE sync_outbox SET status = ${outboxSql("sending")}, attempts = attempts + 1, next_at = ?
+       WHERE message_id = ? AND status IN (${OUTBOX_DUE_SQL}) AND next_at <= ?`,
       now + 120_000,
       messageId,
       now,
@@ -562,7 +562,8 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
     ctx.sql.exec("SELECT 1 FROM sync_copies WHERE message_id = ? AND provider = 'github' AND kind = 'comment'", messageId).toArray()
       .length > 0;
   if (copied || row.deleted_at !== null || !thread || !repoRow(ctx.sql, thread.repo)?.send_replies) {
-    ctx.sql.exec("UPDATE sync_outbox SET status = ?, last_error = NULL WHERE message_id = ?", copied ? "done" : "dropped", messageId);
+    const status: OutboxStatus = copied ? "done" : "dropped";
+    ctx.sql.exec("UPDATE sync_outbox SET status = ?, last_error = NULL WHERE message_id = ?", status, messageId);
     return;
   }
   try {
@@ -577,9 +578,9 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
     );
     ctx.sql.transaction((sql) => {
       recordCopy(sql, { messageId, repo: thread.repo, number: thread.number, kind: "comment", externalId: comment.id, url: comment.html_url });
-      sql.exec("UPDATE sync_outbox SET status = 'done', last_error = NULL WHERE message_id = ?", messageId);
+      sql.exec(`UPDATE sync_outbox SET status = ${outboxSql("done")}, last_error = NULL WHERE message_id = ?`, messageId);
       // A delivery that succeeds clears earlier failures on GitHub from view.
-      sql.exec("UPDATE sync_outbox SET last_error = NULL WHERE provider = 'github' AND status = 'failed'");
+      sql.exec(`UPDATE sync_outbox SET last_error = NULL WHERE provider = 'github' AND status = ${outboxSql("failed")}`);
       appendEvent(sql, {
         type: "message.synced",
         actor: BOARD_ACTOR,
@@ -599,7 +600,7 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
       if (!left) return;
       const { attempts } = left;
       if (attempts >= MAX_ATTEMPTS) {
-        sql.exec("UPDATE sync_outbox SET status = 'failed', last_error = ? WHERE message_id = ?", reason, messageId);
+        sql.exec(`UPDATE sync_outbox SET status = ${outboxSql("failed")}, last_error = ? WHERE message_id = ?`, reason, messageId);
         appendEvent(sql, {
           type: "message.sync_failed",
           actor: BOARD_ACTOR,
@@ -611,7 +612,7 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
       } else {
         // 30s, 1m, 2m, 4m between attempts.
         sql.exec(
-          "UPDATE sync_outbox SET status = 'pending', last_error = ?, next_at = ? WHERE message_id = ?",
+          `UPDATE sync_outbox SET status = ${outboxSql("pending")}, last_error = ?, next_at = ? WHERE message_id = ?`,
           reason,
           Date.now() + 30_000 * 2 ** (attempts - 1),
           messageId,
@@ -631,7 +632,7 @@ export const retry = mutation(
   async (ctx: MutationContext<typeof requirements, "app">) => {
     const due = ctx.sql
       .exec<{ message_id: string }>(
-        "SELECT message_id FROM sync_outbox WHERE status IN ('pending', 'sending') AND next_at <= ? ORDER BY next_at LIMIT 20",
+        `SELECT message_id FROM sync_outbox WHERE status IN (${OUTBOX_DUE_SQL}) AND next_at <= ? ORDER BY next_at LIMIT 20`,
         Date.now(),
       )
       .toArray()
@@ -715,7 +716,7 @@ function normalizeRepo(raw: string): string {
 /** Drop the repository's replies still waiting to go to GitHub. */
 function dropQueued(sql: SqlReader, repo: string) {
   sql.exec(
-    `DELETE FROM sync_outbox WHERE status IN ('pending', 'sending') AND message_id IN (
+    `DELETE FROM sync_outbox WHERE status IN (${OUTBOX_DUE_SQL}) AND message_id IN (
        SELECT m.id FROM messages m JOIN sync_copies c ON c.message_id = m.re
        WHERE c.provider = 'github' AND c.repo = ? AND c.kind IN ('issue', 'pull'))`,
     repo,
@@ -841,7 +842,7 @@ export const where = query(
       .exec<{ repo: string; kind: string; url: string | null }>("SELECT repo, kind, url FROM sync_copies WHERE message_id = ?", row.id)
       .toArray()[0];
     const outbox = sql
-      .exec<{ status: string; last_error: string | null }>("SELECT status, last_error FROM sync_outbox WHERE message_id = ?", row.id)
+      .exec<{ status: OutboxStatus; last_error: string | null }>("SELECT status, last_error FROM sync_outbox WHERE message_id = ?", row.id)
       .toArray()[0];
     return {
       threads: threads.map((t) => ({
