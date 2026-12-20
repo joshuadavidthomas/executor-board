@@ -5,6 +5,7 @@ import { expect, it } from "@effect/vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { Effect } from "effect";
 import { applyWrite } from "../ui/src/cache.ts";
+import { syncBoard } from "./github.ts";
 import { crew, makeBoard, type Calls } from "./harness.ts";
 
 const ids = (list: readonly { id: string }[]) => list.map((m) => m.id);
@@ -218,9 +219,54 @@ it.effect("following, a new channel and a new handle show at once", () =>
   }).pipe(Effect.scoped),
 );
 
+it.effect("settings writes replace the panel's read, and privacy moves the sidebar's lock", () =>
+  Effect.gen(function* () {
+    const { ada, keys, fresh, write, client, cached } = yield* setup;
+    const reads = [
+      ["access.list", { scope: "dev" }],
+      ["approvals.status", { scope: "dev" }],
+      ["risk.status", { scope: "dev" }],
+    ] as const;
+    for (const [name, input] of reads) client.setQueryData([name, input], yield* ada(name, input));
+    const same = Effect.gen(function* () {
+      for (const [name, input] of reads) expect(client.getQueryData([name, input])).toEqual(yield* ada(name, input));
+      const locks = (o: any) => o.channels.map((c: any) => [c.path, c.private ?? false]);
+      expect(locks(cached(keys.overview))).toEqual(locks(yield* fresh.overview()));
+    });
+    for (const [name, input] of [
+      ["access.grant", { to: "bob", scope: "dev", can: ["read", "post"] }],
+      ["access.setPrivate", { scope: "dev", private: true }],
+      ["access.revoke", { from: "bob", scope: "dev" }],
+      ["access.setPrivate", { scope: "dev", private: false }],
+      ["approvals.configure", { scope: "dev", require: "all", requireOtherApprover: true }],
+      ["risk.configure", { scope: "dev", threshold: 0.7 }],
+    ] as const) {
+      expect((yield* write(ada, name, input)).applied).toBe(true);
+      yield* same;
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.effect("linking and unlinking a repository replace the sync list", () =>
+  Effect.gen(function* () {
+    const { page } = yield* syncBoard();
+    const client = new QueryClient();
+    client.setQueryData(["sync.list", {}], yield* page.ada("sync.list", {}));
+    for (const [name, input] of [
+      ["sync.link", { repo: "acme/web", channel: "dev", trustPolicy: "open" }],
+      ["sync.unlink", { repo: "acme/web" }],
+    ] as const) {
+      const result = yield* page.ada(name, input);
+      expect(applyWrite(client, name, input as never, result)).toBe(true);
+      expect(client.getQueryData(["sync.list", {}])).toEqual(yield* page.ada("sync.list", {}));
+    }
+  }).pipe(Effect.scoped),
+);
+
 it.effect("a write the cache doesn't know is left to a refetch", () =>
   Effect.gen(function* () {
     const { ada, write } = yield* setup;
-    expect((yield* write(ada, "approvals.configure", { scope: "dev", require: "all" })).applied).toBe(false);
+    yield* ada("channels.create", { path: "empty" });
+    expect((yield* write(ada, "channels.remove", { channel: "empty" })).applied).toBe(false);
   }).pipe(Effect.scoped),
 );

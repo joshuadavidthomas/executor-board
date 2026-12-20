@@ -344,6 +344,40 @@ function addChannel(client: QueryClient, channel: OverviewChannel) {
   );
 }
 
+// Settings ---------------------------------------------------------------------
+
+/**
+ * Settings writes that return just what a read returns: the scope's access
+ * list, approval policy or risk policy, or the whole sync list. Their result
+ * replaces that read; what they change elsewhere (who can see what, which
+ * tasks need approval) comes with the change notice's refetch.
+ */
+const SETTINGS: Partial<Record<ToolName, { read: ToolName; input: (input: Filter) => Filter }>> = {
+  "access.grant": { read: "access.list", input: (i) => ({ scope: i["scope"] }) },
+  "access.revoke": { read: "access.list", input: (i) => ({ scope: i["scope"] }) },
+  "access.setPrivate": { read: "access.list", input: (i) => ({ scope: i["scope"] }) },
+  "approvals.configure": { read: "approvals.status", input: (i) => ({ scope: i["scope"] }) },
+  "risk.configure": { read: "risk.status", input: (i) => ({ scope: i["scope"] }) },
+  "sync.link": { read: "sync.list", input: () => ({}) },
+  "sync.unlink": { read: "sync.list", input: () => ({}) },
+};
+
+/** The sidebar's lock on each channel a privacy change covers, from the private scopes the result lists. */
+function applyPrivacy(client: QueryClient, scope: string, privateScopes: readonly string[]) {
+  client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => {
+    if (!o) return o;
+    const channels = replaceIn(
+      o.channels as readonly (OverviewChannel & { private?: boolean })[],
+      (c) => covers(scope, c.path),
+      (c) => {
+        const { private: _, ...rest } = c;
+        return privateScopes.some((p) => covers(p, c.path)) ? { ...rest, private: true } : rest;
+      },
+    );
+    return channels === o.channels ? o : { ...o, channels };
+  });
+}
+
 // ----------------------------------------------------------------------------
 
 /**
@@ -385,6 +419,15 @@ export function applyWrite<N extends ToolName>(client: QueryClient, name: N, inp
   }
   if (name === "handle.set" && isActor(r)) {
     client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => (o && o.me.id === r.id ? { ...o, me: r } : o));
+    return true;
+  }
+  const setting = SETTINGS[name];
+  if (setting && isObject(r)) {
+    const filter = setting.input(input as Filter);
+    const key = [setting.read, filter];
+    if (client.getQueryData(key) !== undefined) client.setQueryData(key, r);
+    const scope = filter["scope"];
+    if (name === "access.setPrivate" && typeof scope === "string" && Array.isArray(r["private"])) applyPrivacy(client, scope, r["private"] as string[]);
     return true;
   }
   return false;
