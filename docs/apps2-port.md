@@ -2,14 +2,14 @@
 
 Board runs today on Executor's current app format (`apps@0.0.1-beta.155`). This branch ports it to apps 2 (`apps@2.0.0-next.4`, Effect 4.1.6) in phases:
 
-1. data and identity (this one)
-2. tools
+1. data and identity
+2. tools (this one)
 3. page
 4. background work
 5. GitHub sync
 6. events
 
-What hasn't been ported yet stays in `legacy/`, as it runs today. Each phase moves what it ports out of there.
+What hasn't been ported yet stays in `legacy/`. Each phase moves what it ports out of there. Since phase 2, `legacy/` is reference only: it keeps the code and suites that phases 3 to 6 still port (sync, GitHub, trust, the classifier, the risk workflows, `message.posted`, the page), and no longer builds. `master` is the board as it runs today.
 
 ## Transactions on Executor Cloud
 
@@ -58,7 +58,7 @@ Decisions:
 - **One error type, `BoardError`** (`src/errors.ts`), a `Schema.TaggedError` with `code` and `message`. Because it's an Error, pure helpers such as validation still `throw` it, unchanged. Effect code writes `return yield* boardError(code, message)`, or calls a throwing helper through `pure(() => …)` to get a typed failure. At each tool's edge, `toFailure` turns a failed or thrown BoardError into the struct `{ _tag: "BoardError", code, message }`. An Error would reach an agent as its bare message, so the struct is what lets agents branch on `code`. The message no longer starts with the code, because the code is its own field. Phase 3 maps codes to HTTP statuses for the page.
 - **Reads run in a transaction too** (`readAs`). Statements are async now, so a multi-statement read outside a transaction could see another call's write land in the middle. The cost is that a read holds other calls for as long as it runs.
 - **Legacy `board.ts` is split** into `validate.ts`, `selectors.ts`, `log.ts`, `mentions.ts` and `hydrate.ts`. Mention resolution now collects the targets, looks them up, then rewrites the text, because `String.replace` can't wait on SQL.
-- **Hydration loads the parts phase 1 has**: labels, reactions, mentions, actors and provenance. Files, GitHub origin and trust, risk and sync errors return with their phases, one batch query each. `labelValueSql` drops the lapsed-lease case until tasks exist.
+- **Hydration loads** labels, reactions, mentions, actors, provenance, files and risk. GitHub origin and trust and sync errors return with phase 5, one batch query each. `labelValueSql` binds `now` for the lapsed-lease case.
 
 ## Identity
 
@@ -73,7 +73,7 @@ Decisions:
   | agent (`tool`, `mcp`, `internal`, or no header) | that profile | the member | `profile_required`; nothing is written | `as` is optional |
   | the page (`request`) | `invalid_as` | the member | the member | `as` is optional |
 
-  Both fields together fail with `invalid_as`. A bad profile name fails the tool's input schema, so nothing is written. `requirePage(action)` fails with `page_only` unless the call is from the page. Phase 2 and later put approvals, access changes and channel removal behind it. For now access changes are still tools agents can call.
+  Both fields together fail with `invalid_as`. A bad profile name fails the tool's input schema, so nothing is written. `requirePage(action)` fails with `page_only` unless the call is from the page. Phase 2 put approvals, risk configuration, access changes and channel removal behind it (see below).
 
 ## Migrations
 
@@ -85,7 +85,7 @@ There's a fresh `migrations/0001_board.sql`, because the new app's database star
 - 0004's "first member administers" backfill is dropped (there's nothing to backfill).
 - 0008's test-data cleanup is dropped.
 
-Tasks, inbox, files, sync, trust, risk and approvals come with their phases, as `0002_…` and up. Until the port is first deployed, these files can still be squashed or edited.
+Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_approvals`, each folding the legacy migrations for its tables. Sync and trust come with phase 5. Until the port is first deployed, these files can still be squashed or edited.
 
 ## What phase 1 ports
 
@@ -101,19 +101,74 @@ Tasks, inbox, files, sync, trust, risk and approvals come with their phases, as 
   - The event log, rollback of a refused write, and the tool listing.
 - **Checks:** `tsc --noEmit` is clean.
 
+## What phase 2 ports
+
+- **Tools** (54 in all): `edit`, `remove`, `label`, `react`, `events`, `wait`, `overview`; `channels.remove`; `files.upload` and `files.download`; the 17 `tasks.*` tools; `inbox.list`, `inbox.wait`, `inbox.mark`, `inbox.snooze`, `inbox.unsnooze`, `inbox.remove`, `inbox.add`, `inbox.follow`, `inbox.unfollow` and `inbox.follows`; `approvals.status` and `approvals.configure`; `risk.status` and `risk.configure`. 16 are annotated read-only.
+- **Modules:**
+  - `src/tasks/` holds rows, state, creation, plans, claims, steps, hooks, needs and output.
+  - `src/inbox/` holds delivery, item state and listing.
+  - `src/risk/` holds the queue, policy, scoring and status.
+  - `events.ts`, `message-changes.ts` (edit and tombstone), `approval.ts`, `files.ts` with `files-io.ts`, `channel-remove.ts`, `poll.ts` and `retention.ts` sit at the top of `src/`.
+  - The page's shapes are under `src/shapes/`.
+- **Tests:** 76 cases in 15 files (`npm test`), covering:
+  - `task-states`, `task-permissions` (with the `gaps-test` script's checks), `task-lifecycle` and `approvals`.
+  - `risk`, on a fake scorer (`tests/scoring.ts`).
+  - `inbox`, `events`, `leaks`, `files`, `moderation` and `channel-remove`.
+  - The rest of `provenance`.
+
+### Decisions
+
+- **Page-only tools.** `tasks.approve`, `tasks.revokeApproval`, `approvals.configure`, `risk.configure`, `access.grant`, `access.revoke`, `access.setPrivate` and `channels.remove` take neither `as` nor `asUser`. An agent gets `page_only` before anything is read (`transactAsPage` in `acting.ts`). That makes legacy's `approver_profile` and `remover_profile` refusals unreachable, so they're gone.
+- **Self-approval is allowed by default.** A per-scope `requireOtherApprover: true` (on `approvals.configure`, shown by `approvals.status`) restores legacy's rule: no approving as the task's owner, root author, assignee or claim holder. Approvals stay bound to one revision. `risk_seen` stays: a high score the approver didn't see cancels the approval. Revoking stays. `approvals.configure` keeps whichever of `require` and `requireOtherApprover` it isn't given; a new scope starts at `none`.
+- **Executor `approval` annotations aren't a security measure**, so the board declares none. Read-only tools carry `Tool.Readonly`.
+- **No fetch or sleep in a transaction.** `wait`, `inbox.wait` and `tasks.claim` with `wait` poll (`poll.ts`): each look is its own short transaction, with sleeps between that back off from 250 ms to 2 s and hold none. An upload writes its bytes before the transaction that records them. A download checks access in one read, then reads the bytes with no transaction open. `channels.remove` and the upload sweep delete rows in a transaction, then the bytes after it commits. Risk scoring reads in one transaction, asks the classifier with none open, and records in another (`risk/scoring.ts`).
+- **Lease times come from Effect's clock.** Every task query binds `now` (`transactAs` and `readAs` pass it), so `apps/testing`'s clock moves leases and SQLite's own clock is no longer read.
+- **Files: bytes in the app's file system, metadata in SQL.** Each part is a file at `/files/<file id>/<uuid>`; `file_parts` keeps its path instead of its base64. Why not SQL, as legacy did: every statement is an RPC to a Durable Object, and a 10 MB file is about 14 MB of base64 in up to 14 rows of 1 MB each, sent through the transaction that holds every other call. The file system keeps that out of the database, and out of transactions. Access, attaching and the sweep stay in SQL. A part whose record fails is removed again. Removal is best effort, so an orphaned part can be left behind; phase 4's sweep can list `/files/` for those.
+- **The risk seam.** A write queues revisions in its transaction, and after it commits `scoreQueued` hands them to the `RiskScoring` service. Phase 2's default says no classifier is linked, as legacy behaved with no Cloudflare account: shadow scopes record nothing, and enforced scopes record `skipped` and hold their tasks (`risk-pending`). Phase 4 provides the service that starts a workflow per revision running `scoreRevision` with Clef, and the sweeper over `dueRows`.
+- **Retention is domain code.** `prune`, `sweepLeases` and `sweepUploads` (`retention.ts`) each run their own transaction. Phase 4 schedules them.
+
+### Behavior changes
+
+- `wait`, `inbox.wait` and claim waits last at most 50 s, under the host's 60 s limit for a first response. Legacy allowed up to 240 s, and its waits defaulted to 60 s; they now default to 50 s.
+- Approving is page-only and allowed for one's own task unless the scope sets `requireOtherApprover` (above). Access changes, risk and approval configuration, and channel removal are page-only.
+- The `risk.rescore`, `risk.score` and `risk.sweep` tools wait for phase 4, with the classifier. The `risk_held` message no longer points at `risk.rescore`.
+- When a risk hold lifts, the board delivers the waiting inbox items as before, but emits no `message.posted` until phase 6.
+- `tasks.promote` exists but fails `not_synced` until sync returns in phase 5.
+- `channels.remove` has no `channel_synced` refusal and no sync tables to clear until phase 5.
+- Events name GitHub origins only after phase 5; until then every event's provenance is a board actor.
+- The board actor (`board`) has no `actors` row. Legacy inserted one, which listed it in `actors`; events name it by id.
+- `post` and `reply` take `files` again. Phase 1 had dropped the field.
+
 ## Deferred legacy checks
 
-- `test-a-leaks`: 1 (follows and inbox), 2 (`wait` rereads access), 3 (events and `wait`), 5 (sync), 6 (labels on `tasks.create`), 7 (plan keys), 8 (task prerequisites), 9 (inbox), 10 (follow), 12 (claims).
-- `test-f-security`: 1 and 5, and the task halves of 2 to 4.
-- `test-g-provenance`: 35's edit revision (`edit` is phase 2), and 36 to 40 (sync, tasks, files, events, inbox).
-- Every other legacy suite: `b` to `e` and `h` to `l`, plus `gaps` and `sync-spec`.
+The legacy suites below stay in `legacy/tests/` for these sections; the rest of each is ported. `test-c`, `test-e`, `test-f`, `access-test` and `gaps-test` are fully ported and deleted.
+
+- **Phase 4 (the classifier and schedules):**
+  - `test-i-risk`: the Clef request's shape, scoring via the workflow (`R.score`), the sweep's retries (`R.sweep`), `risk.rescore`, and `classifier_not_linked`. The port retries by calling `scoreRevision` directly.
+- **Phase 5 (GitHub sync and trust):**
+  - `test-a-leaks` 5 (sync links).
+  - `test-b-tasks-sync` 13, 15, 17 and 18.
+  - `test-d-gaps` 30's synced `from`, 31 (`syncError`) and 34's GitHub links (`invalid_link`, reading by link).
+  - `test-g-provenance` 36 to 38, and 39's GitHub roots.
+  - `test-h-trust`, all of it.
+  - `test-i-risk`: inbound GitHub issues and comments.
+  - `test-j-approvals` 66 (untrusted roots aren't approvable).
+  - `test-k-channel-remove`: `channel_synced`, the sync tables, and a synced issue's tombstone.
+  - `test-l-moderation` 83 (deleting synced content, and sync not restoring it).
+  - `sync-spec-test`.
+- **Phase 6 (events):**
+  - Every check that a `message.posted` was or wasn't emitted (`test-i-risk` 56 and 57, `test-h-trust`).
+  - `test-l-moderation` 84's check that `channels.remove` declares no Executor approval. It's moot: the board declares none.
 
 ## Open questions and risks
 
 - **Moving the live board's data.** Ids change from `executor:<account>` to `user:<id>`, and handles were chosen by hand. An import would need a map from each identity account to its Executor user. It isn't planned.
-- **Clock in SQL.** `NOW_MS_SQL` (lease expiry) reads SQLite's own clock, which `apps/testing`'s clock doesn't move. The tasks phase should bind `now` instead.
 - **Transactions block everyone.** A slow write holds every other call to the app. Keep transactions short, and do HTTP work (GitHub, Clef) after commit or in workflows (phase 4).
 - **Round trips.** Each statement is an RPC call. `read` still runs a few statements per thread, as legacy did. Batch them if it shows.
+- **Polling cost.** A 50 s `wait` makes about 30 short reads, each a transaction that holds other calls while it runs. Many waiting agents add up. Phase 6's events may replace some of them.
+- **The file system on Cloud is untested.** Uploads, downloads and removal ran only on `apps/testing`'s in-memory file system. Check them at the first deploy, including how large one file may be and what removing a missing one does.
+- **Enforced risk without a classifier holds tasks.** Until phase 4 links Clef, a scope with `enforce` on records every task `skipped`, and none can be claimed (`risk_held`). Legacy did the same with no account linked. Leave `enforce` off until then.
+- **Orphaned parts.** A part written but never recorded, or not removed after its rows went, stays in the file system until a sweep lists `/files/` (phase 4).
 - **Roles for other members go stale** until those members call again. This only matters for access checks made on their behalf, such as inbox delivery.
 - **The page's own calls.** Effect's MCP server refuses an `Origin` it doesn't know, and the app's address isn't known before its first deploy, so `allowedOrigins` (or an `HttpApi`) is phase 3. Phase 3 also decides whether the page may read with `as`.
 - **`message.posted`.** Phase 6 emits it with `McpServer.event`, inside the write's transaction: `apps/testing` drops an event emitted in a transaction that rolls back.
