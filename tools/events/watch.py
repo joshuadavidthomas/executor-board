@@ -2,12 +2,16 @@
 # requires-python = ">=3.12"
 # dependencies = ["fastmcp>=4.2", "py-key-value-aio[disk]"]
 # ///
-"""Subscribe to the board's events through Executor's hosted MCP endpoint and
-print every delivery, to check what wakes agents.
+"""Subscribe to the board's `message.posted` events through Executor's hosted
+MCP endpoint and print every delivery, to check what wakes agents.
 
-Executor delivers app events only by webhook (MCP events extension, SEP-3415,
-protocol 2026-07-28), and only from its hosted endpoint: `executor mcp` has no
-events. So this tool runs all three parts itself:
+The board declares `message.posted` on its MCP server (`McpServer.event`,
+src/posted.ts) and emits it into its own outbox; Executor takes it from there
+and delivers it to subscribers. Executor delivers app events only by webhook
+(MCP events extension, protocol 2026-07-28), and only through its own
+endpoint, `https://mcp.executor.sh/mcp`: the app's address refuses
+`events/subscribe`, because a subscription belongs to the connection's grant,
+and `executor mcp` has no events. So this tool runs all three parts itself:
 
 1. a local receiver that verifies Standard Webhooks signatures and answers the
    server's verification challenge;
@@ -16,11 +20,27 @@ events. So this tool runs all three parts itself:
 3. an MCP client that signs in with OAuth (FastMCP), subscribes, and
    unsubscribes on exit.
 
+There are two ways to subscribe. By default it subscribes to the event by its
+direct name, `<app slug>.message.posted` (`--app` sets the slug), with the
+filters as arguments; deliveries carry the payload in `data`. With `--shared`
+it subscribes to Executor's own `executor.app_event` with
+`{app, event, ...filters}`; deliveries wrap the payload as
+`{app, event, data}`. `events/list` on Executor's endpoint lists only
+`executor.app_event`, so a direct name that isn't visible to the sign-in
+fails at subscribe: -32011 when the app or event isn't found, -32012 when a
+scoped connection doesn't allow the event.
+
+What arrives follows the board's rules: untrusted GitHub content never emits;
+where risk is enforced, a scored message emits only once a low score lands;
+a private channel's message goes only to members who can read it, so a
+sign-in without `read` there gets nothing.
+
 Usage (from the repo root):
 
     uv run tools/events/watch.py --channel smoke-test
     uv run tools/events/watch.py --channel dev --expect 1 --timeout 60
     uv run tools/events/watch.py --channel github/web --expect-none --timeout 30
+    uv run tools/events/watch.py --shared --app board --thread msg_...
 
 Each verified event is printed to stdout as one JSON line; progress goes to
 stderr. `--expect N` exits 0 once N events arrived and 1 on timeout;
@@ -60,6 +80,9 @@ MCP_URL = "https://mcp.executor.sh/mcp"
 PROTOCOL = "2026-07-28"
 APP = "board"
 EVENT = "message.posted"
+SHARED = "executor.app_event"
+# events/subscribe errors Executor answers for an event the sign-in can't have.
+NOT_FOUND, NOT_ALLOWED = -32011, -32012
 
 
 def log(*parts: object) -> None:
@@ -94,8 +117,7 @@ class Receiver:
         mac = hmac.new(self.key, f"{wid}.{ts}.".encode() + body, hashlib.sha256).digest()
         expected = base64.b64encode(mac).decode()
         return any(
-            hmac.compare_digest(sig.split(",", 1)[-1], expected)
-            for sig in headers.get("webhook-signature", "").split()
+            hmac.compare_digest(sig.split(",", 1)[-1], expected) for sig in headers.get("webhook-signature", "").split()
         )
 
     def handler(self):
@@ -172,6 +194,12 @@ META = {
 }
 
 
+class McpError(Exception):
+    def __init__(self, method: str, error: dict) -> None:
+        super().__init__(f"{method} failed: {json.dumps(error)}")
+        self.code = error.get("code")
+
+
 class Mcp:
     """Raw JSON-RPC: neither FastMCP nor the MCP SDK speaks events yet."""
 
@@ -185,7 +213,11 @@ class Mcp:
             MCP_URL,
             json=body,
             # 2026-07-28 requires the method as a header beside the body.
-            headers={"Mcp-Method": method, "MCP-Protocol-Version": PROTOCOL, "Accept": "application/json, text/event-stream"},
+            headers={
+                "Mcp-Method": method,
+                "MCP-Protocol-Version": PROTOCOL,
+                "Accept": "application/json, text/event-stream",
+            },
         )
         text = r.text
         if r.headers.get("content-type", "").startswith("text/event-stream"):
@@ -193,7 +225,7 @@ class Mcp:
             text = data[-1] if data else text
         reply = json.loads(text)
         if "error" in reply:
-            raise SystemExit(f"{method} failed: {json.dumps(reply['error'])}")
+            raise McpError(method, reply["error"])
         return reply["result"]
 
 
@@ -237,8 +269,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--channel", help="Only events in this channel")
     p.add_argument("--thread", help="Only events in this thread (root message id)")
     p.add_argument("--root", choices=["true", "false"], help="Only new threads (true) or only replies (false)")
-    p.add_argument("--app", default=APP, help=f"The app's slug (default {APP})")
+    p.add_argument("--app", default=APP, help=f"The app's slug, as Executor shows it (default {APP})")
     p.add_argument("--event", default=EVENT, help=f"The app's event (default {EVENT})")
+    p.add_argument(
+        "--shared",
+        action="store_true",
+        help=f"Subscribe through {SHARED} with {{app, event, ...filters}} instead of the event's own name",
+    )
     group = p.add_mutually_exclusive_group()
     group.add_argument("--expect", type=int, metavar="N", help="Exit 0 once N events arrived, 1 on timeout")
     group.add_argument("--expect-none", action="store_true", help="Exit 0 if no event arrives before the timeout")
@@ -265,15 +302,28 @@ async def main() -> int:
             mcp = Mcp(client)
             await mcp.call("server/discover", {})
             listed = await mcp.call("events/list", {})
-            name = f"{args.app}.{args.event}"
-            if name not in {e["name"] for e in listed.get("events", [])}:
-                raise SystemExit(f"{name} isn't offered to this sign-in; check the app's access on the approval page")
-            subscription = {"name": name, "arguments": filters}
-            sub = await mcp.call(
-                "events/subscribe",
-                {**subscription, "delivery": {"mode": "webhook", "url": url, "secret": secret}, "ttlMs": 3_600_000},
-            )
-            log(f"READY: subscribed {sub['id']} to {name} {json.dumps(filters)}")
+            if SHARED not in {e["name"] for e in listed.get("events", [])}:
+                raise SystemExit(f"Executor didn't offer {SHARED}; is {MCP_URL} its MCP endpoint?")
+            if args.shared:
+                subscription = {"name": SHARED, "arguments": {"app": args.app, "event": args.event, **filters}}
+            else:
+                subscription = {"name": f"{args.app}.{args.event}", "arguments": filters}
+            try:
+                sub = await mcp.call(
+                    "events/subscribe",
+                    {**subscription, "delivery": {"mode": "webhook", "url": url, "secret": secret}, "ttlMs": 3_600_000},
+                )
+            except McpError as e:
+                if e.code == NOT_FOUND:
+                    raise SystemExit(
+                        f"{e}\nNo app {args.app!r} with an event {args.event!r} is visible to this sign-in; check --app."
+                    )
+                if e.code == NOT_ALLOWED:
+                    raise SystemExit(
+                        f"{e}\nThis connection doesn't allow {args.event}; allow it on the Connections page."
+                    )
+                raise SystemExit(str(e))
+            log(f"READY: subscribed {sub['id']} to {subscription['name']} {json.dumps(subscription['arguments'])}")
             try:
                 return await collect(receiver, args)
             finally:
