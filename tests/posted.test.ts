@@ -4,7 +4,7 @@
 // risk.test.ts and risk-background.test.ts; this file has the rest.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
-import { codeOf, crew, makeBoard, type Board } from "./harness.ts";
+import { codeOf, crew, makeBoard, mcpRequest, type Board } from "./harness.ts";
 
 /** What the board emitted, oldest first. */
 const posted = (board: Board) =>
@@ -118,21 +118,7 @@ it.effect("a private channel's message goes to each member who can read it, by n
 it.effect("the MCP server lists message.posted with its filters and payload", () =>
   Effect.gen(function* () {
     const board = yield* makeBoard();
-    const method = "events/list";
-    const meta = {
-      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-      "io.modelcontextprotocol/clientCapabilities": {},
-      "io.modelcontextprotocol/clientInfo": { name: "board-tests", version: "1" },
-    };
-    const response = yield* board.fetch("/mcp", {
-      as: "ada",
-      init: {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": method },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { _meta: meta } }),
-      },
-    });
-    const { result } = (yield* Effect.promise(() => response.json())) as {
+    const { result } = (yield* mcpRequest(board, "events/list", {}, "ada")) as {
       result: { events: Array<{ name: string; delivery: string[]; inputSchema: { properties: object }; payloadSchema: { required: string[] } }> };
     };
     expect(result.events.map((e) => e.name)).toEqual(["message.posted"]);

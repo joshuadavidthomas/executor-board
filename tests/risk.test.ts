@@ -10,7 +10,7 @@ import { Effect, Fiber } from "effect";
 import { makeDb } from "../src/db.ts";
 import { policyFor } from "../src/risk/policy.ts";
 import { scoreRevision } from "../src/risk/scoring.ts";
-import { codeOf, crew, type Board } from "./harness.ts";
+import { codeOf, crew, postedFor, type Board } from "./harness.ts";
 import { fakeClassify, makeScoredBoard } from "./scoring.ts";
 
 type RiskRow = { status: string; revision: number; attempts: number; last_error: string | null; next_at: number; scores: string | null; max_score: number | null; model: string | null; version: string | null };
@@ -37,8 +37,7 @@ const setup = Effect.gen(function* () {
   const inboxItem = (who: typeof c.ada, id: string, as?: string) =>
     Effect.map(who("inbox.list", { limit: 500, ...(as ? { as } : {}) }), (r) => r.items.find((i: { thread: string }) => i.thread === id));
   /** How many `message.posted` events announced the message. */
-  const emitted = (id: string) =>
-    Effect.map(scored.board.events, (events) => events.filter((e) => e.name === "message.posted" && (e.data as { messageId: string }).messageId === id).length);
+  const emitted = (id: string) => Effect.map(postedFor(scored.board, id), (events) => events.length);
   return { ...scored, ...c, ...probe(scored.board), taskOf, inboxItem, emitted };
 });
 
@@ -250,9 +249,7 @@ it.effect("a held message in a private channel is released to each member who ca
     yield* page.ada("risk.configure", { scope: "vault", enforce: true, scorePrivate: true });
     yield* page.ada("access.grant", { to: "bob", scope: "vault", can: ["read"] });
     const task = yield* ada("tasks.create", { channel: "vault", text: "Renew the certificates" });
-    const announced = Effect.map(board.events, (events) =>
-      events.filter((e) => e.name === "message.posted" && (e.data as { messageId: string }).messageId === task.id).map((e) => [e.id, e.member]),
-    );
+    const announced = Effect.map(postedFor(board, task.id), (events) => events.map((e) => [e.id, e.member]));
     expect(yield* announced).toEqual([]);
     yield* drain;
     expect(yield* announced).toEqual([

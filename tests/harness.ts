@@ -34,24 +34,14 @@ export const call = (board: Board, name: string, args: unknown, as: string) =>
 export const codeOf = (result: unknown): string | undefined =>
   typeof result === "object" && result !== null && (result as Refused)._tag === "BoardError" ? (result as Refused).code : undefined;
 
-const mcpBody = (name: string, args: unknown) =>
-  JSON.stringify({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "tools/call",
-    params: {
-      name,
-      arguments: args,
-      _meta: {
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientCapabilities": {},
-        "io.modelcontextprotocol/clientInfo": { name: "board-tests", version: "1" },
-      },
-    },
-  });
+const META = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientCapabilities": {},
+  "io.modelcontextprotocol/clientInfo": { name: "board-tests", version: "1" },
+};
 
-/** A tool call with the call header the host writes, `kind` and all. */
-export const callWithKind = (board: Board, kind: "request" | "tool" | "mcp", name: string, args: unknown, as: string) =>
+/** One JSON-RPC request to the board's MCP server, as a 2026-07-28 client sends it; the parsed reply. */
+export const mcpRequest = (board: Board, method: string, params: Record<string, unknown>, as: string, headers: Record<string, string> = {}) =>
   Effect.gen(function* () {
     const response = yield* board.fetch("/mcp", {
       as,
@@ -61,14 +51,22 @@ export const callWithKind = (board: Board, kind: "request" | "tool" | "mcp", nam
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
           "mcp-protocol-version": "2026-07-28",
-          "mcp-method": "tools/call",
-          "mcp-name": name,
-          [CALL_HEADER]: JSON.stringify({ invocation: "test", via: kind === "request" ? "request" : "call", reference: null, kind, name }),
+          "mcp-method": method,
+          ...headers,
         },
-        body: mcpBody(name, args),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: META } }),
       },
     });
-    const reply = (yield* Effect.promise(() => response.json())) as {
+    return (yield* Effect.promise(() => response.json())) as { result?: any; error?: { message: string } };
+  });
+
+/** A tool call with the call header the host writes, `kind` and all. */
+export const callWithKind = (board: Board, kind: "request" | "tool" | "mcp", name: string, args: unknown, as: string) =>
+  Effect.gen(function* () {
+    const reply = (yield* mcpRequest(board, "tools/call", { name, arguments: args }, as, {
+      "mcp-name": name,
+      [CALL_HEADER]: JSON.stringify({ invocation: "test", via: kind === "request" ? "request" : "call", reference: null, kind, name }),
+    })) as {
       result?: { isError?: boolean; structuredContent?: unknown; content?: Array<{ type: string; text?: string }> };
       error?: { message: string };
     };
@@ -76,6 +74,12 @@ export const callWithKind = (board: Board, kind: "request" | "tool" | "mcp", nam
     if (!reply.result.isError) return reply.result.structuredContent as any;
     return JSON.parse(reply.result.content?.find((b) => b.type === "text")?.text ?? "null") as Refused;
   });
+
+/** The `message.posted` events the board emitted for a message, oldest first. */
+export const postedFor = (board: Board, messageId: string) =>
+  Effect.map(board.events, (events) =>
+    events.filter((e) => e.name === "message.posted" && (e.data as { messageId?: string }).messageId === messageId),
+  );
 
 /** The page: a person at the app's own address. */
 export const callAsPage = (board: Board, name: string, args: unknown, as: string) => callWithKind(board, "request", name, args, as);

@@ -6,7 +6,7 @@
 import { expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { parseVouched } from "../src/sync/vouch.ts";
-import { codeOf, type Board, type Calls } from "./harness.ts";
+import { codeOf, postedFor, type Board, type Calls } from "./harness.ts";
 import { gh, syncBoard } from "./github.ts";
 
 const VOUCHED = "# maintainers vouch with `vouch @user`\nVee\n-github:dee Spammed every issue\n";
@@ -52,8 +52,7 @@ const setup = Effect.gen(function* () {
     Effect.map(s.ada("inbox.list", { limit: 500, ...(as ? { as } : {}) }), (r) => r.items.find((i: any) => i.thread === id));
   const policy = (trustPolicy: string) => s.page.ada("sync.link", { repo: "acme/web", channel: "dev", trustPolicy });
   /** How many `message.posted` events announced the message. */
-  const emitted = (id: string) =>
-    Effect.map(s.board.events, (events) => events.filter((e) => e.name === "message.posted" && (e.data as { messageId: string }).messageId === id).length);
+  const emitted = (id: string) => Effect.map(postedFor(s.board, id), (events) => events.length);
   return { ...s, linked, authors, provenance, trust, matrix, inboxItem, policy, emitted };
 });
 

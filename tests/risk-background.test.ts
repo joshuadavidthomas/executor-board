@@ -12,7 +12,7 @@ import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";
 import { parseClef } from "../src/risk/clef.ts";
-import { codeOf, crew, type Board } from "./harness.ts";
+import { codeOf, crew, postedFor, type Board } from "./harness.ts";
 import { ACCOUNT_ID, CF_TOKEN, makeClefBoard } from "./clef.ts";
 
 type RiskRow = { status: string; attempts: number; last_error: string | null; next_at: number; scores: string | null; max_score: number | null };
@@ -135,8 +135,7 @@ it.effect("with no classifier linked: nothing is asked, rescore refuses, and enf
 it.effect("enforced, a low score from the workflow releases the held wake and claim; high keeps them; shadow holds nothing", () =>
   Effect.gen(function* () {
     const { board, clef, ada, page, label, taskOf, inboxItem } = yield* setup();
-    const emitted = (id: string) =>
-      Effect.map(board.events, (events) => events.filter((e) => e.name === "message.posted" && (e.data as { messageId: string }).messageId === id).length);
+    const emitted = (id: string) => Effect.map(postedFor(board, id), (events) => events.length);
     yield* page.ada("risk.configure", { scope: "guarded", enforce: true });
     yield* ada("channels.create", { path: "guarded" });
     yield* ada("inbox.follow", { channel: "guarded", as: "agent" });
