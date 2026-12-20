@@ -108,3 +108,13 @@ export const crew = <const N extends string>(board: Board, ...names: N[]) =>
     }
     return { ...(agents as Record<N, Calls>), page: page as Record<N, Calls> };
   });
+
+/** A call through the page's route, `POST /api/tools/<name>`: its status and JSON body. `kind` is what the host wrote, if anything. */
+export const routeCall = (board: Board, name: string, args: unknown, as: string, kind: "request" | "tool" | null = "request") =>
+  Effect.gen(function* () {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (kind) headers[CALL_HEADER] = JSON.stringify({ invocation: "test", via: kind === "request" ? "request" : "call", reference: null, kind, name: "POST /api/tools" });
+    const response = yield* board.fetch(`/api/tools/${name}`, { as, init: { method: "POST", headers, body: typeof args === "string" ? args : JSON.stringify(args) } });
+    const text = yield* Effect.promise(() => response.text());
+    return { status: response.status, body: JSON.parse(text) as any };
+  });
