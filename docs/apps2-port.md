@@ -4,12 +4,12 @@ Board runs today on Executor's current app format (`apps@0.0.1-beta.155`). This 
 
 1. data and identity
 2. tools
-3. page (this one)
-4. background work
+3. page
+4. background work (this one)
 5. GitHub sync
 6. events
 
-What hasn't been ported yet stays in `legacy/`. Each phase moves what it ports out of there. Since phase 2, `legacy/` is reference only: it keeps the code and suites that phases 4 to 6 still port (sync, GitHub, trust, the classifier, the risk workflows, `message.posted`), and no longer builds. `master` is the board as it runs today.
+What hasn't been ported yet stays in `legacy/`. Each phase moves what it ports out of there. Since phase 2, `legacy/` is reference only: it keeps the code and suites that phases 5 and 6 still port (sync, GitHub, trust, `message.posted`), and no longer builds. `master` is the board as it runs today.
 
 ## Transactions on Executor Cloud
 
@@ -123,7 +123,7 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - **Executor `approval` annotations aren't a security measure**, so the board declares none. Read-only tools carry `Tool.Readonly`.
 - **No fetch or sleep in a transaction.** `wait`, `inbox.wait` and `tasks.claim` with `wait` poll (`poll.ts`): each look is its own short transaction, with sleeps between that back off from 250 ms to 2 s and hold none. An upload writes its bytes before the transaction that records them. A download checks access in one read, then reads the bytes with no transaction open. `channels.remove` and the upload sweep delete rows in a transaction, then the bytes after it commits. Risk scoring reads in one transaction, asks the classifier with none open, and records in another (`risk/scoring.ts`).
 - **Lease times come from Effect's clock.** Every task query binds `now` (`transactAs` and `readAs` pass it), so `apps/testing`'s clock moves leases and SQLite's own clock is no longer read.
-- **Files: bytes in the app's file system, metadata in SQL.** Each part is a file at `/files/<file id>/<uuid>`; `file_parts` keeps its path instead of its base64. Why not SQL, as legacy did: every statement is an RPC to a Durable Object, and a 10 MB file is about 14 MB of base64 in up to 14 rows of 1 MB each, sent through the transaction that holds every other call. The file system keeps that out of the database, and out of transactions. Access, attaching and the sweep stay in SQL. A part whose record fails is removed again. Removal is best effort, so an orphaned part can be left behind; phase 4's sweep can list `/files/` for those.
+- **Files: bytes in the app's file system, metadata in SQL.** Each part is a file at `/files/<file id>/<uuid>`; `file_parts` keeps its path instead of its base64. Why not SQL, as legacy did: every statement is an RPC to a Durable Object, and a 10 MB file is about 14 MB of base64 in up to 14 rows of 1 MB each, sent through the transaction that holds every other call. The file system keeps that out of the database, and out of transactions. Access, attaching and the sweep stay in SQL. A part whose record fails is removed again. Removal is best effort, so an orphaned part can be left behind; phase 4's sweep could list `/files/` for those, but doesn't yet (see Open questions).
 - **The risk seam.** A write queues revisions in its transaction, and after it commits `scoreQueued` hands them to the `RiskScoring` service. Phase 2's default says no classifier is linked, as legacy behaved with no Cloudflare account: shadow scopes record nothing, and enforced scopes record `skipped` and hold their tasks (`risk-pending`). Phase 4 provides the service that starts a workflow per revision running `scoreRevision` with Clef, and the sweeper over `dueRows`.
 - **Retention is domain code.** `prune`, `sweepLeases` and `sweepUploads` (`retention.ts`) each run their own transaction. Phase 4 schedules them.
 
@@ -172,19 +172,61 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - The task panel's self-approval notice names the scope's `requireOtherApprover` instead of a fixed rule.
 - Sync status, repository links and GitHub trust screens are gone until phase 5.
 
+## What phase 4 ports
+
+- **The classifier** (`src/risk/account.ts`, `clef.ts`): Clef on Workers AI, through an `app` account named `classifier`. The request, its four fixed `noul` questions and the parsing of the answer, bare or in Cloudflare's envelope, are legacy's.
+- **Scoring in the background** (`src/risk/workflow.ts`): a `ScoreRisk` workflow per queued revision, started after the write that queued it.
+- **`risk.rescore`** (`src/tools/risk.ts`): score a message's current revision again. It takes `manage` in its channel, and fails `classifier_not_linked`, `message_deleted` or `not_scorable`.
+- **Scheduled jobs** (`src/jobs.ts`), with `ClusterCron`:
+
+  | Job | When | What |
+  | --- | --- | --- |
+  | `lease-sweep` | every minute, at :00 | `sweepLeases`: records lapsed claims (`task.expired`) |
+  | `prune` | hourly, at :00 | `prune`: task and inbox changes past 30 days |
+  | `upload-sweep` | hourly, at :30 | `sweepUploads`: uploads nobody attached within a day |
+  | `risk-sweep` | every minute, at :30, only with `RISK_SWEEP` on | `sweepRisk`: revisions no workflow finished |
+
+  The intervals are legacy's. Legacy had no fixed minute; the hourly jobs are half an hour apart so they don't share a wake.
+- **Tests:** 91 cases in 18 files (`npm test`), up from 80. New:
+  - `risk-background` (5 cases, on the real workflow with Clef faked as the app's HTTP client, `tests/clef.ts`): the request's URL, bearer token, model, fixed questions and `state`, with attachment names but never their contents; the scores and label recorded; parsing Clef's answer; the backoff on the durable clock, `failed` after five attempts, and `risk.rescore` (`forbidden`, `not_scorable`, `message_deleted`); no classifier linked; and, where risk is enforced, a low score releasing a held wake, a kept assignment and the claim, while high keeps them held and shadow holds nothing.
+  - `jobs` (6 cases, on the test clock): prune on the hour, the upload sweep at half past, the risk sweep off by default, on with the setting (and leaving a row two minutes past due to its workflow), the sweep finding the account unlinked since the write, and how `RISK_SWEEP` is read.
+  - `task-lifecycle`'s lease test now checks that the job records the lapse by itself.
+  - `risk`, `approvals` and `channel-remove` keep the fake scorer (`tests/scoring.ts`), which the tests drive by hand. A superseded revision's result needs the order of a write and its scoring fixed, which the real workflow doesn't give a test.
+- **Checks:** `tsc --noEmit` is clean.
+
+### Decisions
+
+- **Whose account: the app's.** An admin links one Cloudflare account for everyone, on the app's Accounts page in Executor, as legacy's `classifier` requirement was. Scoring runs in background work, which has no caller, and every member's text goes through the same policy, so a member's own account would make whether a message is scored depend on who wrote it. The slot is `Provider.many`: an empty list means none is linked, without a failed call. With several, the oldest is used.
+- **The account's fields.** `Provider.apiKey` with a plain `accountId` and a secret `token`. Executor sends the field that isn't plain as the bearer token (`apps-host` takes the first secret field), and the app reads the account id from the credential's fields. Their names and the host are fixed once anyone links an account: changing them makes it reconnect.
+- **With none linked**, scoring behaves as legacy did. A write's follow-up asks Executor (outside any transaction) and settles its rows right away: shadow scopes keep nothing, so the message has no label, and enforced scopes record `skipped`, which holds the task (`risk-pending`) until an approval or a score. `risk.rescore` refuses with `classifier_not_linked`. A workflow or sweep that finds the account gone since the write records the row the same way. If Executor can't say whether one is linked, the write counts it as linked and starts the workflow, whose attempt then fails with why and retries, so nothing is dropped by mistake. `enforce` stays off by default.
+- **A workflow per revision, with its own retries; the sweep is a safety net.** A write starts `ScoreRisk` with `discard: true`, so it never waits on Clef. Each attempt is an activity (`scoreRevision`): one short transaction to read, Clef with none open (30 s timeout), another to record, guarded on the row still being pending at the message's current revision. A failed attempt leaves the row pending with legacy's backoff in `next_at`, and the workflow sleeps on the durable clock for the same 30 s, 1, 2 and 4 minutes, up to five attempts. Legacy retried only from its sweep, so with that schedule paused, a failed score stayed pending. A run is keyed by message, revision and when its scoring started, so `risk.rescore` starts a new run for a revision scored before. The sweep takes only rows two minutes past due (`WORKFLOW_GRACE_MS`), so it doesn't race a workflow about to wake, and runs one at a time (`calculateNextRunFromPrevious`), skipping slots older than 5 minutes.
+- **The pause switch is an app setting, `RISK_SWEEP`** (`on` or `off`, default `off`), set on the app's Settings page in Executor by someone who manages the app, as pausing legacy's schedule was. Off, the job isn't mounted (`Layer.unwrap` over the setting), so it costs no wakes; changing the setting restarts the app, which mounts or drops it. A board policy row would wake the app every minute to read it, and Executor Cloud allows 600 wakes an hour. Since workflows retry their own failures, the sweep only matters when a workflow never started (a failed start is logged) or stopped early.
+- **`risk.score` and `risk.sweep` are gone.** Legacy needed them as tools because a workflow step and a schedule could only run registered mutations. Here the workflow and the job run the code directly, and Executor's Runs page lists, cancels and reruns runs and jobs.
+- **Tests choose their scorer.** `index.ts` exports `boardWith(scoring)`; `app` is `boardWith(RiskScoringLive)`. A workflow runs as soon as its write returns, beside the test, so a test about what holds before a score lands first holds the fake Clef's answers (`clef.hold()`), or uses the fake scorer.
+
+### Behavior changes
+
+- Failed scores are retried by their workflow, without the sweep. Legacy's retries waited on the `riskSweep` schedule.
+- `risk.score` and `risk.sweep` are gone (above). `risk.rescore` is back, and the `risk_held` message for a failed or skipped score points at it again.
+- The risk sweep waits two minutes past a row's due time before taking it; legacy took it at its due time.
+- The jobs run without anyone turning them on, except the risk sweep. Legacy's schedules started paused.
+
+### What a person sets up on Cloud
+
+- **Link the classifier account** (an organization admin, on the app's Accounts page in Executor): `classifier`, *Cloudflare Workers AI*, with the Cloudflare account ID and an API token that has **Workers AI: Read** and **Workers AI: Edit** on that account. Until then nothing is scored, and enforced scopes hold their tasks.
+- **Optionally, `RISK_SWEEP` = `on`** (someone who manages the app, on its Settings page in Executor). It's off by default, so the app needs no setup for it.
+
 ## Deferred legacy checks
 
 The legacy suites below stay in `legacy/tests/` for these sections; the rest of each is ported. `test-c`, `test-e`, `test-f`, `access-test` and `gaps-test` are fully ported and deleted.
 
-- **Phase 4 (the classifier and schedules):**
-  - `test-i-risk`: the Clef request's shape, scoring via the workflow (`R.score`), the sweep's retries (`R.sweep`), `risk.rescore`, and `classifier_not_linked`. The port retries by calling `scoreRevision` directly.
 - **Phase 5 (GitHub sync and trust):**
   - `test-a-leaks` 5 (sync links).
   - `test-b-tasks-sync` 13, 15, 17 and 18.
   - `test-d-gaps` 30's synced `from`, 31 (`syncError`) and 34's GitHub links (`invalid_link`, reading by link).
   - `test-g-provenance` 36 to 38, and 39's GitHub roots.
   - `test-h-trust`, all of it.
-  - `test-i-risk`: inbound GitHub issues and comments.
+  - `test-i-risk`: inbound GitHub issues and comments, and that a low score never lifts a trust hold.
   - `test-j-approvals` 66 (untrusted roots aren't approvable).
   - `test-k-channel-remove`: `channel_synced`, the sync tables, and a synced issue's tombstone.
   - `test-l-moderation` 83 (deleting synced content, and sync not restoring it).
@@ -196,12 +238,18 @@ The legacy suites below stay in `legacy/tests/` for these sections; the rest of 
 ## Open questions and risks
 
 - **Moving the live board's data.** Ids change from `executor:<account>` to `user:<id>`, and handles were chosen by hand. An import would need a map from each identity account to its Executor user. It isn't planned.
-- **Transactions block everyone.** A slow write holds every other call to the app. Keep transactions short, and do HTTP work (GitHub, Clef) after commit or in workflows (phase 4).
+- **Transactions block everyone.** A slow write holds every other call to the app. Keep transactions short, and do HTTP work after commit or in workflows, as Clef now is (phase 4) and GitHub must be (phase 5).
 - **Round trips.** Each statement is an RPC call. `read` still runs a few statements per thread, as legacy did. Batch them if it shows.
 - **Polling cost.** A 50 s `wait` makes about 30 short reads, each a transaction that holds other calls while it runs. Many waiting agents add up. Phase 6's events may replace some of them.
 - **The file system on Cloud is untested.** Uploads, downloads and removal ran only on `apps/testing`'s in-memory file system. Check them at the first deploy, including how large one file may be and what removing a missing one does.
-- **Enforced risk without a classifier holds tasks.** Until phase 4 links Clef, a scope with `enforce` on records every task `skipped`, and none can be claimed (`risk_held`). Legacy did the same with no account linked. Leave `enforce` off until then.
-- **Orphaned parts.** A part written but never recorded, or not removed after its rows went, stays in the file system until a sweep lists `/files/` (phase 4).
+- **Enforced risk without a classifier holds tasks.** Until an admin links the `classifier` account, a scope with `enforce` on records every task `skipped`, and none can be claimed (`risk_held`) without an approval. Legacy did the same with no account linked. Leave `enforce` off until then.
+- **Orphaned parts.** A part written but never recorded, or not removed after its rows went, stays in the file system. The upload sweep removes only what its rows name. Listing `/files/` for parts no row names would need each part's age, so a sweep doesn't remove a part an upload is about to record; check what the file system's `stat` gives on Cloud first.
+- **Background work on Cloud is untested.** Check at the first deploy:
+  - that a write's `ScoreRisk` run appears on the Runs page and scores, and that a failed attempt's pause wakes it;
+  - that the linked account's `credential.fields` carries `accountId`, and `http` sends the token as the bearer;
+  - that the jobs run on their slots, and that `RISK_SWEEP` on mounts the sweep after the restart;
+  - that the page refreshes when a workflow writes a label (writes to the app's tables tell open pages by themselves, per `apps`' `Changes`).
+- **Wakes.** The lease sweep is 60 wakes an hour, the risk sweep (when on) 60 more, the hourly jobs 2, and each scored revision at least 1, plus one per retry pause, against Executor Cloud's 600 an hour. A busy board could pass it; past it, wakes are spaced a minute apart, which delays scores but loses nothing.
 - **Roles for other members go stale** until those members call again. This only matters for access checks made on their behalf, such as inbox delivery.
 - **The page on Cloud is untested.** Check at the first deploy:
   - that the CLI builds and serves `ui/dist/`, and the route answers under the app's address with the call header and `kind: "request"`;

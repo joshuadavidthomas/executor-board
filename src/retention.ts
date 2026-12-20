@@ -1,7 +1,7 @@
 /**
- * What the board keeps, and for how long. Phase 4 runs these on a schedule
- * (hourly prune and upload sweep, a lease sweep each minute); until then
- * tests call them directly. Each runs in one transaction it opens itself.
+ * What the board keeps, and for how long. The jobs in jobs.ts run these on a
+ * schedule (hourly prune and upload sweep, a lease sweep each minute). Each
+ * runs in one transaction it opens itself.
  */
 import { Clock, Effect, FileSystem } from "effect";
 import type { Db } from "./db.ts";
