@@ -1,11 +1,12 @@
 import { XMarkIcon } from "@heroicons/react/16/solid";
 import { useState } from "react";
-import { live, m, mutate, schemas, useAction, useLive } from "./api.js";
-import { Button, TouchTarget } from "./buttons.js";
-import { cx } from "./cx.js";
-import { ConfirmDialog } from "./dialog.js";
-import { Input, Select } from "./forms.js";
-import { Avatar, Who } from "./format.js";
+import { live, useLive, write } from "./live.ts";
+import { useAction } from "./toasts.ts";
+import { Button, TouchTarget } from "./buttons.tsx";
+import { cx } from "./cx.ts";
+import { ConfirmDialog } from "./dialog.tsx";
+import { Input, Select } from "./forms.tsx";
+import { Avatar, Who } from "./format.tsx";
 
 const ROLES = {
   member: { label: "Can post", can: ["read", "post", "react", "label"] },
@@ -29,7 +30,7 @@ function roleOf(perms: string[]): string {
 type Grant = { handle: string; scope: string; perms: string[] };
 
 /** Who can see and write in a channel, for people who manage it. */
-export function AccessPanel({ channel, className }: { channel: string; className?: string }) {
+export function AccessPanel({ channel, className }: { channel: string; className?: string | undefined }) {
   const { data, pending } = useLive(live.access(channel));
   const check = useLive(live.check(channel));
   const isPrivate = check.data?.private ?? false;
@@ -96,7 +97,7 @@ function PrivacyToggle({ channel, isPrivate }: { channel: string; isPrivate: boo
           setConfirming(false);
         }}
         onConfirm={async () => {
-          if (await toggle.run(() => mutate(m.setPrivate, { scope: channel, private: !isPrivate }, schemas.access))) setConfirming(false);
+          if (await toggle.run(() => write("access.setPrivate", { scope: channel, private: !isPrivate }))) setConfirming(false);
         }}
       >
         <p>
@@ -153,7 +154,7 @@ function GrantRow({ grant: r, channel }: { grant: Grant; channel: string }) {
           setConfirming(false);
         }}
         onConfirm={async () => {
-          if (await revoke.run(() => mutate(m.revoke, { from: r.handle, scope: channel }, schemas.access))) setConfirming(false);
+          if (await revoke.run(() => write("access.revoke", { from: r.handle, scope: channel }))) setConfirming(false);
         }}
       >
         <p>
@@ -177,7 +178,7 @@ function GrantForm({ channel }: { channel: string }) {
         e.preventDefault();
         const to = handle.trim().replace(/^@/, "");
         if (!to) return;
-        if (await grant.run(() => mutate(m.grant, { to, scope: channel, can: [...ROLES[role].can] }, schemas.access))) setHandle("");
+        if (await grant.run(() => write("access.grant", { to, scope: channel, can: [...ROLES[role].can] }))) setHandle("");
       }}
     >
       <Input

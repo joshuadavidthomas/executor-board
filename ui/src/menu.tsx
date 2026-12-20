@@ -1,12 +1,12 @@
 import { EllipsisHorizontalIcon } from "@heroicons/react/16/solid";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { IconButton } from "./buttons.js";
-import { cx } from "./cx.js";
+import { IconButton } from "./buttons.tsx";
+import { cx } from "./cx.ts";
 
-export type MenuItem = { label: string; onSelect: () => void; danger?: boolean };
+export type MenuItem = { label: string; onSelect: () => void; danger?: boolean | undefined };
 
 /** An ellipsis button with a small popover menu; arrow keys move between items. */
-export function Menu({ label, items, className }: { label: string; items: MenuItem[]; className?: string }) {
+export function Menu({ label, items, className }: { label: string; items: MenuItem[]; className?: string | undefined }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const entries = () => [...(ref.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]") ?? [])];

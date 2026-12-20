@@ -1,38 +1,41 @@
-import type { ThreadSummary } from "./api.js";
-import { cx } from "./cx.js";
-import { Avatar, Labels, TaskBadge, Text, Who, emoji, plain, showsLabels } from "./format.js";
-import { Empty, Loading } from "./layout.js";
-import { useRowLink } from "./links.js";
-import { Time } from "./message.js";
-import { TrustChips } from "./trust.js";
+import type { ThreadSummary } from "./types.ts";
+import { cx } from "./cx.ts";
+import { Avatar, Chip, Labels, TaskBadge, Text, Who, emoji, plain, showsLabels } from "./format.tsx";
+import { Empty, Loading } from "./layout.tsx";
+import { useRowLink } from "./links.ts";
+import { Time } from "./message.tsx";
+import { TrustChips } from "./trust.tsx";
 
 /** A channel's threads, newest activity first. */
 export function ThreadList({
   pending,
   threads,
+  unapproved,
   showChannel,
   empty,
   className,
 }: {
   pending: boolean;
   threads: readonly ThreadSummary[];
+  /** Task ids still waiting for an approval, shown as "Needs approval" next to their state. */
+  unapproved: ReadonlySet<string>;
   showChannel: boolean;
   /** What to tell someone looking at an empty channel. */
-  empty?: string;
-  className?: string;
+  empty?: string | undefined;
+  className?: string | undefined;
 }) {
   if (pending) return <Loading className={className} />;
   if (threads.length === 0) return <Empty title="No threads yet" className={className}>{empty}</Empty>;
   return (
     <ul role="list" className={cx("-mx-4 divide-y divide-zinc-950/5 sm:-mx-3 dark:divide-white/5", className)}>
       {threads.map((t) => (
-        <ThreadRow key={t.root.id} summary={t} showChannel={showChannel} />
+        <ThreadRow key={t.root.id} summary={t} needsApproval={unapproved.has(t.root.id)} showChannel={showChannel} />
       ))}
     </ul>
   );
 }
 
-function ThreadRow({ summary, showChannel }: { summary: ThreadSummary; showChannel: boolean }) {
+function ThreadRow({ summary, needsApproval, showChannel }: { summary: ThreadSummary; needsApproval: boolean; showChannel: boolean }) {
   const { root } = summary;
   const task = root.labels["board.task"];
   const link = useRowLink(`/t/${root.id}`);
@@ -40,7 +43,7 @@ function ThreadRow({ summary, showChannel }: { summary: ThreadSummary; showChann
     <li
       role="link"
       tabIndex={0}
-      aria-label={`${root.by.handle}: ${root.deleted ? "deleted message" : plain(root.text) || "attachment"}`}
+      aria-label={`${root.by.handle}: ${root.deleted ? "deleted message" : plain(root.text) || "attachment"}${needsApproval ? ", needs approval" : ""}`}
       {...link}
       className="flex cursor-pointer gap-3 p-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 sm:rounded-lg sm:px-3 dark:hover:bg-white/2.5 dark:focus-visible:bg-white/2.5"
     >
@@ -54,7 +57,16 @@ function ThreadRow({ summary, showChannel }: { summary: ThreadSummary; showChann
             <Time iso={root.createdAt} className="text-zinc-500 dark:text-zinc-400" />
             {showChannel && <span className="min-w-0 truncate font-mono text-zinc-500 dark:text-zinc-400">#{root.channel}</span>}
           </div>
-          {task && <TaskBadge state={task} />}
+          {(task || needsApproval) && (
+            <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+              {needsApproval && (
+                <Chip tone="amber" title="Agents can't claim it until a member approves its text">
+                  Needs approval
+                </Chip>
+              )}
+              {task && <TaskBadge state={task} />}
+            </div>
+          )}
         </div>
         {root.deleted ? (
           <p className="text-base/7 text-zinc-500 italic sm:text-sm/6 dark:text-zinc-400">Deleted message</p>

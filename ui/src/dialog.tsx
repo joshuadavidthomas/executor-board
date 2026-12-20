@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
-import { Button, type ButtonKind } from "./buttons.js";
-import { describeError } from "./errors.js";
+import { Button, type ButtonKind } from "./buttons.tsx";
 
 /**
  * Asks before a destructive or weighty action. A native modal <dialog>: it
@@ -24,14 +23,14 @@ export function ConfirmDialog({
   title: string;
   children?: ReactNode;
   confirmLabel: string;
-  busyLabel?: string;
+  busyLabel?: string | undefined;
   /** The button that closes without doing anything. */
-  dismissLabel?: string;
+  dismissLabel?: string | undefined;
   kind?: ButtonKind;
-  busy?: boolean;
-  /** A failed call's raw error, shown in words inside the dialog. */
-  error?: string;
-  disabled?: boolean;
+  busy?: boolean | undefined;
+  /** Why the action failed, in words, shown inside the dialog. */
+  error?: string | undefined;
+  disabled?: boolean | undefined;
   onConfirm: () => void;
   onClose: () => void;
 }) {
@@ -68,7 +67,7 @@ export function ConfirmDialog({
           {children && <div className="grid grid-cols-1 gap-3 text-base/6 text-pretty text-zinc-600 sm:text-sm/6 dark:text-zinc-400">{children}</div>}
           {error && (
             <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-base/6 text-rose-800 sm:text-sm/6 dark:bg-rose-400/10 dark:text-rose-300">
-              {describeError(error)}
+              {error}
             </p>
           )}
           <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end sm:gap-2">

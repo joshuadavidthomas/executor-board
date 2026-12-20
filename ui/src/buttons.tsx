@@ -1,5 +1,5 @@
 import type { ComponentType, ReactNode, SVGProps } from "react";
-import { cx } from "./cx.js";
+import { cx } from "./cx.ts";
 
 /** Grows a small control's hit area to 48px on touch screens, without changing its look. */
 export function TouchTarget() {
@@ -33,15 +33,15 @@ export function Button({
   children: ReactNode;
   onClick?: () => void;
   kind?: ButtonKind;
-  disabled?: boolean;
+  disabled?: boolean | undefined;
   /** Pending: disabled, and announced as busy. */
-  busy?: boolean;
+  busy?: boolean | undefined;
   type?: "button" | "submit";
-  title?: string;
-  className?: string;
-  "aria-describedby"?: string;
-  "aria-expanded"?: boolean;
-  "aria-pressed"?: boolean;
+  title?: string | undefined;
+  className?: string | undefined;
+  "aria-describedby"?: string | undefined;
+  "aria-expanded"?: boolean | undefined;
+  "aria-pressed"?: boolean | undefined;
 }) {
   return (
     <button
@@ -74,8 +74,8 @@ export function IconButton({
   icon: ComponentType<SVGProps<SVGSVGElement>>;
   label: string;
   onClick: () => void;
-  expanded?: boolean;
-  className?: string;
+  expanded?: boolean | undefined;
+  className?: string | undefined;
 }) {
   return (
     <button

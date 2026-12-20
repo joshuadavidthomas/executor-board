@@ -1,9 +1,8 @@
 import { ExclamationTriangleIcon, InformationCircleIcon, ShieldExclamationIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import type { ReactNode } from "react";
-import { useToasts, dismissToast } from "./api.js";
-import { TouchTarget } from "./buttons.js";
-import { cx } from "./cx.js";
-import { describeError } from "./errors.js";
+import { dismissToast, useToasts } from "./toasts.ts";
+import { TouchTarget } from "./buttons.tsx";
+import { cx } from "./cx.ts";
 
 /** Page title bar. Below `lg` it sits under the app's mobile top bar. */
 export function PageHeader({
@@ -15,7 +14,7 @@ export function PageHeader({
 }: {
   title: ReactNode;
   /** The full title, as a tooltip, when `title` may be cut short. */
-  titleText?: string;
+  titleText?: string | undefined;
   subtitle?: ReactNode;
   actions?: ReactNode;
   below?: ReactNode;
@@ -37,16 +36,31 @@ export function PageHeader({
 }
 
 /** Pieces of a subtitle, such as `Private` `3 threads` `Synced with acme/web`, spaced instead of dotted. */
-export function Meta({ children, className }: { children: ReactNode; className?: string }) {
+export function Meta({ children, className }: { children: ReactNode; className?: string | undefined }) {
   return <div className={cx("flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1", className)}>{children}</div>;
 }
 
+/** A titled part of a page, such as a settings group. */
+export function Section({ id, title, description, children }: { id: string; title: string; description: ReactNode; children: ReactNode }) {
+  return (
+    <section aria-labelledby={id} className="grid grid-cols-1 gap-4">
+      <div>
+        <h2 id={id} className="text-base/7 font-semibold text-zinc-950 sm:text-sm/6 dark:text-white">
+          {title}
+        </h2>
+        <p className="text-base/6 text-pretty text-zinc-500 sm:text-sm/6 dark:text-zinc-400">{description}</p>
+      </div>
+      {children}
+    </section>
+  );
+}
+
 /** The single content column used by list and thread pages. */
-export function Column({ children, className }: { children: ReactNode; className?: string }) {
+export function Column({ children, className }: { children: ReactNode; className?: string | undefined }) {
   return <div className={cx("mx-auto w-full max-w-3xl px-4 pt-4 pb-24 sm:px-6 lg:px-8", className)}>{children}</div>;
 }
 
-export function Empty({ title, children, action, className }: { title: string; children?: ReactNode; action?: ReactNode; className?: string }) {
+export function Empty({ title, children, action, className }: { title: string; children?: ReactNode; action?: ReactNode; className?: string | undefined }) {
   return (
     <div className={cx("px-6 py-16 text-center sm:py-20", className)}>
       <h2 className="text-base font-medium text-balance text-zinc-950 dark:text-white">{title}</h2>
@@ -57,7 +71,7 @@ export function Empty({ title, children, action, className }: { title: string; c
 }
 
 /** Placeholder rows shaped like the list that is loading. */
-export function Loading({ rows = 4, className }: { rows?: number; className?: string }) {
+export function Loading({ rows = 4, className }: { rows?: number | undefined; className?: string | undefined }) {
   return (
     <div className={cx("divide-y divide-zinc-950/5 dark:divide-white/5", className)} role="status" aria-label="Loading">
       {Array.from({ length: rows }, (_, i) => (
@@ -73,14 +87,14 @@ export function Loading({ rows = 4, className }: { rows?: number; className?: st
   );
 }
 
-export function ErrorLine({ error, className }: { error: string | undefined; className?: string }) {
+export function ErrorLine({ error, className }: { error: string | undefined; className?: string | undefined }) {
   if (!error) return null;
   return (
     <p
       className={cx("mt-4 rounded-lg bg-rose-50 px-3 py-2 text-base/6 text-rose-800 sm:text-sm/6 dark:bg-rose-400/10 dark:text-rose-300", className)}
       role="alert"
     >
-      {describeError(error)}
+      {error}
     </p>
   );
 }
@@ -96,7 +110,7 @@ const NOTICE_TONES = {
 };
 
 /** A short explanation of a state, with what to do about it. */
-export function Notice({ tone = "info", children, className }: { tone?: keyof typeof NOTICE_TONES; children: ReactNode; className?: string }) {
+export function Notice({ tone = "info", children, className }: { tone?: keyof typeof NOTICE_TONES; children: ReactNode; className?: string | undefined }) {
   const { icon: Icon, box, fill } = NOTICE_TONES[tone];
   return (
     <div className={cx("flex gap-2.5 rounded-lg px-3 py-2.5 text-base/6 sm:text-sm/6", box, className)}>

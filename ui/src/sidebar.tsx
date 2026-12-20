@@ -1,10 +1,11 @@
-import { Bars3Icon, InboxIcon, LockClosedIcon, PlusIcon, QueueListIcon, XMarkIcon } from "@heroicons/react/16/solid";
+import { Bars3Icon, Cog6ToothIcon, InboxIcon, LockClosedIcon, PlusIcon, QueueListIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import { Link, useRouter } from "@tanstack/react-router";
 import { useState, type CSSProperties, type ReactNode } from "react";
-import { live, m, mutate, schemas, useAction, useLive, type Actor } from "./api.js";
-import { TouchTarget } from "./buttons.js";
-import { cx } from "./cx.js";
-import { describeError } from "./errors.js";
+import { live, useLive, write } from "./live.ts";
+import { useAction } from "./toasts.ts";
+import type { Actor } from "./types.ts";
+import { TouchTarget } from "./buttons.tsx";
+import { cx } from "./cx.ts";
 
 export function Logo() {
   return (
@@ -34,10 +35,10 @@ export function MobileMenuButton({ open, onClick }: { open: boolean; onClick: ()
   );
 }
 
-type Node = { path: string; name: string; depth: number; private?: boolean };
+type Node = { path: string; name: string; depth: number; private?: boolean | undefined };
 
 /** Channels as a tree: parents of nested channels too, such as `www` above `www/production`. */
-function channelTree(channels: readonly { path: string; private?: boolean }[]): Node[] {
+function channelTree(channels: readonly { path: string; private?: boolean | undefined }[]): Node[] {
   const nodes: Node[] = [];
   const seen = new Set<string>();
   for (const c of channels.filter((c) => !c.path.startsWith("zz-"))) {
@@ -63,11 +64,11 @@ function NavLink({
   children,
 }: {
   to: string;
-  exact?: boolean;
+  exact?: boolean | undefined;
   icon?: ReactNode;
-  badge?: number;
-  badgeLabel?: string;
-  title?: string;
+  badge?: number | undefined;
+  badgeLabel?: string | undefined;
+  title?: string | undefined;
   children: ReactNode;
 }) {
   return (
@@ -120,7 +121,7 @@ function NewChannelForm({ onClose }: { onClose: () => void }) {
         e.preventDefault();
         const target = name.trim().replace(/^#/, "");
         if (!target) return;
-        const made = await create.run(() => mutate(m.createChannel, { path: target }, schemas.channel));
+        const made = await create.run(() => write("channels.create", { path: target }));
         if (!made) return;
         onClose();
         void router.navigate({ to: `/c/${made.path}` });
@@ -149,7 +150,7 @@ function NewChannelForm({ onClose }: { onClose: () => void }) {
         onKeyDown={(e) => e.key === "Escape" && onClose()}
       />
       <p id={hint} className={cx("px-0.5 text-sm/5", create.error ? "text-rose-700 dark:text-rose-400" : "text-zinc-500 dark:text-zinc-400")}>
-        {create.busy ? "Creating…" : create.error ? describeError(create.error) : "Press Enter to create. Use / to nest."}
+        {create.busy ? "Creating…" : create.error ? create.error : "Press Enter to create. Use / to nest."}
       </p>
     </form>
   );
@@ -213,6 +214,11 @@ export function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: bo
           </li>
         )}
       </ul>
+      <div className="border-t border-zinc-950/5 p-2 dark:border-white/10">
+        <NavLink to="/settings" icon={<Cog6ToothIcon className="size-4 shrink-0" />}>
+          Settings
+        </NavLink>
+      </div>
     </nav>
   );
 }

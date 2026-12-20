@@ -1,9 +1,10 @@
 import { PaperClipIcon } from "@heroicons/react/16/solid";
 import { useRef, useState } from "react";
-import { attempt, toast, uploadFile } from "./api.js";
-import { Button, IconButton } from "./buttons.js";
-import { cx } from "./cx.js";
-import { PendingFiles } from "./files.js";
+import { uploadFile } from "./file-transfer.ts";
+import { attempt, toast } from "./toasts.ts";
+import { Button, IconButton } from "./buttons.tsx";
+import { cx } from "./cx.ts";
+import { PendingFiles } from "./files.tsx";
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 
@@ -19,7 +20,7 @@ export function Composer({
   placeholder: string;
   submitLabel: string;
   onSubmit: (text: string, files: string[]) => Promise<boolean>;
-  className?: string;
+  className?: string | undefined;
 }) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<File[]>([]);

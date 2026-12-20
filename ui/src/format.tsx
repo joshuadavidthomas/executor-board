@@ -1,6 +1,6 @@
 import { CpuChipIcon } from "@heroicons/react/16/solid";
 import { Fragment, type ReactNode } from "react";
-import { cx } from "./cx.js";
+import { cx } from "./cx.ts";
 
 // ---------------------------------------------------------------------------
 // Time
@@ -159,7 +159,7 @@ function inline(text: string, key: string): ReactNode[] {
   return out;
 }
 
-export function Text({ text, clamp }: { text: string; clamp?: boolean }) {
+export function Text({ text, clamp }: { text: string; clamp?: boolean | undefined }) {
   const parts = text.split(/(```[\s\S]*?```)/);
   return (
     <div className={`text-base/7 text-pretty wrap-anywhere text-zinc-800 sm:text-sm/6 dark:text-zinc-200 ${clamp ? "line-clamp-3" : ""}`}>
@@ -277,8 +277,8 @@ export function Chip({
   children: ReactNode;
   tone?: keyof typeof CHIP_TONES;
   /** What the chip means, as a tooltip. */
-  title?: string;
-  className?: string;
+  title?: string | undefined;
+  className?: string | undefined;
 }) {
   return (
     <span

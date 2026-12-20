@@ -1,4 +1,5 @@
 node_modules/
 .DS_Store
 .deploy/
-legacy/dev/preview/screenshots/
+ui/dist/
+dev/preview/screenshots/

@@ -1,5 +1,6 @@
-import { m, mutate, schemas, useAction } from "./api.js";
-import { Button } from "./buttons.js";
+import { write } from "./live.ts";
+import { useAction } from "./toasts.ts";
+import { Button } from "./buttons.tsx";
 
 /** Follow or unfollow a channel or thread; following sends its new posts to your inbox. */
 export function FollowButton({
@@ -17,7 +18,7 @@ export function FollowButton({
       busy={action.busy}
       aria-pressed={following}
       title={following ? "New posts come to your inbox. Click to stop." : "Get new posts in your inbox"}
-      onClick={() => void action.run(() => mutate(following ? m.unfollow : m.follow, target, schemas.followed))}
+      onClick={() => void action.run(() => write(following ? "inbox.unfollow" : "inbox.follow", target))}
     >
       {following ? followingLabel : "Follow"}
     </Button>

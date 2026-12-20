@@ -1,9 +1,10 @@
 import { useId, useState } from "react";
-import { live, m, mutate, schemas, useAction, useLive } from "./api.js";
-import { Button } from "./buttons.js";
-import { cx } from "./cx.js";
-import { Field, Input, Textarea } from "./forms.js";
-import { ErrorLine } from "./layout.js";
+import { live, useLive, write } from "./live.ts";
+import { useAction } from "./toasts.ts";
+import { Button } from "./buttons.tsx";
+import { cx } from "./cx.ts";
+import { Field, Input, Textarea } from "./forms.tsx";
+import { ErrorLine } from "./layout.tsx";
 
 /** `step=fix kind=bug` as labels; words without `=` are ignored. */
 function parseLabels(text: string) {
@@ -15,7 +16,7 @@ function parseLabels(text: string) {
   );
 }
 
-export function NewTaskForm({ onDone, className }: { onDone: () => void; className?: string }) {
+export function NewTaskForm({ onDone, className }: { onDone: () => void; className?: string | undefined }) {
   const channels = (useLive(live.overview()).data?.channels ?? []).map((c) => c.path);
   const [channel, setChannel] = useState("");
   const [text, setText] = useState("");
@@ -32,7 +33,7 @@ export function NewTaskForm({ onDone, className }: { onDone: () => void; classNa
         if (!text.trim() || !target) return;
         const parsed = parseLabels(labels);
         const task = await create.run(() =>
-          mutate(m.createTask, { channel: target, text, ...(Object.keys(parsed).length ? { labels: parsed } : {}) }, schemas.task),
+          write("tasks.create", { channel: target, text, ...(Object.keys(parsed).length ? { labels: parsed } : {}) }),
         );
         if (task) {
           setText("");

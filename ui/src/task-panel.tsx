@@ -1,28 +1,36 @@
 import { Link } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
-import { approvalOf, live, m, mutate, schemas, useAction, useLive, type Actor, type Task } from "./api.js";
-import { Button, TouchTarget } from "./buttons.js";
-import { cx } from "./cx.js";
-import { ConfirmDialog } from "./dialog.js";
-import { Field, Textarea } from "./forms.js";
-import { Chip, TaskBadge, Who } from "./format.js";
-import { Notice } from "./layout.js";
-import { Time, mine } from "./message.js";
+import { live, useLive, write } from "./live.ts";
+import { useAction } from "./toasts.ts";
+import type { Actor, Task } from "./types.ts";
+import { Button, TouchTarget } from "./buttons.tsx";
+import { cx } from "./cx.ts";
+import { ConfirmDialog } from "./dialog.tsx";
+import { Field, Textarea } from "./forms.tsx";
+import { Chip, TaskBadge, Who } from "./format.tsx";
+import { Notice } from "./layout.tsx";
+import { Time, mine } from "./message.tsx";
 
 const FINISHED = ["completed", "failed", "canceled"];
 
-/** Who may approve: `task.approve` in the channel, as a member who isn't behind the task. */
+/**
+ * Who may approve: `task.approve` in the channel. A member may approve a task
+ * they're behind (owner, author, assignee, holder) unless the channel's
+ * policy sets `requireOtherApprover`; then `self` says they can't.
+ */
 function useApprover(task: Task, me: Actor | undefined) {
   const check = useLive(live.check(task.channel));
+  const policy = useLive(live.approvals(task.channel));
   const canApprove = check.data?.can.includes("task.approve") ?? false;
-  const self = [task.owner.id, task.message.by.id, task.assignee?.id, task.holder?.id].some((id) => mine(me, id));
+  const behind = [task.owner.id, task.message.by.id, task.assignee?.id, task.holder?.id].some((id) => mine(me, id));
+  const self = behind && (policy.data?.requireOtherApprover ?? false);
   const untrusted = task.blockedBy?.includes("external-untrusted") ?? false;
   return { canApprove, self, untrusted };
 }
 
 /** A task's state, people and approval, with what you can do about it. */
-export function TaskPanel({ task, me, className }: { task: Task; me: Actor | undefined; className?: string }) {
-  const approval = approvalOf(task);
+export function TaskPanel({ task, me, className }: { task: Task; me: Actor | undefined; className?: string | undefined }) {
+  const approval = task.approval;
   return (
     <section
       className={cx("rounded-xl bg-zinc-50 p-4 ring-1 ring-zinc-950/5 dark:bg-white/2.5 dark:ring-white/10", className)}
@@ -50,9 +58,9 @@ export function TaskPanel({ task, me, className }: { task: Task; me: Actor | und
 }
 
 /** Why the task waits for an approval, and what a member should do. */
-function ApprovalNotice({ task, me, className }: { task: Task; me: Actor | undefined; className?: string }) {
+function ApprovalNotice({ task, me, className }: { task: Task; me: Actor | undefined; className?: string | undefined }) {
   const { canApprove, self, untrusted } = useApprover(task, me);
-  if (!task.approvalRequired || approvalOf(task) || FINISHED.includes(task.state)) return null;
+  if (!task.approvalRequired || task.approval || FINISHED.includes(task.state)) return null;
   if (untrusted) {
     return (
       <Notice tone="warning" className={className}>
@@ -68,7 +76,7 @@ function ApprovalNotice({ task, me, className }: { task: Task; me: Actor | undef
       {canApprove && !self
         ? `Agents can't claim this until a member approves it. Read the text below first: approving lets an agent act on exactly this revision (${task.message.revision}), and an edit needs a new approval.`
         : self
-          ? "Agents can't claim this until another member approves it. You're behind this task, so you can't approve it yourself."
+          ? `Agents can't claim this until another member approves it. #${task.channel} asks that someone other than those behind a task approve it.`
           : `Agents can't claim this until someone who can approve tasks in #${task.channel} approves it.`}
     </Notice>
   );
@@ -83,8 +91,8 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
-function TaskDetails({ task, className }: { task: Task; className?: string }) {
-  const approval = approvalOf(task);
+function TaskDetails({ task, className }: { task: Task; className?: string | undefined }) {
+  const approval = task.approval;
   return (
     <dl className={cx("divide-y divide-zinc-950/5 text-base/6 sm:text-sm/6 dark:divide-white/5", className)}>
       <Row term="Owner">
@@ -145,12 +153,12 @@ function TaskActions({ task, me }: { task: Task; me: Actor | undefined }) {
   const approve = <ApprovalButton task={task} me={me} />;
   const buttons = [
     owner && task.state === "blocked" && (
-      <Button key="unblock" busy={action.busy} onClick={() => void action.run(() => mutate(m.unblock, { id: task.id }, schemas.task))}>
+      <Button key="unblock" busy={action.busy} onClick={() => void action.run(() => write("tasks.unblock", { id: task.id }))}>
         Unblock
       </Button>
     ),
     owner && (task.state === "failed" || task.state === "canceled") && (
-      <Button key="reopen" busy={action.busy} onClick={() => void action.run(() => mutate(m.reopen, { id: task.id }, schemas.task))}>
+      <Button key="reopen" busy={action.busy} onClick={() => void action.run(() => write("tasks.reopen", { id: task.id }))}>
         Reopen
       </Button>
     ),
@@ -174,7 +182,7 @@ function TaskActions({ task, me }: { task: Task; me: Actor | undefined }) {
 /** Approve the current revision, or revoke the approval that counts. */
 function ApprovalButton({ task, me }: { task: Task; me: Actor | undefined }) {
   const { canApprove, self, untrusted } = useApprover(task, me);
-  const approval = approvalOf(task);
+  const approval = task.approval;
   const action = useAction();
   const [revoking, setRevoking] = useState(false);
   const revoke = useAction(true);
@@ -185,7 +193,7 @@ function ApprovalButton({ task, me }: { task: Task; me: Actor | undefined }) {
       <Button
         busy={action.busy}
         title={`Approve revision ${revision} of this task's text, so an agent can claim it`}
-        onClick={() => void action.run(() => mutate(m.approve, { id: task.id, revision }, schemas.task))}
+        onClick={() => void action.run(() => write("tasks.approve", { id: task.id, revision }))}
       >
         {action.busy ? "Approving…" : "Approve"}
       </Button>
@@ -207,7 +215,7 @@ function ApprovalButton({ task, me }: { task: Task; me: Actor | undefined }) {
           setRevoking(false);
         }}
         onConfirm={async () => {
-          if (await revoke.run(() => mutate(m.revokeApproval, { id: task.id }, schemas.task))) setRevoking(false);
+          if (await revoke.run(() => write("tasks.revokeApproval", { id: task.id }))) setRevoking(false);
         }}
       >
         <p>Agents can't claim it until a member approves it again. An agent working on it now is stopped at its next step.</p>
@@ -234,7 +242,7 @@ function CancelTaskDialog({ task, open, onClose }: { task: Task; open: boolean; 
         onClose();
       }}
       onConfirm={async () => {
-        if (await cancel.run(() => mutate(m.cancel, { id: task.id, reason: reason.trim() }, schemas.task))) {
+        if (await cancel.run(() => write("tasks.cancel", { id: task.id, reason: reason.trim() }))) {
           setReason("");
           onClose();
         }

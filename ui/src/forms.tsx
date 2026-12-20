@@ -1,5 +1,5 @@
 import type { ComponentProps, ReactNode } from "react";
-import { cx } from "./cx.js";
+import { cx } from "./cx.ts";
 
 const CONTROL =
   "w-full rounded-lg bg-white px-3 py-2.5 text-base/6 text-zinc-950 shadow-xs ring-1 ring-zinc-950/10 placeholder:text-zinc-400 focus:outline-2 focus:-outline-offset-1 focus:outline-blue-500 disabled:opacity-50 sm:text-sm/6 sm:pointer-fine:py-1.5 dark:bg-white/5 dark:text-white dark:shadow-none dark:ring-white/10 dark:placeholder:text-zinc-500";
@@ -42,10 +42,10 @@ export function Field({
 }: {
   id: string;
   label: ReactNode;
-  optional?: boolean;
+  optional?: boolean | undefined;
   hint?: ReactNode;
   children: ReactNode;
-  className?: string;
+  className?: string | undefined;
 }) {
   return (
     <div className={cx("grid grid-cols-1 content-start gap-1.5", className)}>

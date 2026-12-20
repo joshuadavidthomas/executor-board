@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { live, prefetch, queryClient, useMe } from "./api.js";
+import { followChanges } from "./changes.ts";
+import { live, prefetch, queryClient, useMe } from "./live.ts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
   Link,
@@ -11,12 +12,13 @@ import {
   createRouter,
   useRouterState,
 } from "@tanstack/react-router";
-import { ChannelView } from "./channel.js";
-import { InboxView } from "./inbox.js";
-import { Toasts } from "./layout.js";
-import { Logo, MobileMenuButton, Sidebar } from "./sidebar.js";
-import { TasksView } from "./tasks.js";
-import { ThreadView } from "./thread.js";
+import { ChannelView } from "./channel.tsx";
+import { InboxView } from "./inbox.tsx";
+import { Toasts } from "./layout.tsx";
+import { Logo, MobileMenuButton, Sidebar } from "./sidebar.tsx";
+import { TasksView } from "./tasks.tsx";
+import { SettingsView } from "./settings.tsx";
+import { ThreadView } from "./thread.tsx";
 import "./style.css";
 
 function Shell() {
@@ -124,8 +126,20 @@ const threadRoute = createRoute({
   },
 });
 
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings",
+  validateSearch: (search: Record<string, unknown>): { scope?: string } =>
+    typeof search.scope === "string" && search.scope ? { scope: search.scope } : {},
+  loader: () => prefetch(live.access("/")),
+  component: function SettingsPage() {
+    const { scope } = settingsRoute.useSearch();
+    return <SettingsView scope={scope ?? "/"} />;
+  },
+});
+
 const router = createRouter({
-  routeTree: rootRoute.addChildren([inboxRoute, tasksRoute, channelRoute, threadRoute]),
+  routeTree: rootRoute.addChildren([inboxRoute, tasksRoute, channelRoute, threadRoute, settingsRoute]),
   context: { queryClient },
   defaultPreload: "intent",
   defaultPreloadDelay: 50,
@@ -134,6 +148,9 @@ const router = createRouter({
   trailingSlash: "preserve",
   scrollRestoration: true,
 });
+
+// Other members' and agents' writes reach the page as Executor's change notices.
+followChanges(queryClient);
 
 const root = document.getElementById("root");
 if (root === null) throw new Error("Missing app root");

@@ -1,0 +1,98 @@
+/**
+ * Live queries, cached by TanStack Query.
+ *
+ * TanStack Query owns the cache: a page you come back to renders from it at
+ * once, and the router prefetches a page's queries on hover or touch.
+ * Executor tells the page each time the app's data changed (`changes.ts`),
+ * whoever wrote it: you here, another member, or an agent over MCP. Each
+ * change marks every query stale, so what's on screen fetches again.
+ */
+import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
+import { call, type Input, type Output, type ToolName } from "./call.ts";
+import { BoardCallError, describeError } from "./errors.ts";
+import type { InboxItem, Message, ThreadSummary } from "./types.ts";
+
+export type LiveSpec<N extends ToolName> = { readonly name: N; readonly input: Input<N> };
+
+const spec = <N extends ToolName>(name: N, input: Input<N>): LiveSpec<N> => ({ name, input });
+
+export type InboxFilter = "all" | "unread" | "snoozed";
+
+/** Every query the UI runs, so pages and the router's loaders agree on inputs. */
+export const live = {
+  overview: () => spec("overview", {}),
+  follows: () => spec("inbox.follows", {}),
+  inbox: (filter: InboxFilter) => spec("inbox.list", filter === "unread" ? { unread: true } : filter === "snoozed" ? { snoozed: true } : {}),
+  channel: (channel: string) => spec("read", { target: channel, limit: 50 }),
+  thread: (id: string) => spec("read", { target: id }),
+  openTasks: () => spec("tasks.list", { state: "open" }),
+  doneTasks: () => spec("tasks.list", { state: "completed|failed|canceled" }),
+  /** A channel's open tasks still waiting for an approval, for its thread list. */
+  unapproved: (channel: string) => spec("tasks.list", { channel, state: "open", needsApproval: true }),
+  access: (scope: string) => spec("access.list", { scope }),
+  check: (channel: string) => spec("access.check", { channel }),
+  approvals: (scope: string) => spec("approvals.status", { scope }),
+  risk: (scope: string) => spec("risk.status", { scope }),
+};
+
+/** A board refusal (4xx) won't change on a retry; the network or a 5xx might. */
+const retry = (failures: number, error: unknown) =>
+  failures < 1 && !(error instanceof BoardCallError && error.status !== undefined && error.status < 500);
+
+export const queryClient = new QueryClient({
+  defaultOptions: {
+    // Changes from Executor keep shown queries fresh; cached ones refresh when shown again.
+    queries: { staleTime: Infinity, gcTime: 10 * 60_000, refetchOnWindowFocus: false, retry },
+  },
+});
+
+/** TanStack Query options for a spec: a one-shot read, for prefetching and for `useLive`. */
+export function liveOptions<N extends ToolName>(s: LiveSpec<N>) {
+  return queryOptions({
+    queryKey: [s.name, s.input] as const,
+    queryFn: () => call(s.name, s.input),
+  });
+}
+
+/** Start loading a spec without waiting for it; the router's loaders use this. */
+export function prefetch<N extends ToolName>(s: LiveSpec<N>) {
+  void queryClient.prefetchQuery(liveOptions(s));
+}
+
+/** Read a live query: cached data at once, kept current by Executor's changes. `error` is a sentence. */
+export function useLive<N extends ToolName>(s: LiveSpec<N>, enabled = true) {
+  const query = useQuery({ ...liveOptions(s), enabled });
+  const data = query.data as Output<N> | undefined;
+  return { data, pending: enabled && data === undefined && !query.isError, error: query.isError ? describeError(query.error) : undefined };
+}
+
+/**
+ * Run a write and refresh this tab at once, instead of waiting for
+ * Executor's notice. Throws what `call` throws.
+ */
+export async function write<N extends ToolName>(name: N, input: Input<N>): Promise<Output<N>> {
+  try {
+    return await call(name, input);
+  } finally {
+    void queryClient.invalidateQueries();
+  }
+}
+
+/**
+ * A thread's first message from any list already cached (a channel or the
+ * inbox), so a thread page can show it while its own query loads.
+ */
+export function peekRoot(id: string): Message | undefined {
+  for (const [, value] of queryClient.getQueriesData<{ threads?: readonly ThreadSummary[]; items?: readonly InboxItem[] }>({})) {
+    const fromChannel = value?.threads?.find((t) => t.root.id === id)?.root;
+    if (fromChannel) return fromChannel;
+    const fromInbox = value?.items?.find((i) => i.thread === id)?.first;
+    if (fromInbox) return fromInbox;
+  }
+  return undefined;
+}
+
+/** You, as the board sees you. */
+export function useMe() {
+  return useLive(live.overview()).data?.me;
+}

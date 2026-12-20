@@ -1,12 +1,15 @@
 import { ArrowTopRightOnSquareIcon, FaceSmileIcon } from "@heroicons/react/16/solid";
 import { useState } from "react";
-import { attempt, m, mutate, schemas, useAction, type Actor, type Message } from "./api.js";
-import { IconButton, TouchTarget } from "./buttons.js";
-import { ConfirmDialog } from "./dialog.js";
-import { Attachments } from "./files.js";
-import { Avatar, Labels, QUICK_REACTIONS, Text, Who, ago, emoji, showsLabels } from "./format.js";
-import { Menu } from "./menu.js";
-import { SecurityNotes, TrustChips } from "./trust.js";
+import { write } from "./live.ts";
+import { attempt, useAction } from "./toasts.ts";
+import type { Actor, Message } from "./types.ts";
+import { IconButton, TouchTarget } from "./buttons.tsx";
+import { ConfirmDialog } from "./dialog.tsx";
+import { Attachments } from "./files.tsx";
+import { Avatar, Labels, QUICK_REACTIONS, Text, Who, ago, emoji, showsLabels } from "./format.tsx";
+import { Menu } from "./menu.tsx";
+import { EditMessage } from "./message-edit.tsx";
+import { SecurityNotes, TrustChips } from "./trust.tsx";
 
 /** Whether you, or one of your profiles, wrote it. */
 export function mine(me: Actor | undefined, authorId: string | undefined) {
@@ -14,7 +17,7 @@ export function mine(me: Actor | undefined, authorId: string | undefined) {
 }
 
 /** A relative time with the exact one as its tooltip. */
-export function Time({ iso, className }: { iso: string; className?: string }) {
+export function Time({ iso, className }: { iso: string; className?: string | undefined }) {
   return (
     <time dateTime={iso} title={new Date(iso).toLocaleString()} className={`tabular-nums ${className ?? ""}`}>
       {ago(iso)}
@@ -34,11 +37,12 @@ export function MessageView({
 }: {
   message: Message;
   me: Actor | undefined;
-  manages?: boolean;
-  isRoot?: boolean;
+  manages?: boolean | undefined;
+  isRoot?: boolean | undefined;
 }) {
   const [picking, setPicking] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [editing, setEditing] = useState(false);
   const remove = useAction(true);
   if (message.deleted) {
     return (
@@ -58,7 +62,7 @@ export function MessageView({
   }
   const own = mine(me, message.by.id);
   const canDelete = own || (manages && me?.profile == null);
-  const react = (name: string, removing: boolean) => attempt(() => mutate(m.react, { id: message.id, emoji: name, remove: removing }, schemas.message));
+  const react = (name: string, removing: boolean) => attempt(() => write("react", { id: message.id, emoji: name, remove: removing }));
   return (
     <article className="flex gap-3 py-4">
       <Avatar handle={message.by.handle} />
@@ -68,11 +72,17 @@ export function MessageView({
           <div className="flex shrink-0 gap-0.5">
             <IconButton icon={FaceSmileIcon} label="Add reaction" expanded={picking} onClick={() => setPicking((p) => !p)} />
             {canDelete && (
-              <Menu label="Message actions" items={[{ label: "Delete message", danger: true, onSelect: () => setDeleting(true) }]} />
+              <Menu
+                label="Message actions"
+                items={[
+                  ...(own && !message.withheld ? [{ label: "Edit message", onSelect: () => setEditing(true) }] : []),
+                  { label: "Delete message", danger: true, onSelect: () => setDeleting(true) },
+                ]}
+              />
             )}
           </div>
         </div>
-        {message.withheld ? null : <Text text={message.text} />}
+        {message.withheld ? null : editing ? <EditMessage message={message} onDone={() => setEditing(false)} /> : <Text text={message.text} />}
         <SecurityNotes message={message} isRoot={isRoot} />
         <Attachments files={message.files} />
         {message.syncError && (
@@ -102,7 +112,7 @@ export function MessageView({
           remove.reset();
         }}
         onConfirm={async () => {
-          if (await remove.run(() => mutate(m.remove, { id: message.id }, schemas.message))) setDeleting(false);
+          if (await remove.run(() => write("remove", { id: message.id }))) setDeleting(false);
         }}
       >
         <p>Everyone sees that it was deleted{own ? "" : ", and by you"}. Replies stay in the thread.</p>
@@ -113,7 +123,7 @@ export function MessageView({
 }
 
 /** Author, time, edited, trust, and a link to the original on GitHub. */
-function MessageMeta({ message, className }: { message: Message; className?: string }) {
+function MessageMeta({ message, className }: { message: Message; className?: string | undefined }) {
   const url = message.provenance.url;
   return (
     <div className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm/7 ${className ?? ""}`}>

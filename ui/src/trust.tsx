@@ -1,6 +1,6 @@
-import type { Message } from "./api.js";
-import { Notice } from "./layout.js";
-import { Chip, flagged } from "./format.js";
+import type { Message } from "./types.ts";
+import { Notice } from "./layout.tsx";
+import { Chip, flagged } from "./format.tsx";
 
 /** Where a synced message came from, such as `acme/web`. */
 const repoOf = (message: Message) => message.provenance.repository ?? "its repository";

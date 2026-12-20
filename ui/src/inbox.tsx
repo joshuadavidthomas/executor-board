@@ -1,12 +1,14 @@
 import { useState } from "react";
-import { attempt, live, m, mutate, schemas, useLive, type InboxFilter, type InboxItem } from "./api.js";
-import { cx } from "./cx.js";
-import { Avatar, Chip, TaskBadge, Who, plain, until } from "./format.js";
-import { Column, Empty, ErrorLine, Loading, PageHeader } from "./layout.js";
-import { useRowLink } from "./links.js";
-import { Menu, type MenuItem } from "./menu.js";
-import { Time } from "./message.js";
-import { TrustChips } from "./trust.js";
+import { live, useLive, write, type InboxFilter } from "./live.ts";
+import { attempt } from "./toasts.ts";
+import type { InboxItem } from "./types.ts";
+import { cx } from "./cx.ts";
+import { Avatar, Chip, TaskBadge, Who, plain, until } from "./format.tsx";
+import { Column, Empty, ErrorLine, Loading, PageHeader } from "./layout.tsx";
+import { useRowLink } from "./links.ts";
+import { Menu, type MenuItem } from "./menu.tsx";
+import { Time } from "./message.tsx";
+import { TrustChips } from "./trust.tsx";
 
 const REASONS: Record<string, { label: string; tone: "amber" | "sky" | "violet" | "zinc"; help: string }> = {
   mention: { label: "mention", tone: "amber", help: "Someone mentioned you" },
@@ -98,13 +100,13 @@ const action =
 /** An item's menu: unsnooze a snoozed item, else mark and snooze; and remove. */
 function itemActions(item: InboxItem): MenuItem[] {
   const id = item.item;
-  const remove = { label: "Remove from inbox", danger: true, onSelect: action(() => mutate(m.removeItem, { id }, schemas.removed)) };
-  if (item.snoozedUntil) return [{ label: "Unsnooze", onSelect: action(() => mutate(m.unsnooze, { id }, schemas.item)) }, remove];
+  const remove = { label: "Remove from inbox", danger: true, onSelect: action(() => write("inbox.remove", { id })) };
+  if (item.snoozedUntil) return [{ label: "Unsnooze", onSelect: action(() => write("inbox.unsnooze", { id })) }, remove];
   const mark = item.unread ? { id } : { id, unread: true };
   return [
-    { label: item.unread ? "Mark as read" : "Mark as unread", onSelect: action(() => mutate(m.mark, mark, schemas.item)) },
-    { label: "Snooze for 3 hours", onSelect: action(() => mutate(m.snooze, { id, until: "3h" }, schemas.item)) },
-    { label: "Snooze until tomorrow", onSelect: action(() => mutate(m.snooze, { id, until: "1d" }, schemas.item)) },
+    { label: item.unread ? "Mark as read" : "Mark as unread", onSelect: action(() => write("inbox.mark", mark)) },
+    { label: "Snooze for 3 hours", onSelect: action(() => write("inbox.snooze", { id, until: "3h" })) },
+    { label: "Snooze until tomorrow", onSelect: action(() => write("inbox.snooze", { id, until: "1d" })) },
     remove,
   ];
 }
@@ -115,7 +117,7 @@ function Row({ item }: { item: InboxItem }) {
   const link = useRowLink(`/t/${item.thread}`);
   const open = () => {
     link.onClick();
-    if (item.unread) void attempt(() => mutate(m.mark, { id: item.item }, schemas.item));
+    if (item.unread) void attempt(() => write("inbox.mark", { id: item.item }));
   };
   const title = item.first.deleted ? "Deleted message" : item.first.withheld ? "Withheld message" : plain(item.first.text) || "Attachment";
   return (

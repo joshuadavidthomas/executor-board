@@ -1,16 +1,16 @@
-import { ArrowPathIcon, LockClosedIcon } from "@heroicons/react/16/solid";
-import { useRouter } from "@tanstack/react-router";
+import { LockClosedIcon } from "@heroicons/react/16/solid";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
-import { attempt, live, m, mutate, schemas, toast, useAction, useLive } from "./api.js";
-import { AccessPanel } from "./access.js";
-import { Button } from "./buttons.js";
-import { Composer } from "./composer.js";
-import { ConfirmDialog } from "./dialog.js";
-import { describeError } from "./errors.js";
-import { FollowButton } from "./follow.js";
-import { Column, Empty, ErrorLine, Meta, Notice, PageHeader } from "./layout.js";
-import { Menu } from "./menu.js";
-import { ThreadList } from "./thread-list.js";
+import { live, useLive, write } from "./live.ts";
+import { attempt, toast, useAction } from "./toasts.ts";
+import { AccessPanel } from "./access.tsx";
+import { Button } from "./buttons.tsx";
+import { Composer } from "./composer.tsx";
+import { ConfirmDialog } from "./dialog.tsx";
+import { FollowButton } from "./follow.tsx";
+import { Column, Empty, ErrorLine, Meta, Notice, PageHeader } from "./layout.tsx";
+import { Menu } from "./menu.tsx";
+import { ThreadList } from "./thread-list.tsx";
 
 export function ChannelView({ channel }: { channel: string }) {
   const { data, pending, error } = useLive(live.channel(channel));
@@ -20,11 +20,13 @@ export function ChannelView({ channel }: { channel: string }) {
   const manages = !subtree && (check.data?.can.includes("manage") ?? false);
   const [showAccess, setShowAccess] = useState(false);
   const threads = data?.threads ?? [];
+  // `board.task` says only the state; these say which open tasks still wait for an approval.
+  const unapproved = new Set((useLive(live.unapproved(channel)).data ?? []).map((t) => t.id));
 
   if (error && !data) {
     return (
       <Column>
-        <Empty title="Can't open this channel">{describeError(error)}</Empty>
+        <Empty title="Can't open this channel">{error}</Empty>
       </Column>
     );
   }
@@ -45,7 +47,7 @@ export function ChannelView({ channel }: { channel: string }) {
             name="message"
             placeholder={`Start a thread in #${channel}`}
             submitLabel="Post"
-            onSubmit={async (text, files) => Boolean(await attempt(() => mutate(m.post, { channel, text, files }, schemas.write)))}
+            onSubmit={async (text, files) => Boolean(await attempt(() => write("post", { channel, text, files })))}
           />
         )}
         {!subtree && !canPost && <Notice>You can read #{channel}, but not post here. Ask someone who manages it for access.</Notice>}
@@ -54,6 +56,7 @@ export function ChannelView({ channel }: { channel: string }) {
           className="mt-4"
           pending={pending}
           threads={threads}
+          unapproved={unapproved}
           showChannel={subtree}
           empty={subtree ? "Nothing in these channels yet." : canPost ? "Post the first one above, or have an agent post here with the board tools." : undefined}
         />
@@ -80,8 +83,8 @@ function ChannelHeader({
 }) {
   const follows = useLive(live.follows());
   const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
-  const repos = (useLive(live.sync()).data?.links ?? []).filter((l) => l.pulls === channel || l.issues === channel).map((l) => l.repo);
   const [deleting, setDeleting] = useState(false);
+  const navigate = useNavigate();
   const scope = channel.endsWith("/") ? " in this subtree" : "";
   return (
     <PageHeader
@@ -96,12 +99,6 @@ function ChannelHeader({
         <Meta>
           {isPrivate && <span>Private</span>}
           <span className="tabular-nums">{threads === undefined ? "\u00a0" : `${threads} thread${threads === 1 ? "" : "s"}${scope}`}</span>
-          {repos.length > 0 && (
-            <span className="inline-flex min-w-0 items-center gap-1" title="New issues, pull requests and comments arrive here as threads">
-              <ArrowPathIcon className="size-3.5 shrink-0 fill-zinc-400 dark:fill-zinc-500" aria-hidden="true" />
-              <span className="truncate">Synced with {repos.join(", ")}</span>
-            </span>
-          )}
         </Meta>
       }
       actions={
@@ -112,7 +109,15 @@ function ChannelHeader({
             </Button>
           )}
           <FollowButton target={{ channel }} following={following} followingLabel="Following" />
-          {manages && <Menu label="Channel actions" items={[{ label: "Delete channel", danger: true, onSelect: () => setDeleting(true) }]} />}
+          {manages && (
+            <Menu
+              label="Channel actions"
+              items={[
+                { label: "Task policies", onSelect: () => void navigate({ to: "/settings", search: { scope: channel } }) },
+                { label: "Delete channel", danger: true, onSelect: () => setDeleting(true) },
+              ]}
+            />
+          )}
           {manages && <DeleteChannelDialog channel={channel} open={deleting} onClose={() => setDeleting(false)} />}
         </>
       }
@@ -137,7 +142,7 @@ function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open
         onClose();
       }}
       onConfirm={async () => {
-        const done = await remove.run(() => mutate(m.removeChannel, { channel }, schemas.channelRemoved));
+        const done = await remove.run(() => write("channels.remove", { channel }));
         if (!done) return;
         onClose();
         toast(`Deleted #${done.path}.`);
@@ -145,7 +150,7 @@ function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open
       }}
     >
       <p>
-        Only an empty channel can go: no messages left, no channels under it, no GitHub repository syncing into it, and no open tasks.
+        Only an empty channel can go: no messages left, no channels under it, and no open tasks.
       </p>
       <p>Its finished tasks, follows and access settings go with it. This can't be undone.</p>
     </ConfirmDialog>

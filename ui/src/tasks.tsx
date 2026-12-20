@@ -1,12 +1,13 @@
 import { CheckIcon } from "@heroicons/react/16/solid";
 import { useState } from "react";
-import { approvalOf, live, useLive, type Task } from "./api.js";
-import { Button } from "./buttons.js";
-import { Chip, Labels, TaskBadge, Who, plain, showsLabels } from "./format.js";
-import { Empty, ErrorLine, Loading, PageHeader } from "./layout.js";
-import { useRowLink } from "./links.js";
-import { Time } from "./message.js";
-import { NewTaskForm } from "./task-form.js";
+import { live, useLive } from "./live.ts";
+import type { Task } from "./types.ts";
+import { Button } from "./buttons.tsx";
+import { Chip, Labels, TaskBadge, Who, plain, showsLabels } from "./format.tsx";
+import { Empty, ErrorLine, Loading, PageHeader } from "./layout.tsx";
+import { useRowLink } from "./links.ts";
+import { Time } from "./message.tsx";
+import { NewTaskForm } from "./task-form.tsx";
 
 const COLUMNS: { title: string; states: string[] }[] = [
   { title: "Ready", states: ["ready"] },
@@ -86,7 +87,7 @@ function Board({ tasks }: { tasks: Task[] }) {
 function Card({ task }: { task: Task }) {
   const link = useRowLink(`/t/${task.id}`);
   const text = task.message.deleted ? "Deleted task" : plain(task.message.text);
-  const waitsForApproval = task.approvalRequired && !approvalOf(task) && !["completed", "failed", "canceled"].includes(task.state);
+  const waitsForApproval = task.approvalRequired && !task.approval && !["completed", "failed", "canceled"].includes(task.state);
   return (
     <li
       role="link"

@@ -1,29 +1,34 @@
 import { useEffect } from "react";
 import { Link } from "@tanstack/react-router";
-import { attempt, live, m, mutate, peekRoot, schemas, useLive, type Actor, type Message } from "./api.js";
-import { TouchTarget } from "./buttons.js";
-import { Composer } from "./composer.js";
-import { FollowButton } from "./follow.js";
-import { plain } from "./format.js";
-import { Column, Empty, ErrorLine, Loading, Meta, PageHeader } from "./layout.js";
-import { MessageView } from "./message.js";
-import { TaskPanel } from "./task-panel.js";
+import { live, peekRoot, useLive, write } from "./live.ts";
+import { attempt } from "./toasts.ts";
+import type { Actor, Message } from "./types.ts";
+import { TouchTarget } from "./buttons.tsx";
+import { Composer } from "./composer.tsx";
+import { FollowButton } from "./follow.tsx";
+import { plain } from "./format.tsx";
+import { Column, Empty, ErrorLine, Loading, Meta, PageHeader } from "./layout.tsx";
+import { MessageView } from "./message.tsx";
+import { TaskPanel } from "./task-panel.tsx";
 
-/** Reading a thread marks its inbox item read, but only when it has something unread. */
+/**
+ * Reading a thread marks its inbox item read: only once the inbox has loaded
+ * and holds an unread item for it, by the item's own id. A thread that isn't
+ * in your inbox has nothing to mark, so nothing is sent.
+ */
 function useMarkRead(id: string, loaded: number) {
   const inbox = useLive(live.inbox("all"));
-  const item = inbox.data?.items.find((i) => i.thread === id);
-  const unread = item ? item.unread : inbox.data === undefined;
+  const item = inbox.data?.items.find((i) => i.thread === id && i.unread);
   useEffect(() => {
-    if (!unread || loaded === 0) return;
-    void mutate(m.mark, { id }, schemas.item).catch(() => undefined);
-  }, [id, unread, loaded]);
+    if (!item || loaded === 0) return;
+    void write("inbox.mark", { id: item.item }).catch(() => undefined);
+  }, [item?.item, loaded]);
 }
 
 export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
   const { data, pending, error } = useLive(live.thread(id));
   const follows = useLive(live.follows());
-  const loaded = data?.messages ?? [];
+  const loaded: readonly Message[] = data?.messages ?? [];
   // Until the thread arrives, show its first message from the list you came from.
   const peeked = pending ? peekRoot(id) : undefined;
   const messages = loaded.length ? loaded : peeked ? [peeked] : [];
@@ -71,7 +76,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
           name="reply"
           placeholder="Reply in this thread"
           submitLabel="Reply"
-          onSubmit={async (text, files) => Boolean(await attempt(() => mutate(m.reply, { id, text, files }, schemas.write)))}
+          onSubmit={async (text, files) => Boolean(await attempt(() => write("reply", { id, text, files })))}
         />
       </Column>
     </>

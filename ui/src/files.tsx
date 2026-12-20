@@ -1,7 +1,9 @@
 import { ArrowDownTrayIcon, DocumentIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import { useEffect, useState } from "react";
-import { fileUrl, toast, type FileRef } from "./api.js";
-import { TouchTarget } from "./buttons.js";
+import { fileUrl } from "./file-transfer.ts";
+import { toast } from "./toasts.ts";
+import type { FileRef } from "./types.ts";
+import { TouchTarget } from "./buttons.tsx";
 
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
