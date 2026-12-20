@@ -7,7 +7,8 @@
     "title": "Board"
   },
   "scripts": {
-    "test": "for f in tests/test-*.mts tests/access-test.mts tests/gaps-test.mts tests/sync-spec-test.mts; do echo \"== $f\"; tsx \"$f\" || exit 1; done"
+    "test": "for f in tests/test-*.mts tests/access-test.mts tests/gaps-test.mts tests/sync-spec-test.mts; do echo \"== $f\"; tsx \"$f\" || exit 1; done",
+    "preview": "npm --prefix dev/preview install --no-package-lock --no-audit --no-fund --silent && npm --prefix dev/preview run dev"
   },
   "dependencies": {
     "@heroicons/react": "2.2.0",
