@@ -1,6 +1,6 @@
 // The board to GitHub, with GitHub faked (tests/github.ts): a reply in a
 // synced thread goes out through its SendReply workflow after the write.
-// From legacy/tests sync-spec-test (what's queued, the echo, five attempts),
+// From master's sync-spec-test (what's queued, the echo, five attempts),
 // test-b 15 (dropped and already-copied replies) and 18 (edits, deletes and
 // mentions going out), test-d 31 (`syncError`) and test-g 37 (a copied
 // reply's provenance). The hourly sweep's restart of a stale send is new.

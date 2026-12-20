@@ -1,5 +1,5 @@
 // Inbox correctness: marks, added items, snoozes, waits, paging and pruned
-// cursors. From legacy/tests test-c-inbox-events (sections 19-24). Times come
+// cursors. From master's test-c-inbox-events (sections 19-24). Times come
 // from the test clock, so snoozes run out by advancing it.
 import { expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";

@@ -1,4 +1,4 @@
-// Removing a channel. From legacy/tests test-k-channel-remove; the
+// Removing a channel. From master's test-k-channel-remove; the
 // `channel_synced` refusal and the sync tables are in sync-board.test.ts.
 // channels.remove is page-only now, so agents get `page_only`
 // where legacy refused profiles with `remover_profile`.

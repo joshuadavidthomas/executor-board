@@ -1,6 +1,6 @@
 // The task state machine: the lease rule in TypeScript and SQL, and the
 // transition table's errors, as tables and through the tools. From
-// legacy/tests test-e-states.
+// master's test-e-states.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";

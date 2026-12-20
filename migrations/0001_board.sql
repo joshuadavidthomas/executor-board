@@ -1,6 +1,6 @@
 -- The board's foundation on apps 2: actors, channels, messages with their
 -- labels, reactions and mentions, the ordered event log, and access.
--- Folded from legacy/migrations 0001, 0004, 0007 (messages.no_sync) and 0012
+-- Folded from master's migrations 0001, 0004, 0007 (messages.no_sync) and 0012
 -- (messages.deleted_by). Tasks, inbox, files, sync, trust, risk and approvals
 -- come with their phases.
 

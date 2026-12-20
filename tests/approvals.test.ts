@@ -1,5 +1,5 @@
 // Approvals bound to a revision. ada (admin), bob and carol (approvers), dan
-// (a worker), eve (a member). From legacy/tests test-j-approvals, with the
+// (a worker), eve (a member). From master's test-j-approvals, with the
 // rules apps 2 changed: approving, revoking and configuring are page-only,
 // and a member may approve their own task unless the policy sets
 // `requireOtherApprover`. The trust section (untrusted GitHub roots) is in

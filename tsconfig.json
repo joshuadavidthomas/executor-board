@@ -28,7 +28,6 @@
     "dev"
   ],
   "exclude": [
-    "legacy",
     "node_modules"
   ]
 }

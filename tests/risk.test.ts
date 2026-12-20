@@ -1,6 +1,6 @@
 // The prompt-injection risk classifier's rules, with a fake scorer that the
 // tests drive by hand (tests/scoring.ts), so the order of a write and its
-// score is fixed. From legacy/tests test-i-risk, less the Clef request, the
+// score is fixed. From master's test-i-risk, less the Clef request, the
 // workflow's retries, risk.rescore and the sweep (risk-background.test.ts and
 // jobs.test.ts, on the real workflow) and GitHub content
 // (sync-board.test.ts). With its `message.posted` checks (56, 57): shadow

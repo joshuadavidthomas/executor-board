@@ -1,6 +1,6 @@
 // Risk scoring as the board runs it: each write starts the ScoreRisk
 // workflow, which asks Clef (faked as the app's HTTP client, tests/clef.ts)
-// through the linked classifier account. From legacy/tests test-i-risk:
+// through the linked classifier account. From master's test-i-risk:
 // the request's shape and the workflow's scoring (51), retries and backoff
 // (53), `risk.rescore`, no classifier linked (54), and how a low score
 // releases a held wake while enforce and shadow differ (56, 57). A superseded

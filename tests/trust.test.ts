@@ -1,5 +1,5 @@
 // Trust for inbound GitHub content (Vouch), with GitHub faked and a
-// VOUCHED.td (tests/github.ts). From legacy/tests test-h-trust 41 to 51,
+// VOUCHED.td (tests/github.ts). From master's test-h-trust 41 to 51,
 // with its `message.posted` checks: trusted content emits, quarantined and
 // denounced content doesn't. Legacy's `sync.retry` is gone: the hourly sweep
 // rereads lists, and saving a link rereads its list.

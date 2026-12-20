@@ -1,6 +1,6 @@
 // Task permissions: posting doesn't make or take work. ada (admin) makes
 // "work"; bob, cy and dan are plain members until granted. From
-// legacy/tests test-f-security, the task parts of test-a-leaks, and the
+// master's test-f-security, the task parts of test-a-leaks, and the
 // checks of the gaps-test script.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";

@@ -1,5 +1,5 @@
 // Access: grants, private scopes and permission checks, and what a private
-// channel keeps from members without `read`. Ported from legacy/tests
+// channel keeps from members without `read`. Ported from master's
 // access-test, test-a-leaks (sections 3, 4, 6, 7, 11) and test-f-security
 // (sections 2 to 4); the task, inbox, events, wait and sync checks there come
 // with their phases.

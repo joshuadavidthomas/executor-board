@@ -1,5 +1,5 @@
 // Files: uploads in parts, attaching, who may download, the upload sweep,
-// and the small message gaps of legacy/tests test-d-gaps (28-30, 32). Bytes
+// and the small message gaps of master's test-d-gaps (28-30, 32). Bytes
 // live in the app's file system; the sweep is given a recording stand-in for
 // it, since tests can't reach the board's own.
 import { expect, it } from "@effect/vitest";

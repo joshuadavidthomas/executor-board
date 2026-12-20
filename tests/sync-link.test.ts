@@ -1,5 +1,5 @@
 // Linking repositories, their webhooks at GitHub, and the board's GitHub
-// account, with GitHub faked (tests/github.ts). From legacy/tests test-a 5
+// account, with GitHub faked (tests/github.ts). From master's test-a 5
 // (who sees and changes links). The webhook's address, signature, delivery
 // ids and the account's link and unlink are new with apps 2.
 import { expect, it } from "@effect/vitest";

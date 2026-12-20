@@ -1,5 +1,5 @@
 // Event label filters, task paging, lapsed leases and private events. From
-// legacy/tests test-c-inbox-events (sections 25-27 and the private check).
+// master's test-c-inbox-events (sections 25-27 and the private check).
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";

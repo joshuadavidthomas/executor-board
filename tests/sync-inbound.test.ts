@@ -1,5 +1,5 @@
 // GitHub into the board, through the webhook with GitHub faked
-// (tests/github.ts). From legacy/tests sync-spec-test (threads, replies,
+// (tests/github.ts). From master's sync-spec-test (threads, replies,
 // labels, links), test-b 13 and 18's review edits (a GitHub edit holds a
 // task, a delete cancels it), test-b 17 (actor ids in filters), test-d 30
 // (`from`) and 34 (reading by link), test-g 36 and 38 (provenance), and
