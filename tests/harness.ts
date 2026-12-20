@@ -1,0 +1,80 @@
+/**
+ * The board under `apps/testing`, with helpers to call its tools as an agent
+ * (no call header, as `callTool` sends: the board treats it as an agent) or
+ * as the board's own page (`x-executor-call` with `kind: "request"`, as the
+ * host writes it for a person at the app's address).
+ */
+import * as Testing from "apps/testing";
+import { CALL_HEADER } from "apps/contract";
+import { Effect, Layer } from "effect";
+import { app } from "../index.ts";
+
+export const MIGRATIONS = new URL("../migrations", import.meta.url);
+
+export const makeBoard = (layer: Layer.Layer<never, unknown, unknown> = app as never) =>
+  Testing.make(layer, { migrations: MIGRATIONS, print: "errors" });
+
+export type Board = Effect.Success<ReturnType<typeof makeBoard>>;
+
+/** A refused call, as the caller receives it. */
+export type Refused = { readonly _tag: "BoardError"; readonly code: string; readonly message: string };
+
+/** A call's structured result, or the refusal it failed with. Dies on anything else, such as a defect. */
+export const call = (board: Board, name: string, args: unknown, as: string) =>
+  Effect.gen(function* () {
+    const result = yield* board.callTool(name, args, { as });
+    if (!result.isError) return result.structured as any;
+    const refused = JSON.parse(result.text ?? "null") as Refused | null;
+    if (refused?._tag !== "BoardError") return yield* Effect.die(new Error(`${name} failed: ${result.text}\n${result.errors.join("\n")}`));
+    return refused;
+  });
+
+/** The code a refused call failed with, or undefined when it succeeded. */
+export const codeOf = (result: unknown): string | undefined =>
+  typeof result === "object" && result !== null && (result as Refused)._tag === "BoardError" ? (result as Refused).code : undefined;
+
+const mcpBody = (name: string, args: unknown) =>
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: {
+      name,
+      arguments: args,
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { name: "board-tests", version: "1" },
+      },
+    },
+  });
+
+/** A tool call with the call header the host writes, `kind` and all. */
+export const callWithKind = (board: Board, kind: "request" | "tool" | "mcp", name: string, args: unknown, as: string) =>
+  Effect.gen(function* () {
+    const response = yield* board.fetch("/mcp", {
+      as,
+      init: {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2026-07-28",
+          "mcp-method": "tools/call",
+          "mcp-name": name,
+          [CALL_HEADER]: JSON.stringify({ invocation: "test", via: kind === "request" ? "request" : "call", reference: null, kind, name }),
+        },
+        body: mcpBody(name, args),
+      },
+    });
+    const reply = (yield* Effect.promise(() => response.json())) as {
+      result?: { isError?: boolean; structuredContent?: unknown; content?: Array<{ type: string; text?: string }> };
+      error?: { message: string };
+    };
+    if (!reply.result) return yield* Effect.die(new Error(reply.error?.message ?? "no result"));
+    if (!reply.result.isError) return reply.result.structuredContent as any;
+    return JSON.parse(reply.result.content?.find((b) => b.type === "text")?.text ?? "null") as Refused;
+  });
+
+/** The page: a person at the app's own address. */
+export const callAsPage = (board: Board, name: string, args: unknown, as: string) => callWithKind(board, "request", name, args, as);
