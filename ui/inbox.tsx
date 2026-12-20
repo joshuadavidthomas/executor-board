@@ -64,6 +64,22 @@ export function InboxView() {
   );
 }
 
+/** A menu action that runs `work`, reporting a failure. */
+const action = <T,>(work: () => Promise<T>) => () => void attempt(work);
+
+/** An item's menu: unsnooze a snoozed item, else mark and snooze; and remove. */
+function itemActions(item: InboxItem): MenuItem[] {
+  const id = item.item;
+  const remove = { label: "Remove from inbox", danger: true, onSelect: action(() => mutate(m.removeItem, { id }, schemas.removed)) };
+  if (item.snoozedUntil) return [{ label: "Unsnooze", onSelect: action(() => mutate(m.unsnooze, { id }, schemas.item)) }, remove];
+  const mark = item.unread ? { id } : { id, unread: true };
+  return [
+    { label: item.unread ? "Mark as read" : "Mark as unread", onSelect: action(() => mutate(m.mark, mark, schemas.item)) },
+    { label: "Snooze for 3 hours", onSelect: action(() => mutate(m.snooze, { id, until: "3h" }, schemas.item)) },
+    remove,
+  ];
+}
+
 function Row({ item }: { item: InboxItem }) {
   const latest = item.last ?? item.first;
   const task = item.first.labels["board.task"];
@@ -72,21 +88,7 @@ function Row({ item }: { item: InboxItem }) {
     link.onClick();
     if (item.unread) void attempt(() => mutate(m.mark, { id: item.item }, schemas.item));
   };
-  const actions: MenuItem[] = item.snoozedUntil
-    ? [{ label: "Unsnooze", onSelect: () => void attempt(() => mutate(m.unsnooze, { id: item.item }, schemas.item)) }]
-    : [
-        {
-          label: item.unread ? "Mark as read" : "Mark as unread",
-          onSelect: () =>
-            void attempt(() => mutate(m.mark, { id: item.item, ...(item.unread ? {} : { unread: true }) }, schemas.item)),
-        },
-        { label: "Snooze for 3 hours", onSelect: () => void attempt(() => mutate(m.snooze, { id: item.item, until: "3h" }, schemas.item)) },
-      ];
-  actions.push({
-    label: "Remove from inbox",
-    danger: true,
-    onSelect: () => void attempt(() => mutate(m.removeItem, { id: item.item }, schemas.removed)),
-  });
+  const actions = itemActions(item);
   return (
     <li
       role="link"

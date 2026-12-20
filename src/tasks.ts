@@ -22,12 +22,12 @@ import {
   type ActorRef,
   type Message,
 } from "./board.js";
-import { account, As, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
+import { account, As, transactAs, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
 import { can, hiddenChannels, loadAccess, readableClause, requireAccess, type Access } from "./access.js";
-import { actorsForHandle, canModify, describeActor, ensureActor, normalizeProfile, type Actor } from "./identity.js";
+import { actorsForHandle, canModify, describeActor, normalizeProfile, type Actor } from "./identity.js";
 import { deliverTask } from "./inbox.js";
-import { emitPosted, findIdempotent, insertMessage } from "./messages.js";
+import { emitPosted, findIdempotent, insertMessage, startThread } from "./messages.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
 
@@ -314,6 +314,20 @@ function actorRefs(sql: SqlReader, ids: string[]): Map<string, ActorRef> {
   return refs;
 }
 
+/** A prerequisite's state as `access` may see it; a lapsed claim reads as ready. */
+function needState(n: { state: string | null; lease_until: number | null; channel: string | null }, access: Access, now: number): string {
+  if (n.channel !== null && !can(access, n.channel, "read")) return "hidden";
+  if (n.state === "claimed" && (n.lease_until ?? 0) < now) return "ready";
+  return n.state ?? "missing";
+}
+
+function leaseOut(leaseUntil: number, now: number) {
+  return {
+    leaseUntil: new Date(leaseUntil).toISOString(),
+    leaseSecondsLeft: Math.max(0, Math.round((leaseUntil - now) / 1000)),
+  };
+}
+
 /** Tasks as `access` may see them: a prerequisite in a channel it can't read shows as `hidden`. */
 export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
   if (tasks.length === 0) return [];
@@ -330,13 +344,7 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
       ids,
     )
     .toArray()) {
-    const state =
-      n.channel !== null && !can(access, n.channel, "read")
-        ? "hidden"
-        : n.state === "claimed" && (n.lease_until ?? 0) < now
-          ? "ready"
-          : (n.state ?? "missing");
-    needs.set(n.task_id, [...(needs.get(n.task_id) ?? []), { id: n.needs_id, state }]);
+    needs.set(n.task_id, [...(needs.get(n.task_id) ?? []), { id: n.needs_id, state: needState(n, access, now) }]);
   }
   const refs = actorRefs(
     sql,
@@ -353,12 +361,7 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
       owner: ref(t.owner),
       ...(t.assignee ? { assignee: ref(t.assignee) } : {}),
       ...(held && t.holder ? { holder: ref(t.holder) } : {}),
-      ...(held && t.lease_until
-        ? {
-            leaseUntil: new Date(t.lease_until).toISOString(),
-            leaseSecondsLeft: Math.max(0, Math.round((t.lease_until - now) / 1000)),
-          }
-        : {}),
+      ...(held && t.lease_until ? leaseOut(t.lease_until, now) : {}),
       ...(t.result !== null ? { result: t.result } : {}),
       ...(t.reason !== null ? { reason: t.reason } : {}),
       ...(t.block_kind !== null ? { blockKind: t.block_kind } : {}),
@@ -439,8 +442,7 @@ export const create = mutation(
     output: S.Task,
   },
   async (ctx: M, input) => {
-    const result = ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
+    const result = transactAs(ctx, input.as, (sql, actor) => {
       expireLeases(sql, Date.now());
       if (input.id) {
         const extra = (["channel", "text", "labels", "files", "noSync", "idempotencyKey"] as const).filter((k) => input[k] !== undefined);
@@ -462,19 +464,8 @@ export const create = mutation(
         throw new BoardError("invalid_input", "Give `channel` and `text` for a new task, or `id` for an existing thread.");
       }
       const channel = validateChannel(input.channel);
-      const access = requireAccess(sql, actor, channel, "post");
-      if (Object.keys(input.labels ?? {}).length) requireAccess(sql, actor, channel, "label", access);
-      sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", channel, actor.id, Date.now());
-      const written = insertMessage(sql, actor, {
-        channel,
-        re: null,
-        replyTo: null,
-        text: input.text,
-        ...(input.labels ? { labels: input.labels } : {}),
-        ...(input.files ? { files: input.files } : {}),
-        ...(input.noSync ? { noSync: true } : {}),
-        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-      });
+      const { text, labels, files, noSync, idempotencyKey } = input;
+      const written = startThread(sql, actor, channel, { text, labels, files, noSync, idempotencyKey });
       if (!written.created) {
         // A retry returns the task the key made; a key that made a plain post can't make a task.
         const existing = findTask(sql, written.id);
@@ -528,8 +519,7 @@ export const createMany = mutation(
         `This plan needs ${units} units and one write holds ${limit}${input.idempotencyKey ? " with an idempotency key" : ""}. Each task, label, file and prerequisite counts one. Create it in several calls, earliest tasks first, and pass the ids from earlier calls in \`needs\`.`,
       );
     }
-    const result = ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
+    const result = transactAs(ctx, input.as, (sql, actor) => {
       expireLeases(sql, Date.now());
       if (input.idempotencyKey) {
         const plan = sql
@@ -746,8 +736,7 @@ export const claim = mutation(
   async (ctx: M, input) => {
     const lease = leaseMs(input.lease);
     if (input.id) {
-      const claimed = ctx.sql.transaction((sql) => {
-        const actor = ensureActor(sql, account(ctx), input.as);
+      const claimed = transactAs(ctx, input.as, (sql, actor) => {
         expireLeases(sql, Date.now());
         const task = getTask(sql, input.id!);
         // Anyone who can label in a task's channel can claim it by its id.
@@ -769,8 +758,7 @@ export const claim = mutation(
     const deadline = Date.now() + Math.min(Math.max(input.wait ?? 0, 0), MAX_WAIT_SECONDS) * 1000;
     let delay = 250;
     for (;;) {
-      const claimed = ctx.sql.transaction((sql) => {
-        const actor = ensureActor(sql, account(ctx), input.as);
+      const claimed = transactAs(ctx, input.as, (sql, actor) => {
         const now = Date.now();
         expireLeases(sql, now);
         const places = claimPlaces(sql, actor, input.channel!, input.from ?? []);
@@ -808,8 +796,7 @@ export const claim = mutation(
 
 /** Run `work` on a task you hold, inside one transaction. */
 function withClaim(ctx: M, input: { id: string; claim: string; as?: string }, work: (sql: SqlReader, actor: Actor, task: TaskRow) => TaskRow) {
-  return ctx.sql.transaction((sql) => {
-    const actor = ensureActor(sql, account(ctx), input.as);
+  return transactAs(ctx, input.as, (sql, actor) => {
     const now = Date.now();
     const task = getTask(sql, input.id);
     requireClaim(actor, task, input.claim, now);
@@ -819,8 +806,7 @@ function withClaim(ctx: M, input: { id: string; claim: string; as?: string }, wo
 
 /** Run `work` on a task you own or manage, inside one transaction. */
 function asOwner(ctx: M, input: { id: string; as?: string }, work: (sql: SqlReader, actor: Actor, task: TaskRow) => TaskRow) {
-  return ctx.sql.transaction((sql) => {
-    const actor = ensureActor(sql, account(ctx), input.as);
+  return transactAs(ctx, input.as, (sql, actor) => {
     expireLeases(sql, Date.now());
     const task = getTask(sql, input.id);
     requireOwner(sql, actor, task);

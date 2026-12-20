@@ -11,10 +11,10 @@ import {
   type Access,
 } from "./access.js";
 import { appendEvent, validateChannel } from "./board.js";
-import { account, As, type M, type Q } from "./common.js";
+import { account, As, transactAs, type M, type Q } from "./common.js";
 import { AccessList, Check } from "./schema.js";
 import { BoardError } from "./errors.js";
-import { describeActor, ensureActor, type Actor } from "./identity.js";
+import { describeActor, type Actor } from "./identity.js";
 
 const ScopeField = string({
   description: "`/` for the whole board, a channel such as `dev`, or a subtree such as `www/`",
@@ -144,6 +144,31 @@ export const check = query(
   },
 );
 
+/**
+ * Change access in a scope you manage, inside one transaction, then list the
+ * scope's grants. `validate` checks the scope before your permission.
+ */
+function changeAccess(
+  ctx: M,
+  input: { scope: string; as?: string },
+  work: (sql: SqlReader, actor: Actor, scope: string) => void,
+  validate: (scope: string) => string = validateScope,
+) {
+  transactAs(ctx, input.as, (sql, actor) => {
+    const scope = validate(input.scope);
+    requireManage(loadAccess(sql, actor), scope);
+    work(sql, actor, scope);
+  });
+  return accessList(ctx.sql, describeActor(account(ctx)).principal, input.scope);
+}
+
+/** A scope that can be made private: anything but the whole board. */
+function privateScope(raw: string): string {
+  const scope = validateScope(raw);
+  if (scope === "/") throw new BoardError("invalid_scope", "Make channels or subtrees private, not the whole board.");
+  return scope;
+}
+
 export const grant = mutation(
   {
     description:
@@ -156,11 +181,8 @@ export const grant = mutation(
     }),
     output: AccessList,
   },
-  async (ctx: M, input) => {
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const scope = validateScope(input.scope);
-      requireManage(loadAccess(sql, actor), scope);
+  async (ctx: M, input) =>
+    changeAccess(ctx, input, (sql, actor, scope) => {
       const grantee = principalFor(sql, input.to);
       if (input.can.length === 0) throw new BoardError("invalid_permission", "Name at least one permission.");
       const now = Date.now();
@@ -188,9 +210,7 @@ export const grant = mutation(
           payload: { scope, to: grantee.id, handle: grantee.handle, permissions: added },
         });
       }
-    });
-    return accessList(ctx.sql, describeActor(account(ctx)).principal, input.scope);
-  },
+    }),
 );
 
 export const revoke = mutation(
@@ -204,11 +224,8 @@ export const revoke = mutation(
     }),
     output: AccessList,
   },
-  async (ctx: M, input) => {
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const scope = validateScope(input.scope);
-      requireManage(loadAccess(sql, actor), scope);
+  async (ctx: M, input) =>
+    changeAccess(ctx, input, (sql, actor, scope) => {
       const grantee = principalFor(sql, input.from);
       const perms = input.can?.map((p) => p.trim().toLowerCase());
       const removed = sql
@@ -232,9 +249,7 @@ export const revoke = mutation(
           payload: { scope, from: grantee.id, handle: grantee.handle, permissions: removed },
         });
       }
-    });
-    return accessList(ctx.sql, describeActor(account(ctx)).principal, input.scope);
-  },
+    }),
 );
 
 export const setPrivate = mutation(
@@ -244,20 +259,19 @@ export const setPrivate = mutation(
     input: object({ scope: ScopeField, private: boolean(), as: As }),
     output: AccessList,
   },
-  async (ctx: M, input) => {
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const scope = validateScope(input.scope);
-      if (scope === "/") throw new BoardError("invalid_scope", "Make channels or subtrees private, not the whole board.");
-      requireManage(loadAccess(sql, actor), scope);
-      if (input.private) {
-        makePrivate(sql, actor, scope);
-      } else if (sql.exec("DELETE FROM private_scopes WHERE scope = ?", scope).rowsWritten > 0) {
-        appendEvent(sql, { type: "access.private", actor, channel: scopeBase(scope), payload: { scope, private: false } });
-      }
-    });
-    return accessList(ctx.sql, describeActor(account(ctx)).principal, input.scope);
-  },
+  async (ctx: M, input) =>
+    changeAccess(
+      ctx,
+      input,
+      (sql, actor, scope) => {
+        if (input.private) {
+          makePrivate(sql, actor, scope);
+        } else if (sql.exec("DELETE FROM private_scopes WHERE scope = ?", scope).rowsWritten > 0) {
+          appendEvent(sql, { type: "access.private", actor, channel: scopeBase(scope), payload: { scope, private: false } });
+        }
+      },
+      privateScope,
+    ),
 );
 
 export const accessTools = router(

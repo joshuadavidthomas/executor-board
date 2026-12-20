@@ -1,4 +1,4 @@
-import type { Infer, SqlReader } from "apps";
+import type { Infer, SqlReader, SqlRow } from "apps";
 import type * as S from "./schema.js";
 import { BoardError } from "./errors.js";
 import type { Actor } from "./identity.js";
@@ -242,49 +242,50 @@ const MENTION = /(^|[^\w@/])@(\[[^\]\s]+\]|[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0
 
 export type MentionResult = { text: string; mentioned: string[]; warnings: string[] };
 
+type Visible = { sql: string; bindings: string[] };
+type Found = { mentioned: Set<string>; warnings: string[] };
+
+/** `@[actor-id]`: kept as written, a mention when the id is a visible actor. */
+function mentionById(sql: SqlReader, visible: Visible, whole: string, target: string, found: Found): string {
+  const id = target.slice(1, -1);
+  const known = sql.exec(`SELECT 1 FROM actors a WHERE a.id = ? AND ${visible.sql}`, id, ...visible.bindings).toArray().length > 0;
+  if (known) found.mentioned.add(id);
+  else found.warnings.push(`@[${id}] names no actor on this board; it mentions no one.`);
+  return whole;
+}
+
+/** `@handle`: stored by id when it names exactly one visible actor, else left as plain text. */
+function mentionByHandle(sql: SqlReader, visible: Visible, whole: string, lead: string, target: string, found: Found): string {
+  const matches = sql
+    .exec<{ id: string }>(
+      `SELECT a.id FROM actors a WHERE a.handle_lower = ? AND ${visible.sql} LIMIT 2`,
+      target.toLowerCase(),
+      ...visible.bindings,
+    )
+    .toArray();
+  if (matches.length === 1) {
+    found.mentioned.add(matches[0]!.id);
+    return `${lead}@[${matches[0]!.id}]`;
+  }
+  found.warnings.push(
+    matches.length === 0
+      ? `@${target} matches no actor; it stays plain text.`
+      : `@${target} matches several actors; use @[actor-id] to pick one.`,
+  );
+  return whole;
+}
+
 /**
  * Resolve mentions among the actors the writer can see (`visible`, SQL over
  * alias `a`), so a write never reveals an actor `actors` wouldn't list.
  */
-export function resolveMentions(
-  sql: SqlReader,
-  text: string,
-  visible: { sql: string; bindings: string[] } = { sql: "1", bindings: [] },
-): MentionResult {
-  const mentioned = new Set<string>();
-  const warnings: string[] = [];
-  const parts = text.split(CODE);
-  const out = parts.map((part, index) => {
-    if (index % 2 === 1) return part; // code
-    return part.replace(MENTION, (whole, lead: string, target: string) => {
-      if (target.startsWith("[")) {
-        const id = target.slice(1, -1);
-        const known =
-          sql.exec(`SELECT 1 FROM actors a WHERE a.id = ? AND ${visible.sql}`, id, ...visible.bindings).toArray().length > 0;
-        if (known) mentioned.add(id);
-        else warnings.push(`@[${id}] names no actor on this board; it mentions no one.`);
-        return whole;
-      }
-      const matches = sql
-        .exec<{ id: string }>(
-          `SELECT a.id FROM actors a WHERE a.handle_lower = ? AND ${visible.sql} LIMIT 2`,
-          target.toLowerCase(),
-          ...visible.bindings,
-        )
-        .toArray();
-      if (matches.length === 1) {
-        mentioned.add(matches[0]!.id);
-        return `${lead}@[${matches[0]!.id}]`;
-      }
-      warnings.push(
-        matches.length === 0
-          ? `@${target} matches no actor; it stays plain text.`
-          : `@${target} matches several actors; use @[actor-id] to pick one.`,
-      );
-      return whole;
-    });
-  });
-  return { text: out.join(""), mentioned: [...mentioned], warnings };
+export function resolveMentions(sql: SqlReader, text: string, visible: Visible = { sql: "1", bindings: [] }): MentionResult {
+  const found: Found = { mentioned: new Set<string>(), warnings: [] };
+  const resolve = (whole: string, lead: string, target: string) =>
+    target.startsWith("[") ? mentionById(sql, visible, whole, target, found) : mentionByHandle(sql, visible, whole, lead, target, found);
+  // Odd parts are code, where nothing is a mention.
+  const out = text.split(CODE).map((part, index) => (index % 2 === 1 ? part : part.replace(MENTION, resolve)));
+  return { text: out.join(""), mentioned: [...found.mentioned], warnings: found.warnings };
 }
 
 export function renderText(stored: string, handles: Map<string, string>): string {
@@ -332,81 +333,71 @@ export function messageRows(sql: SqlReader, where: string, ...bindings: (string 
   return sql.exec<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM messages WHERE ${where}`, ...bindings).toArray();
 }
 
-/** Load labels, reactions, mentions and authors for rows in a few statements. */
-export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
-  if (rows.length === 0) return [];
-  const ids = JSON.stringify(rows.map((row) => row.id));
+/** Group rows by their message, mapping each to a value, in row order. */
+function byMessage<R extends { message_id: string }, V>(rows: R[], value: (row: R) => V): Map<string, V[]> {
+  const out = new Map<string, V[]>();
+  for (const row of rows) out.set(row.message_id, [...(out.get(row.message_id) ?? []), value(row)]);
+  return out;
+}
 
-  const labels = new Map<string, Record<string, string>>();
-  for (const l of sql
-    .exec<{ message_id: string; key: string; value: string }>(
-      `SELECT l.message_id, l.key, ${labelValueSql("l")} AS value FROM labels l
-       WHERE l.message_id IN (SELECT value FROM json_each(?)) ORDER BY l.key`,
-      ids,
-    )
-    .toArray()) {
-    const bag = labels.get(l.message_id) ?? {};
-    bag[l.key] = l.value;
-    labels.set(l.message_id, bag);
-  }
-
-  const reactions = new Map<string, Map<string, string[]>>();
-  const mentionIds = new Map<string, string[]>();
-  const actorIds = new Set(rows.map((row) => row.author));
-  for (const r of sql
-    .exec<{ message_id: string; emoji: string; actor: string }>(
-      "SELECT message_id, emoji, actor FROM reactions WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
-      ids,
-    )
-    .toArray()) {
-    const byEmoji = reactions.get(r.message_id) ?? new Map<string, string[]>();
-    byEmoji.set(r.emoji, [...(byEmoji.get(r.emoji) ?? []), r.actor]);
-    reactions.set(r.message_id, byEmoji);
-    actorIds.add(r.actor);
-  }
-  for (const m of sql
-    .exec<{ message_id: string; actor: string }>(
-      "SELECT message_id, actor FROM mentions WHERE message_id IN (SELECT value FROM json_each(?))",
-      ids,
-    )
-    .toArray()) {
-    mentionIds.set(m.message_id, [...(mentionIds.get(m.message_id) ?? []), m.actor]);
-    actorIds.add(m.actor);
-  }
-
-  const files = new Map<string, Message["files"]>();
-  for (const f of sql
-    .exec<{ id: string; message_id: string; name: string; content_type: string; size: number }>(
-      "SELECT id, message_id, name, content_type, size FROM files WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
-      ids,
-    )
-    .toArray()) {
-    files.set(f.message_id, [...(files.get(f.message_id) ?? []), { id: f.id, name: f.name, contentType: f.content_type, size: f.size }]);
-  }
-
-  const syncErrors = new Map(
-    sql
-      .exec<{ message_id: string; last_error: string | null }>(
-        // A later delivery that succeeds clears the error (sync.ts).
-        "SELECT message_id, last_error FROM sync_outbox WHERE status = 'failed' AND last_error IS NOT NULL AND message_id IN (SELECT value FROM json_each(?))",
-        ids,
-      )
-      .toArray()
-      .map((r) => [r.message_id, r.last_error!]),
-  );
-
+/** Actors by id, as a reference and as an author. */
+function loadActors(sql: SqlReader, ids: Set<string>) {
   const actors = new Map<string, ActorRef>();
   const authors = new Map<string, Author>();
   for (const a of sql
     .exec<{ id: string; handle: string; display_name: string | null; principal: string; profile: string | null }>(
       "SELECT id, handle, display_name, principal, profile FROM actors WHERE id IN (SELECT value FROM json_each(?))",
-      JSON.stringify([...actorIds]),
+      JSON.stringify([...ids]),
     )
     .toArray()) {
     const ref = { id: a.id, handle: a.handle, ...(a.display_name ? { displayName: a.display_name } : {}) };
     actors.set(a.id, ref);
     authors.set(a.id, { ...ref, principal: a.principal, ...(a.profile ? { profile: a.profile } : {}) });
   }
+  return { actors, authors };
+}
+
+/** A message's reactions, one entry per emoji in the order first used. */
+function groupReactions(rows: { emoji: string; actor: string }[], handle: (id: string) => string): Message["reactions"] {
+  const byEmoji = new Map<string, string[]>();
+  for (const r of rows) byEmoji.set(r.emoji, [...(byEmoji.get(r.emoji) ?? []), r.actor]);
+  return [...byEmoji].map(([emoji, by]) => ({ emoji, by: by.map(handle) }));
+}
+
+/** Load labels, reactions, mentions and authors for rows in a few statements. */
+export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
+  if (rows.length === 0) return [];
+  const ids = JSON.stringify(rows.map((row) => row.id));
+  const select = <R extends SqlRow>(query: string) => sql.exec<R>(query, ids).toArray();
+
+  const labelRows = select<{ message_id: string; key: string; value: string }>(
+    `SELECT l.message_id, l.key, ${labelValueSql("l")} AS value FROM labels l
+     WHERE l.message_id IN (SELECT value FROM json_each(?)) ORDER BY l.key`,
+  );
+  const reactionRows = select<{ message_id: string; emoji: string; actor: string }>(
+    "SELECT message_id, emoji, actor FROM reactions WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
+  );
+  const mentionRows = select<{ message_id: string; actor: string }>(
+    "SELECT message_id, actor FROM mentions WHERE message_id IN (SELECT value FROM json_each(?))",
+  );
+  const fileRows = select<{ id: string; message_id: string; name: string; content_type: string; size: number }>(
+    "SELECT id, message_id, name, content_type, size FROM files WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
+  );
+  const syncErrorRows = select<{ message_id: string; last_error: string | null }>(
+    // A later delivery that succeeds clears the error (sync.ts).
+    "SELECT message_id, last_error FROM sync_outbox WHERE status = 'failed' AND last_error IS NOT NULL AND message_id IN (SELECT value FROM json_each(?))",
+  );
+
+  const labels = byMessage(labelRows, (l) => [l.key, l.value] as const);
+  const reactions = byMessage(reactionRows, (r) => r);
+  const mentionIds = byMessage(mentionRows, (m) => m.actor);
+  const files = byMessage(fileRows, (f) => ({ id: f.id, name: f.name, contentType: f.content_type, size: f.size }));
+  const syncErrors = new Map(syncErrorRows.map((r) => [r.message_id, r.last_error!]));
+
+  const { actors, authors } = loadActors(
+    sql,
+    new Set([...rows.map((row) => row.author), ...reactionRows.map((r) => r.actor), ...mentionRows.map((m) => m.actor)]),
+  );
   const ref = (id: string): ActorRef => actors.get(id) ?? { id, handle: id };
   const handles = new Map([...actors].map(([id, a]) => [id, a.handle]));
 
@@ -421,11 +412,8 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
       // Every message that came in through sync is by a GitHub user.
       ...(row.author.startsWith("github:") ? { from: "github" } : {}),
       text: deleted ? "" : renderText(row.text, handles),
-      labels: labels.get(row.id) ?? {},
-      reactions: [...(reactions.get(row.id) ?? new Map<string, string[]>())].map(([emoji, by]) => ({
-        emoji,
-        by: by.map((id) => ref(id).handle),
-      })),
+      labels: Object.fromEntries(labels.get(row.id) ?? []),
+      reactions: groupReactions(reactions.get(row.id) ?? [], (id) => ref(id).handle),
       mentions: (mentionIds.get(row.id) ?? []).map(ref),
       blocks: deleted ? [] : (JSON.parse(row.blocks) as Message["blocks"]),
       files: deleted ? [] : (files.get(row.id) ?? []),

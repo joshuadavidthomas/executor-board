@@ -4,11 +4,26 @@ import { DatabaseSync } from "node:sqlite";
 import { readdirSync, readFileSync } from "node:fs";
 import { Effect } from "../node_modules/effect/dist/index.js";
 
-export function makeBoard() {
-  const db = new DatabaseSync(":memory:");
-  const dir = new URL("../migrations", import.meta.url).pathname;
-  for (const f of readdirSync(dir).sort()) db.exec(readFileSync(`${dir}/${f}`, "utf8"));
+const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
+
+/** Apply the migrations `only` keeps, in order: by default, every one. */
+export function migrate(db: DatabaseSync, only: (file: string) => boolean = () => true) {
+  for (const f of readdirSync(MIGRATIONS).sort().filter(only)) db.exec(readFileSync(`${MIGRATIONS}/${f}`, "utf8"));
+}
+
+/** A real transaction that refuses to nest, as apps runs one. */
+function realTransaction(db: DatabaseSync) {
   let depth = 0;
+  return (sql: any, w: any) => {
+    if (depth > 0) throw new Error("nested transaction");
+    depth++;
+    db.exec("BEGIN");
+    try { const r = w(sql); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } finally { depth--; }
+  };
+}
+
+/** `db` as the SQL apps hands an app; `transaction` runs one callback (by default in a real transaction). */
+export function sqlOver(db: DatabaseSync, transaction: (sql: any, w: any) => any = realTransaction(db)) {
   const sql: any = {
     exec(q: string, ...b: any[]) {
       const st = db.prepare(q);
@@ -19,13 +34,15 @@ export function makeBoard() {
       const r = st.run(...b);
       return { toArray: () => [], one: () => { throw new Error("none"); }, rowsWritten: Number(r.changes) };
     },
-    transaction(w: any) {
-      if (depth > 0) throw new Error("nested transaction");
-      depth++;
-      db.exec("BEGIN");
-      try { const r = w(sql); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } finally { depth--; }
-    },
+    transaction: (w: any) => transaction(sql, w),
   };
+  return sql;
+}
+
+export function makeBoard() {
+  const db = new DatabaseSync(":memory:");
+  migrate(db);
+  const sql = sqlOver(db);
   const calls: { method: string; url: string; body?: any }[] = [];
   let failGitHub = false;
   let nextComment = 5000;

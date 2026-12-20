@@ -77,24 +77,73 @@ function MobileMenuButton({ open, onClick }: { open: boolean; onClick: () => voi
 
 type Node = { path: string; name: string; depth: number; private?: boolean };
 
-function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; onClose: () => void }) {
-  const overview = useLive(live.overview());
-  const [adding, setAdding] = useState(false);
-  const [name, setName] = useState("");
-
-  // Show parents of nested channels, such as `www` above `www/production`.
+/** Channels as a tree: parents of nested channels too, such as `www` above `www/production`. */
+function channelTree(channels: readonly { path: string; private?: boolean }[]): Node[] {
   const nodes: Node[] = [];
   const seen = new Set<string>();
-  for (const c of overview.data?.channels ?? []) {
-    if (c.path.startsWith("zz-")) continue;
+  for (const c of channels.filter((c) => !c.path.startsWith("zz-"))) {
     const parts = c.path.split("/");
     parts.forEach((part, i) => {
       const p = parts.slice(0, i + 1).join("/");
       if (seen.has(p)) return;
       seen.add(p);
-      nodes.push({ path: p === c.path ? p : `${p}/`, name: part, depth: i, ...(p === c.path && c.private ? { private: true } : {}) });
+      const own = p === c.path;
+      nodes.push({ path: own ? p : `${p}/`, name: part, depth: i, ...(own && c.private ? { private: true } : {}) });
     });
   }
+  return nodes;
+}
+
+function ChannelItem({ node: n }: { node: Node }) {
+  return (
+    <li className="pl-(--indent)" style={{ "--indent": `${n.depth * 0.75}rem` } as React.CSSProperties}>
+      <NavLink to={`/c/${n.path}`} exact>
+        <span className="font-mono">
+          <span className="text-zinc-400">{n.depth === 0 ? "#" : "↳ "}</span>
+          {n.name}
+          {n.path.endsWith("/") && <span className="text-zinc-400">/</span>}
+        </span>
+        {n.private && <LockClosedIcon className="ml-1 inline size-3 align-[-1px]" aria-label="Private" />}
+      </NavLink>
+    </li>
+  );
+}
+
+function NewChannelForm({ name, setName, onClose }: { name: string; setName: (name: string) => void; onClose: () => void }) {
+  return (
+    <form
+      className="px-2 pb-2"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        const target = name.trim();
+        if (!target) return;
+        const made = await attempt(() => mutate(m.createChannel, { path: target }, schemas.channel));
+        if (!made) return;
+        setName("");
+        onClose();
+        void router.navigate({ to: `/c/${made.path}` });
+      }}
+    >
+      <input
+        autoFocus
+        name="channel"
+        aria-label="New channel path"
+        className="w-full rounded-lg bg-white px-2.5 py-1.5 font-mono text-base/6 ring-1 ring-zinc-950/10 placeholder:text-zinc-400 focus:outline-2 focus:-outline-offset-1 focus:outline-blue-500 sm:text-sm/6"
+        placeholder="team/topic"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+      />
+    </form>
+  );
+}
+
+function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; onClose: () => void }) {
+  const overview = useLive(live.overview());
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState("");
+
+  const nodes = channelTree(overview.data?.channels ?? []);
   const counts = overview.data?.tasks ?? {};
   const actionable = (counts.ready ?? 0) + (counts.blocked ?? 0);
 
@@ -137,45 +186,10 @@ function Sidebar({ me, open, onClose }: { me: Actor | undefined; open: boolean; 
           <PlusIcon className="size-4 fill-zinc-500" />
         </button>
       </div>
-      {adding && (
-        <form
-          className="px-2 pb-2"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            const target = name.trim();
-            if (!target) return;
-            const made = await attempt(() => mutate(m.createChannel, { path: target }, schemas.channel));
-            if (made) {
-              setName("");
-              setAdding(false);
-              void router.navigate({ to: `/c/${made.path}` });
-            }
-          }}
-        >
-          <input
-            autoFocus
-            name="channel"
-            aria-label="New channel path"
-            className="w-full rounded-lg bg-white px-2.5 py-1.5 font-mono text-base/6 ring-1 ring-zinc-950/10 placeholder:text-zinc-400 focus:outline-2 focus:-outline-offset-1 focus:outline-blue-500 sm:text-sm/6"
-            placeholder="team/topic"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setAdding(false)}
-          />
-        </form>
-      )}
+      {adding && <NewChannelForm name={name} setName={setName} onClose={() => setAdding(false)} />}
       <ul role="list" className="grid flex-1 content-start gap-0.5 overflow-y-auto px-2 pb-6">
         {nodes.map((n) => (
-          <li key={n.path} className="pl-(--indent)" style={{ "--indent": `${n.depth * 0.75}rem` } as React.CSSProperties}>
-            <NavLink to={`/c/${n.path}`} exact>
-              <span className="font-mono">
-                <span className="text-zinc-400">{n.depth === 0 ? "#" : "↳ "}</span>
-                {n.name}
-                {n.path.endsWith("/") && <span className="text-zinc-400">/</span>}
-              </span>
-              {n.private && <LockClosedIcon className="ml-1 inline size-3 align-[-1px]" aria-label="Private" />}
-            </NavLink>
-          </li>
+          <ChannelItem key={n.path} node={n} />
         ))}
         {overview.data?.channels.length === 0 && <li className="px-2.5 py-2 text-sm/6 text-zinc-500">No channels yet.</li>}
       </ul>

@@ -15,6 +15,7 @@ import type { Actor } from "./identity.js";
 import { deliverMessage } from "./inbox.js";
 import { attachFiles } from "./files.js";
 import { hiddenChannels, isPrivate, loadAccess, requireAccess, visibleActorClause } from "./access.js";
+import { onRootDeleted, onRootEdited } from "./tasks.js";
 
 export type PostInput = {
   channel: string;
@@ -61,6 +62,37 @@ export function findIdempotent(
 }
 
 /** Insert a root or reply with its labels and mentions. Runs inside a transaction. */
+export type Written = ReturnType<typeof insertMessage>;
+
+/** What a post, reply or task's root takes beyond where it goes. */
+export type WriteInput = Pick<PostInput, "text" | "labels" | "blocks" | "files" | "noSync" | "idempotencyKey">;
+
+/** Insert a message at `place`, passing on only the options given. */
+export function insertWrite(sql: SqlReader, actor: Actor, place: Pick<PostInput, "channel" | "re" | "replyTo">, input: WriteInput) {
+  return insertMessage(sql, actor, {
+    ...place,
+    text: input.text,
+    ...(input.labels ? { labels: input.labels } : {}),
+    ...(input.blocks ? { blocks: input.blocks } : {}),
+    ...(input.files ? { files: input.files } : {}),
+    ...(input.noSync ? { noSync: true } : {}),
+    ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+  });
+}
+
+/** Posting takes `post` in the channel; setting labels takes `label` too. */
+export function requirePost(sql: SqlReader, actor: Actor, channel: string, labels?: Readonly<Record<string, string>>) {
+  const access = requireAccess(sql, actor, channel, "post");
+  if (Object.keys(labels ?? {}).length) requireAccess(sql, actor, channel, "label", access);
+}
+
+/** Start a thread in a validated channel, creating the channel on its first post. */
+export function startThread(sql: SqlReader, actor: Actor, channel: string, input: WriteInput) {
+  requirePost(sql, actor, channel, input.labels);
+  sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", channel, actor.id, Date.now());
+  return insertWrite(sql, actor, { channel, re: null, replyTo: null }, input);
+}
+
 export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
   const existing = findIdempotent(sql, actor, input.idempotencyKey, { channel: input.channel, re: input.re });
   if (existing) return { id: existing, warnings: [], created: false, cursor: "" };
@@ -139,3 +171,35 @@ export function emitPosted(ctx: M, actor: Actor, message: Message) {
   );
 }
 
+type ChangedRow = { id: string; channel: string; re: string | null; revision: number };
+
+/** Record an edit already written to `row`. Editing a task's root holds the task. */
+export function recordEdited(sql: SqlReader, row: ChangedRow, actor: Actor) {
+  appendEvent(sql, {
+    type: "message.edited",
+    actor,
+    channel: row.channel,
+    messageId: row.id,
+    threadId: row.re ?? row.id,
+    payload: { revision: row.revision + 1 },
+  });
+  if (row.re === null) onRootEdited(sql, row.id, actor);
+}
+
+/**
+ * Tombstone a message: clear its text, blocks, labels, reactions and mentions.
+ * Attachments stay stored. Deleting a task's root cancels the task.
+ */
+export function tombstone(sql: SqlReader, row: ChangedRow, actor: Actor) {
+  sql.exec("UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ? WHERE id = ?", Date.now(), row.id);
+  for (const table of ["labels", "reactions", "mentions"]) sql.exec(`DELETE FROM ${table} WHERE message_id = ?`, row.id);
+  appendEvent(sql, {
+    type: "message.deleted",
+    actor,
+    channel: row.channel,
+    messageId: row.id,
+    threadId: row.re ?? row.id,
+    payload: { revision: row.revision + 1 },
+  });
+  if (row.re === null) onRootDeleted(sql, row.id, actor);
+}

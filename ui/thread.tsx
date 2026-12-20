@@ -1,13 +1,23 @@
 import { useEffect } from "react";
 import { Link } from "@tanstack/react-router";
 import { attempt, live, m, mutate, peekRoot, schemas, useLive, type Actor, type Task } from "./api.js";
-import { Button, Column, Composer, Empty, ErrorLine, Loading, MessageView, PageHeader } from "./components.js";
+import { Button, Column, Composer, Empty, ErrorLine, FollowButton, Loading, MessageView, PageHeader } from "./components.js";
 import { TaskBadge, Who, ago, plain } from "./format.js";
+
+/** Reading a thread marks its inbox item read, but only when it has something unread. */
+function useMarkRead(id: string, loaded: number) {
+  const inbox = useLive(live.inbox("all"));
+  const item = inbox.data?.items.find((i) => i.thread === id);
+  const unread = item ? item.unread : inbox.data === undefined;
+  useEffect(() => {
+    if (!unread || loaded === 0) return;
+    void mutate(m.mark, { id }, schemas.item).catch(() => undefined);
+  }, [id, unread, loaded]);
+}
 
 export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
   const { data, pending, error } = useLive(live.thread(id));
   const follows = useLive(live.follows());
-  const inbox = useLive(live.inbox("all"));
   const loaded = data?.messages ?? [];
   // Until the thread arrives, show its first message from the list you came from.
   const peeked = pending ? peekRoot(id) : undefined;
@@ -15,13 +25,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
   const root = messages[0];
   const following = follows.data?.threads.some((t) => t.thread === id) ?? false;
 
-  // Reading a thread marks its inbox item read, but only when it has something unread.
-  const item = inbox.data?.items.find((i) => i.thread === id);
-  const unread = item ? item.unread : inbox.data === undefined;
-  useEffect(() => {
-    if (!unread || loaded.length === 0) return;
-    void mutate(m.mark, { id }, schemas.item).catch(() => undefined);
-  }, [id, unread, loaded.length]);
+  useMarkRead(id, loaded.length);
 
   if (!root) {
     return pending ? (
@@ -45,9 +49,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
           </>
         }
         actions={
-          <Button onClick={() => void attempt(() => mutate(following ? m.unfollow : m.follow, { thread: id }, schemas.followed))}>
-            {following ? "Unfollow" : "Follow"}
-          </Button>
+          <FollowButton target={{ thread: id }} following={following} followingLabel="Unfollow" />
         }
       />
       <Column>

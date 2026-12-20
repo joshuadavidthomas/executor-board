@@ -13,12 +13,11 @@ import {
 } from "apps";
 import { can, loadAccess, requireAccess, type Access } from "./access.js";
 import { appendEvent, getMessageRow, hydrateOne, validateChannel } from "./board.js";
-import { account, As, BOARD_ACTOR, type M, type Q } from "./common.js";
+import { account, As, transactAs, BOARD_ACTOR, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
 import { githubApi, verifySignature, type GitHubAccount } from "./github.js";
-import { describeActor, ensureActor, type Actor } from "./identity.js";
-import { emitPosted, insertMessage } from "./messages.js";
-import { onRootDeleted, onRootEdited } from "./tasks.js";
+import { describeActor, type Actor } from "./identity.js";
+import { emitPosted, insertMessage, recordEdited, tombstone } from "./messages.js";
 import type { requirements } from "./requirements.js";
 import { SyncCopies, SyncStatus } from "./schema.js";
 
@@ -168,19 +167,20 @@ type Item = {
   pull_request?: { merged_at?: string | null };
 };
 
+/** A pull request's state label. */
+function pullState(item: Item): string {
+  if (item.merged || item.merged_at || item.pull_request?.merged_at) return "merged";
+  if (item.state === "closed") return "closed";
+  return item.draft ? "draft" : "open";
+}
+
 /** The spec's root labels for an issue or a pull request. */
 function itemLabels(repo: string, item: Item, isPull: boolean) {
-  const set: Record<string, string> = {};
+  const set: Record<string, string> = isPull
+    ? { pr: `${repo}#${item.number}`, state: pullState(item) }
+    : { issue: `${repo}#${item.number}`, state: item.state === "closed" ? "closed" : "open" };
+  if (isPull && item.head?.sha) set.head = item.head.sha;
   const replace: string[] = [];
-  if (isPull) {
-    set.pr = `${repo}#${item.number}`;
-    const merged = item.merged || Boolean(item.merged_at) || Boolean(item.pull_request?.merged_at);
-    set.state = merged ? "merged" : item.state === "closed" ? "closed" : item.draft ? "draft" : "open";
-    if (item.head?.sha) set.head = item.head.sha;
-  } else {
-    set.issue = `${repo}#${item.number}`;
-    set.state = item.state === "closed" ? "closed" : "open";
-  }
   if (item.labels) {
     replace.push("tag.");
     for (const l of item.labels) {
@@ -230,32 +230,13 @@ function editSynced(sql: SqlReader, id: string, rawText: string, actor: Actor) {
   const text = rawText.slice(0, 10_000);
   if (row.deleted_at !== null || row.text === text) return;
   sql.exec("UPDATE messages SET text = ?, revision = revision + 1, edited_at = ? WHERE id = ?", text, Date.now(), id);
-  appendEvent(sql, {
-    type: "message.edited",
-    actor,
-    channel: row.channel,
-    messageId: id,
-    threadId: row.re ?? row.id,
-    payload: { revision: row.revision + 1 },
-  });
-  if (row.re === null) onRootEdited(sql, id, actor);
+  recordEdited(sql, row, actor);
 }
 
 /** Tombstone a synced message, as a delete by its GitHub author. Deleting a task's root cancels the task. */
 function deleteSynced(sql: SqlReader, id: string, actor: Actor) {
   const row = getMessageRow(sql, id);
-  if (row.deleted_at !== null) return;
-  sql.exec("UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ? WHERE id = ?", Date.now(), id);
-  for (const table of ["labels", "reactions", "mentions"]) sql.exec(`DELETE FROM ${table} WHERE message_id = ?`, id);
-  appendEvent(sql, {
-    type: "message.deleted",
-    actor,
-    channel: row.channel,
-    messageId: id,
-    threadId: row.re ?? row.id,
-    payload: { revision: row.revision + 1 },
-  });
-  if (row.re === null) onRootDeleted(sql, id, actor);
+  if (row.deleted_at === null) tombstone(sql, row, actor);
 }
 
 type Posted = { actor: Actor; id: string };
@@ -357,87 +338,103 @@ const REVIEW_STATES: Record<string, string> = {
   dismissed: "Dismissed a review",
 };
 
+/** One delivery being applied: its repository, action and payload, and the messages it posted. */
+type Applying = { sql: SqlReader; repo: string; action: string; payload: Delivery; posted: Posted[] };
+
+/** Find or start an item's thread; when the item itself was edited, edit its root to match. */
+function syncRoot(d: Applying, item: Item, isPull: boolean) {
+  const root = threadFor(d.sql, d.repo, item, isPull, d.posted, d.payload.sender);
+  if (root && d.action === "edited") editSynced(d.sql, root, rootText(item, isPull), githubActor(d.sql, item.user));
+}
+
+/** Mirror a created, edited or deleted comment as a reply in the thread. */
+function syncComment(d: Applying, number: number, root: string, kind: CopyKind, c: Comment, text: string) {
+  const { sql, repo, action } = d;
+  if (isOurs(sql, repo, number, kind, c)) return;
+  if (action === "created") replyFor(sql, repo, number, root, kind, c, text, d.posted);
+  const id = copyOf(sql, repo, kind, c.id);
+  if (!id) return;
+  if (action === "edited") editSynced(sql, id, text, githubActor(sql, c.user));
+  if (action === "deleted") deleteSynced(sql, id, githubActor(sql, c.user));
+}
+
+function onIssues(d: Applying) {
+  const { sql, repo, payload } = d;
+  const issue = payload.issue;
+  // Pull requests arrive as `pull_request` events too; skip their issue twin.
+  if (!issue || issue.pull_request) return;
+  if (d.action !== "deleted") return syncRoot(d, issue, false);
+  // A deleted issue leaves a tombstone; never start a thread for one.
+  const root = copyOf(sql, repo, "issue", issue.number);
+  if (root) deleteSynced(sql, root, githubActor(sql, payload.sender ?? issue.user));
+}
+
+function onPullRequest(d: Applying) {
+  if (d.payload.pull_request) syncRoot(d, d.payload.pull_request, true);
+}
+
+function onIssueComment(d: Applying) {
+  const { issue, comment: c } = d.payload;
+  if (!issue || !c) return;
+  const root = threadFor(d.sql, d.repo, issue, Boolean(issue.pull_request), d.posted, d.payload.sender);
+  if (!root) return;
+  const text = `${(c.body ?? "").trim() || "_Empty comment._"}\n\n[Comment on GitHub](${c.html_url})`;
+  syncComment(d, issue.number, root, "comment", c, text);
+}
+
+function onReviewComment(d: Applying) {
+  const { pull_request: pr, comment: c } = d.payload;
+  if (!pr || !c) return;
+  const root = threadFor(d.sql, d.repo, pr, true, d.posted, d.payload.sender);
+  if (!root) return;
+  const where = c.path ? `\`${c.path}${c.line ? `:${c.line}` : ""}\`\n\n` : "";
+  const text = `${where}${(c.body ?? "").trim() || "_Empty comment._"}\n\n[Review comment on GitHub](${c.html_url})`;
+  syncComment(d, pr.number, root, "review_comment", c, text);
+}
+
+function onReview(d: Applying) {
+  const { sql, repo, action, payload } = d;
+  const { pull_request: pr, review: r } = payload;
+  if (!pr || !r) return;
+  const root = threadFor(sql, repo, pr, true, d.posted, payload.sender);
+  if (!root) return;
+  const state = r.state.toLowerCase();
+  const reviewer = githubActor(sql, r.user);
+  const body = (r.body ?? "").trim();
+  const text = `**${REVIEW_STATES[state] ?? "Reviewed"}**${body ? `\n\n${body}` : ""}\n\n[Review on GitHub](${r.html_url})`;
+  if (action === "submitted") {
+    if (state === "approved" || state === "changes_requested") applyLabels(sql, root, { review: state }, [], [], reviewer);
+    // A bare "commented" review only wraps inline comments, which arrive on their own.
+    if (state !== "commented" || body) replyFor(sql, repo, pr.number, root, "review", r, text, d.posted);
+  }
+  if (action === "edited") {
+    const id = copyOf(sql, repo, "review", r.id);
+    if (id) editSynced(sql, id, text, reviewer);
+  }
+  if (action === "dismissed") applyLabels(sql, root, {}, [], ["review"], payload.sender ? githubActor(sql, payload.sender) : reviewer);
+}
+
+/** The GitHub events the board syncs, each with its handler. */
+const HANDLERS = new Map<string, (d: Applying) => void>([
+  ["issues", onIssues],
+  ["issue_comment", onIssueComment],
+  ["pull_request", onPullRequest],
+  ["pull_request_review", onReview],
+  ["pull_request_review_comment", onReviewComment],
+]);
+
 /** Apply one verified delivery inside a transaction. Returns new messages to announce. */
 export function applyDelivery(sql: SqlReader, event: string, payload: Delivery): Posted[] {
   const repo = payload.repository?.full_name.toLowerCase();
+  const handler = HANDLERS.get(event);
   if (!repo || !repoRow(sql, repo)) return [];
   const posted: Posted[] = [];
-  const action = payload.action ?? "";
-
-  if (event === "issues" && payload.issue) {
-    // Pull requests arrive as `pull_request` events too; skip their issue twin.
-    if (payload.issue.pull_request) return [];
-    if (action === "deleted") {
-      // A deleted issue leaves a tombstone; never start a thread for one.
-      const root = copyOf(sql, repo, "issue", payload.issue.number);
-      if (root) deleteSynced(sql, root, githubActor(sql, payload.sender ?? payload.issue.user));
-      return posted;
-    }
-    const root = threadFor(sql, repo, payload.issue, false, posted, payload.sender);
-    if (root && action === "edited") editSynced(sql, root, rootText(payload.issue, false), githubActor(sql, payload.issue.user));
-    return posted;
-  }
-
-  if (event === "pull_request" && payload.pull_request) {
-    const root = threadFor(sql, repo, payload.pull_request, true, posted, payload.sender);
-    if (root && action === "edited") editSynced(sql, root, rootText(payload.pull_request, true), githubActor(sql, payload.pull_request.user));
-    return posted;
-  }
-
-  if (event === "issue_comment" && payload.issue && payload.comment) {
-    const isPull = Boolean(payload.issue.pull_request);
-    const root = threadFor(sql, repo, payload.issue, isPull, posted, payload.sender);
-    if (!root) return posted;
-    const c = payload.comment;
-    if (isOurs(sql, repo, payload.issue.number, "comment", c)) return posted;
-    const text = `${(c.body ?? "").trim() || "_Empty comment._"}\n\n[Comment on GitHub](${c.html_url})`;
-    if (action === "created") replyFor(sql, repo, payload.issue.number, root, "comment", c, text, posted);
-    const id = copyOf(sql, repo, "comment", c.id);
-    if (id && action === "edited") editSynced(sql, id, text, githubActor(sql, c.user));
-    if (id && action === "deleted") deleteSynced(sql, id, githubActor(sql, c.user));
-    return posted;
-  }
-
-  if (event === "pull_request_review" && payload.pull_request && payload.review) {
-    const root = threadFor(sql, repo, payload.pull_request, true, posted, payload.sender);
-    if (!root) return posted;
-    const r = payload.review;
-    const state = r.state.toLowerCase();
-    const reviewer = githubActor(sql, r.user);
-    const body = (r.body ?? "").trim();
-    const text = `**${REVIEW_STATES[state] ?? "Reviewed"}**${body ? `\n\n${body}` : ""}\n\n[Review on GitHub](${r.html_url})`;
-    if (action === "submitted") {
-      if (state === "approved" || state === "changes_requested") applyLabels(sql, root, { review: state }, [], [], reviewer);
-      // A bare "commented" review only wraps inline comments, which arrive on their own.
-      if (state !== "commented" || body) replyFor(sql, repo, payload.pull_request.number, root, "review", r, text, posted);
-    }
-    if (action === "edited") {
-      const id = copyOf(sql, repo, "review", r.id);
-      if (id) editSynced(sql, id, text, reviewer);
-    }
-    if (action === "dismissed") applyLabels(sql, root, {}, [], ["review"], payload.sender ? githubActor(sql, payload.sender) : reviewer);
-    return posted;
-  }
-
-  if (event === "pull_request_review_comment" && payload.pull_request && payload.comment) {
-    const root = threadFor(sql, repo, payload.pull_request, true, posted, payload.sender);
-    if (!root) return posted;
-    const c = payload.comment;
-    if (isOurs(sql, repo, payload.pull_request.number, "review_comment", c)) return posted;
-    const where = c.path ? `\`${c.path}${c.line ? `:${c.line}` : ""}\`\n\n` : "";
-    const text = `${where}${(c.body ?? "").trim() || "_Empty comment._"}\n\n[Review comment on GitHub](${c.html_url})`;
-    if (action === "created") replyFor(sql, repo, payload.pull_request.number, root, "review_comment", c, text, posted);
-    const id = copyOf(sql, repo, "review_comment", c.id);
-    if (id && action === "edited") editSynced(sql, id, text, githubActor(sql, c.user));
-    if (id && action === "deleted") deleteSynced(sql, id, githubActor(sql, c.user));
-    return posted;
-  }
+  handler?.({ sql, repo, action: payload.action ?? "", payload, posted });
   return posted;
 }
 
 type AppHookContext = WebhookContext<typeof requirements, "app">;
 const empty = object({});
-const EVENTS = new Set(["issues", "issue_comment", "pull_request", "pull_request_review", "pull_request_review_comment"]);
 
 /**
  * GitHub's deliveries. The operator adds one webhook per synced repository
@@ -469,7 +466,7 @@ export const githubWebhook = {
       return new Response("bad signature", { status: 401 });
     }
     const event = request.headers.get("x-github-event") ?? "";
-    if (!EVENTS.has(event)) return new Response(null, { status: 204 });
+    if (!HANDLERS.has(event)) return new Response(null, { status: 204 });
     const payload = JSON.parse(new TextDecoder().decode(body)) as Delivery;
     const posted = ctx.sql.transaction((sql) => applyDelivery(sql, event, payload));
     for (const p of posted) emitPosted(ctx as unknown as M, p.actor, hydrateOne(ctx.sql, p.id));
@@ -772,8 +769,7 @@ export const link = mutation(
     }
     // The token must see the repository.
     await githubApi(ctx.fetch, gh, "GET", `/repos/${repo}`);
-    ctx.sql.transaction((sql) => {
-      const me = ensureActor(sql, account(ctx), input.as);
+    transactAs(ctx, input.as, (sql, me) => {
       // Grants or the link may have changed while GitHub answered.
       requireSync(sql);
       const now = Date.now();
@@ -807,8 +803,7 @@ export const unlink = mutation(
   },
   async (ctx: M, input) => {
     const repo = normalizeRepo(input.repo);
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
+    transactAs(ctx, input.as, (sql, actor) => {
       const row = repoRow(sql, repo);
       if (!row) return;
       for (const c of new Set([row.pulls_channel, row.issues_channel].filter((c): c is string => Boolean(c)))) {

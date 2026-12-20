@@ -1,28 +1,20 @@
 import { DatabaseSync } from "node:sqlite";
-import { readdirSync, readFileSync } from "node:fs";
+import { migrate, sqlOver } from "./harness.mts";
 import { applyDelivery, queueOutbound, deliverOutbound, messageForLink } from "../src/sync.ts";
 import { hydrateOne } from "../src/board.ts";
 import { insertMessage } from "../src/messages.ts";
 
 const db = new DatabaseSync(":memory:");
-const dir = new URL("../migrations", import.meta.url).pathname;
-const files = readdirSync(dir).sort();
-for (const f of files.filter((f) => f < "0007")) db.exec(readFileSync(`${dir}/${f}`, "utf8"));
+migrate(db, (f) => f < "0007");
 // An old-style link and item, to check the migration carries them over.
 db.exec("INSERT INTO sync_links VALUES ('old', 'github', 'acme/old', 'x', 0)");
 db.exec("INSERT INTO sync_items VALUES ('msg_old', 'github', 'acme/old', 3, 0, 0)");
-db.exec(readFileSync(`${dir}/0007_sync_spec.sql`, "utf8"));
+migrate(db, (f) => f === "0007_sync_spec.sql");
 const out: any = {};
 out.migrated = { repos: db.prepare("SELECT repo, pulls_channel, issues_channel, send_replies FROM sync_repos").all(), copies: db.prepare("SELECT * FROM sync_copies").all() };
 
-const sql: any = {
-  exec(q: string, ...b: any[]) {
-    const st = db.prepare(q);
-    if (/^\s*(SELECT|WITH)/i.test(q) || /RETURNING/i.test(q)) { const rows = st.all(...b); return { toArray: () => rows, one: () => { if (rows.length !== 1) throw new Error("one: " + q); return rows[0]; }, rowsWritten: rows.length }; }
-    const r = st.run(...b); return { toArray: () => [], one: () => { throw new Error("none"); }, rowsWritten: Number(r.changes) };
-  },
-  transaction(w: any) { return w(sql); },
-};
+// A transaction here just runs its callback, without BEGIN/COMMIT.
+const sql = sqlOver(db, (sql, w) => w(sql));
 db.exec("INSERT INTO sync_repos VALUES ('github', 'acme/web', 'prs', 'issues', 1, 'x', 0)");
 db.exec("INSERT INTO actors (id, principal, profile, handle, handle_lower, display_name, created_at, updated_at) VALUES ('executor:ada', 'executor:ada', NULL, 'ada', 'ada', NULL, 0, 0)");
 db.exec("INSERT INTO actors (id, principal, profile, handle, handle_lower, display_name, created_at, updated_at) VALUES ('executor:octocat', 'executor:octocat', NULL, 'octocat', 'octocat', NULL, 0, 0)");

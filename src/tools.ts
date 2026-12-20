@@ -44,18 +44,29 @@ import {
   requireAccess,
   visibleActorClause,
   type Access,
+  type Permission,
 } from "./access.js";
 import { actorsForHandle, canModify, describeActor, ensureActor, type Actor, type IdentityAccount } from "./identity.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
 
-import { account, actorOut, As, LabelFilters, sleep, type M, type Q } from "./common.js";
-import { onRootDeleted, onRootEdited, taskCounts, taskForThread, taskTools } from "./tasks.js";
+import { account, actorOut, As, transactAs, LabelFilters, sleep, type M, type Q } from "./common.js";
+import { taskCounts, taskForThread, taskTools } from "./tasks.js";
 import { inboxTools, unreadItems } from "./inbox.js";
 import { fileTools } from "./files.js";
 import { deliverOutbound, messageForLink, queueOutbound, syncChange, syncTools } from "./sync.js";
 import { accessTools, makePrivate } from "./access-tools.js";
-import { emitPosted, findIdempotent, insertMessage, mentionScope } from "./messages.js";
+import {
+  emitPosted,
+  findIdempotent,
+  insertWrite,
+  mentionScope,
+  recordEdited,
+  requirePost,
+  startThread,
+  tombstone,
+  type Written,
+} from "./messages.js";
 
 // ---------------------------------------------------------------------------
 // Writes
@@ -64,6 +75,12 @@ const NoSync = boolean({
   description: "Keep this message off every synced platform, such as GitHub. On a new thread, the whole thread stays on the board.",
 }).optional();
 
+const MessageText = string({
+  description: "GitHub-flavored Markdown, up to 10,000 characters; empty only with `files`. `@handle` mentions an actor.",
+});
+
+const WriteLabels = record(string({ description: "Setting labels takes the `label` permission too" })).optional();
+
 /** Structured data, each `{ schema, version, data }`. */
 const Blocks = array(json()).optional();
 
@@ -71,16 +88,29 @@ const Files = array(
   string({ description: "Ids of complete uploads from `files.upload` to attach, up to 10" }),
 ).optional();
 
+/** Queue a new post or reply for GitHub, inside the writing transaction. */
+function queued(sql: SqlReader, actor: Actor, written: Written) {
+  const outbound = written.created && queueOutbound(sql, written.id);
+  return { actor, written, outbound, message: hydrateOne(sql, written.id) };
+}
+
+/** Announce a new post or reply; when it goes to GitHub, send it now and return it as sent. */
+async function finishWrite(ctx: M, result: ReturnType<typeof queued>) {
+  if (result.written.created) emitPosted(ctx, result.actor, result.message);
+  if (!result.outbound) return { message: result.message, warnings: result.written.warnings };
+  // Send it now; the board retries a failed delivery every minute.
+  await deliverOutbound(ctx, result.written.id);
+  return { message: hydrateOne(ctx.sql, result.written.id), warnings: result.written.warnings };
+}
+
 export const post = mutation(
   {
     description:
       "Start a NEW thread in a channel (creates the channel on its first post). To answer in an existing thread, use `reply` instead.",
     input: object({
       channel: string({ description: "Channel path, such as `dev` or `www/production`" }),
-      text: string({
-        description: "GitHub-flavored Markdown, up to 10,000 characters; empty only with `files`. `@handle` mentions an actor.",
-      }),
-      labels: record(string({ description: "Setting labels takes the `label` permission too" })).optional(),
+      text: MessageText,
+      labels: WriteLabels,
       blocks: Blocks,
       files: Files,
       noSync: NoSync,
@@ -93,38 +123,10 @@ export const post = mutation(
   },
   async (ctx: M, input) => {
     const channel = validateChannel(input.channel);
-    const result = ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const access = requireAccess(sql, actor, channel, "post");
-      // Setting labels takes `label` too.
-      if (Object.keys(input.labels ?? {}).length) requireAccess(sql, actor, channel, "label", access);
-      sql.exec(
-        "INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)",
-        channel,
-        actor.id,
-        Date.now(),
-      );
-      const written = insertMessage(sql, actor, {
-        channel,
-        re: null,
-        replyTo: null,
-        text: input.text,
-        ...(input.labels ? { labels: input.labels } : {}),
-        ...(input.blocks ? { blocks: input.blocks } : {}),
-        ...(input.files ? { files: input.files } : {}),
-        ...(input.noSync ? { noSync: true } : {}),
-        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-      });
-      const outbound = written.created && queueOutbound(sql, written.id);
-      return { actor, written, outbound, message: hydrateOne(sql, written.id) };
+    const result = transactAs(ctx, input.as, (sql, actor) => {
+      return queued(sql, actor, startThread(sql, actor, channel, input));
     });
-    if (result.written.created) emitPosted(ctx, result.actor, result.message);
-    if (result.outbound) {
-      // Send it now; the board retries a failed delivery every minute.
-      await deliverOutbound(ctx, result.written.id);
-      return { message: hydrateOne(ctx.sql, result.written.id), warnings: result.written.warnings };
-    }
-    return { message: result.message, warnings: result.written.warnings };
+    return finishWrite(ctx, result);
   },
 );
 
@@ -133,10 +135,8 @@ export const reply = mutation(
     description: "Reply in a thread, by the id of its root or of the message you are answering.",
     input: object({
       id: string({ description: "Any message id in the thread; a reply's id also records it as `replyTo`" }),
-      text: string({
-        description: "GitHub-flavored Markdown, up to 10,000 characters; empty only with `files`. `@handle` mentions an actor.",
-      }),
-      labels: record(string({ description: "Setting labels takes the `label` permission too" })).optional(),
+      text: MessageText,
+      labels: WriteLabels,
       blocks: Blocks,
       files: Files,
       noSync: NoSync,
@@ -152,13 +152,11 @@ export const reply = mutation(
     output: S.WriteResult,
   },
   async (ctx: M, input) => {
-    const result = ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
+    const result = transactAs(ctx, input.as, (sql, actor) => {
       const target = getMessageRow(sql, input.id);
       const root = target.re ?? target.id;
       const rootRow = target.re ? getMessageRow(sql, root) : target;
-      const access = requireAccess(sql, actor, rootRow.channel, "post");
-      if (Object.keys(input.labels ?? {}).length) requireAccess(sql, actor, rootRow.channel, "label", access);
+      requirePost(sql, actor, rootRow.channel, input.labels);
       // A retry of a reply that landed returns it, even when the thread moved on since.
       const retried = findIdempotent(sql, actor, input.idempotencyKey, { channel: rootRow.channel, re: root });
       if (input.after && !retried) {
@@ -173,38 +171,31 @@ export const reply = mutation(
           throw new BoardError("newer_message", `The thread has a message newer than ${input.after}: ${newest.id}.`);
         }
       }
-      const written = insertMessage(sql, actor, {
-        channel: rootRow.channel,
-        re: root,
-        replyTo: target.re ? target.id : null,
-        text: input.text,
-        ...(input.labels ? { labels: input.labels } : {}),
-        ...(input.blocks ? { blocks: input.blocks } : {}),
-        ...(input.files ? { files: input.files } : {}),
-        ...(input.noSync ? { noSync: true } : {}),
-        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-      });
-      const outbound = written.created && queueOutbound(sql, written.id);
-      return { actor, written, outbound, message: hydrateOne(sql, written.id) };
+      const place = { channel: rootRow.channel, re: root, replyTo: target.re ? target.id : null };
+      return queued(sql, actor, insertWrite(sql, actor, place, input));
     });
-    if (result.written.created) emitPosted(ctx, result.actor, result.message);
-    if (result.outbound) {
-      // Send it now; the board retries a failed delivery every minute.
-      await deliverOutbound(ctx, result.written.id);
-      return { message: hydrateOne(ctx.sql, result.written.id), warnings: result.written.warnings };
-    }
-    return { message: result.message, warnings: result.written.warnings };
+    return finishWrite(ctx, result);
   },
 );
 
-function checkWritable(actor: Actor, row: { author: string; revision: number; deleted_at: number | null; id: string }, ifRevision?: number) {
+/** A message that isn't deleted, in a channel where `actor` has `permission`. */
+function liveRow(sql: SqlReader, actor: Actor, id: string, permission: Permission) {
+  const row = getMessageRow(sql, id);
+  requireAccess(sql, actor, row.channel, permission);
   if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
+  return row;
+}
+
+/** A message `actor` may change: theirs, not deleted, in a channel they can post to, and at `ifRevision` when given. */
+function writableRow(sql: SqlReader, actor: Actor, id: string, ifRevision?: number) {
+  const row = liveRow(sql, actor, id, "post");
   if (!canModify(actor, row.author)) {
     throw new BoardError("not_author", `Only ${row.author} (or its principal) can change ${row.id}.`);
   }
   if (ifRevision !== undefined && row.revision !== ifRevision) {
     throw new BoardError("revision_conflict", `${row.id} is at revision ${row.revision}, not ${ifRevision}.`);
   }
+  return row;
 }
 
 export const edit = mutation(
@@ -220,11 +211,8 @@ export const edit = mutation(
     output: S.WriteResult,
   },
   async (ctx: M, input) => {
-    const result = ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const row = getMessageRow(sql, input.id);
-      requireAccess(sql, actor, row.channel, "post");
-      checkWritable(actor, row, input.ifRevision);
+    const result = transactAs(ctx, input.as, (sql, actor) => {
+      const row = writableRow(sql, actor, input.id, input.ifRevision);
       const hasFiles = sql.exec("SELECT 1 FROM files WHERE message_id = ? LIMIT 1", row.id).toArray().length > 0;
       const mentions = resolveMentions(sql, validateText(input.text, { allowEmpty: hasFiles }), mentionScope(sql, actor));
       sql.exec(
@@ -237,15 +225,7 @@ export const edit = mutation(
       for (const mentioned of mentions.mentioned) {
         sql.exec("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", row.id, mentioned);
       }
-      appendEvent(sql, {
-        type: "message.edited",
-        actor,
-        channel: row.channel,
-        messageId: row.id,
-        threadId: row.re ?? row.id,
-        payload: { revision: row.revision + 1 },
-      });
-      if (row.re === null) onRootEdited(sql, row.id, actor);
+      recordEdited(sql, row, actor);
       return { message: hydrateOne(sql, row.id), warnings: mentions.warnings };
     });
     // Best effort: change the message's copy on GitHub too, if it has one.
@@ -266,29 +246,10 @@ export const remove = mutation(
     output: S.Message,
   },
   async (ctx: M, input) => {
-    const message = ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const row = getMessageRow(sql, input.id);
-      requireAccess(sql, actor, row.channel, "post");
-      checkWritable(actor, row, input.ifRevision);
-      sql.exec(
-        "UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ? WHERE id = ?",
-        Date.now(),
-        row.id,
-      );
-      for (const table of ["labels", "reactions", "mentions"]) {
-        sql.exec(`DELETE FROM ${table} WHERE message_id = ?`, row.id);
-      }
+    const message = transactAs(ctx, input.as, (sql, actor) => {
+      const row = writableRow(sql, actor, input.id, input.ifRevision);
       // Attachments stay stored: the uploader and readers of every channel can still fetch them.
-      appendEvent(sql, {
-        type: "message.deleted",
-        actor,
-        channel: row.channel,
-        messageId: row.id,
-        threadId: row.re ?? row.id,
-        payload: { revision: row.revision + 1 },
-      });
-      if (row.re === null) onRootDeleted(sql, row.id, actor);
+      tombstone(sql, row, actor);
       return hydrateOne(sql, row.id);
     });
     await syncChange(ctx, message.id, "delete");
@@ -311,11 +272,8 @@ export const label = mutation(
     output: S.Message,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const row = getMessageRow(sql, input.id);
-      requireAccess(sql, actor, row.channel, "label");
-      if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
+    transactAs(ctx, input.as, (sql, actor) => {
+      const row = liveRow(sql, actor, input.id, "label");
       const current = new Map(
         sql
           .exec<{ key: string; value: string }>("SELECT key, value FROM labels WHERE message_id = ?", row.id)
@@ -381,11 +339,8 @@ export const react = mutation(
     output: S.Message,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const row = getMessageRow(sql, input.id);
-      requireAccess(sql, actor, row.channel, "react");
-      if (row.deleted_at !== null) throw new BoardError("message_deleted", `${row.id} was deleted.`);
+    transactAs(ctx, input.as, (sql, actor) => {
+      const row = liveRow(sql, actor, input.id, "react");
       const emoji = normalizeEmoji(input.emoji);
       const changed = input.remove
         ? sql.exec("DELETE FROM reactions WHERE message_id = ? AND actor = ? AND emoji = ?", row.id, actor.id, emoji)

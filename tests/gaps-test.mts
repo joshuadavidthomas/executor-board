@@ -1,21 +1,10 @@
-import { DatabaseSync } from "node:sqlite";
 import { Effect } from "../node_modules/effect/dist/index.js";
-import { readdirSync, readFileSync } from "node:fs";
 import * as T from "../src/tasks.ts";
 import * as Tools from "../src/tools.ts";
 import * as A from "../src/access-tools.ts";
+import { makeBoard } from "./harness.mts";
 
-const db = new DatabaseSync(":memory:");
-const dir = new URL("../migrations", import.meta.url).pathname;
-for (const f of readdirSync(dir).sort()) db.exec(readFileSync(`${dir}/${f}`, "utf8"));
-const sql: any = {
-  exec(q: string, ...b: any[]) {
-    const st = db.prepare(q);
-    if (/^\s*(SELECT|WITH)/i.test(q) || /RETURNING/i.test(q)) { const rows = st.all(...b); return { toArray: () => rows, one: () => { if (rows.length !== 1) throw new Error("one: " + q); return rows[0]; }, rowsWritten: rows.length }; }
-    const r = st.run(...b); return { toArray: () => [], one: () => { throw new Error("none"); }, rowsWritten: Number(r.changes) };
-  },
-  transaction(w: any) { db.exec("BEGIN"); try { const r = w(sql); db.exec("COMMIT"); return r; } catch (e) { db.exec("ROLLBACK"); throw e; } },
-};
+const { db, sql } = makeBoard();
 const ctxFor = (id: string, handle: string) => ({ sql, user: { accounts: { identity: { id, fields: { handle } } } }, app: { accounts: {} }, events: { emit() {} }, fetch, signal: undefined });
 const run = async (op: any, ctx: any, input: any) => {
   const r = Object.getOwnPropertySymbols(op).map((s) => op[s])[0].run(ctx, input);

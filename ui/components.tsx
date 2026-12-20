@@ -43,6 +43,23 @@ const BUTTON_KINDS = {
 };
 
 /** The regular button: 36px tall. */
+/** Follow or unfollow a channel or thread. */
+export function FollowButton({
+  target,
+  following,
+  followingLabel,
+}: {
+  target: { channel: string } | { thread: string };
+  following: boolean;
+  followingLabel: string;
+}) {
+  return (
+    <Button onClick={() => void attempt(() => mutate(following ? m.unfollow : m.follow, target, schemas.followed))}>
+      {following ? followingLabel : "Follow"}
+    </Button>
+  );
+}
+
 export function Button({
   children,
   onClick,

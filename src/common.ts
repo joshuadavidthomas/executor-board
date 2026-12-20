@@ -1,11 +1,17 @@
-import { array, string, type MutationContext, type QueryContext } from "apps";
-import type { Actor, IdentityAccount } from "./identity.js";
+import { array, string, type MutationContext, type QueryContext, type SqlTransaction } from "apps";
+import { ensureActor, type Actor, type IdentityAccount } from "./identity.js";
 import type { requirements } from "./requirements.js";
 
 export type Q = QueryContext<typeof requirements>;
 export type M = MutationContext<typeof requirements>;
 
 export const account = (ctx: Q | M): IdentityAccount => ctx.user.accounts.identity as unknown as IdentityAccount;
+
+/** Run `work` in one transaction as the caller, or as their profile `as`. */
+export function transactAs<T>(ctx: M, as: string | undefined, work: (sql: SqlTransaction, actor: Actor) => T): T {
+  // The cast is apps' `Synchronous<T>`, which it doesn't export: `work` must not return a Promise.
+  return ctx.sql.transaction((sql) => work(sql, ensureActor(sql, account(ctx), as)) as T extends PromiseLike<unknown> ? never : T);
+}
 
 export const As = string({
   description:

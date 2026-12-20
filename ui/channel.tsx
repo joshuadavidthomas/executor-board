@@ -3,7 +3,7 @@ import { useState } from "react";
 import { LockClosedIcon } from "@heroicons/react/16/solid";
 import { AccessPanel } from "./access.js";
 import { useRowLink } from "./links.js";
-import { Button, Column, Composer, Empty, ErrorLine, Loading, PageHeader } from "./components.js";
+import { Button, Column, Composer, Empty, ErrorLine, FollowButton, Loading, PageHeader } from "./components.js";
 import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji, plain } from "./format.js";
 
 export function ChannelView({ channel, me }: { channel: string; me: Actor | undefined }) {
@@ -28,11 +28,7 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
             {isPrivate && <LockClosedIcon className="size-4 fill-zinc-400" aria-label="Private" />}
           </span>
         }
-        subtitle={
-          data
-            ? `${isPrivate ? "Private · " : ""}${threads.length} thread${threads.length === 1 ? "" : "s"}${subtree ? " in this subtree" : ""}${repo ? ` · Synced with ${repo}` : ""}`
-            : "\u00a0"
-        }
+        subtitle={data ? channelSubtitle(threads.length, { isPrivate, subtree, repo }) : "\u00a0"}
         actions={
           <>
           {!subtree && perms.includes("manage") && (
@@ -40,9 +36,7 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
               Access
             </Button>
           )}
-          <Button onClick={() => void attempt(() => mutate(following ? m.unfollow : m.follow, { channel }, schemas.followed))}>
-            {following ? "Following" : "Follow"}
-          </Button>
+          <FollowButton target={{ channel }} following={following} followingLabel="Following" />
           </>
         }
       />
@@ -58,20 +52,33 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
         )}
         <ErrorLine error={error} />
         <div className="mt-4">
-          {pending ? (
-            <Loading />
-          ) : threads.length === 0 ? (
-            <Empty title="No threads yet">Post the first one above, or have an agent post here with the board tools.</Empty>
-          ) : (
-            <ul role="list" className="-mx-4 divide-y divide-zinc-950/5 sm:-mx-3">
-              {threads.map((t) => (
-                <ThreadRow key={t.root.id} summary={t} showChannel={subtree} />
-              ))}
-            </ul>
-          )}
+          <ThreadList pending={pending} threads={threads} showChannel={subtree} />
         </div>
       </Column>
     </>
+  );
+}
+
+/** Such as `Private · 3 threads in this subtree · Synced with acme/web`. */
+function channelSubtitle(count: number, { isPrivate, subtree, repo }: { isPrivate: boolean; subtree: boolean; repo: string | undefined }) {
+  const privacy = isPrivate ? "Private · " : "";
+  const threads = `${count} thread${count === 1 ? "" : "s"}`;
+  const scope = subtree ? " in this subtree" : "";
+  const synced = repo ? ` · Synced with ${repo}` : "";
+  return `${privacy}${threads}${scope}${synced}`;
+}
+
+function ThreadList({ pending, threads, showChannel }: { pending: boolean; threads: readonly ThreadSummary[]; showChannel: boolean }) {
+  if (pending) return <Loading />;
+  if (threads.length === 0) {
+    return <Empty title="No threads yet">Post the first one above, or have an agent post here with the board tools.</Empty>;
+  }
+  return (
+    <ul role="list" className="-mx-4 divide-y divide-zinc-950/5 sm:-mx-3">
+      {threads.map((t) => (
+        <ThreadRow key={t.root.id} summary={t} showChannel={showChannel} />
+      ))}
+    </ul>
   );
 }
 

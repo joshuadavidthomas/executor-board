@@ -2,10 +2,10 @@ import { boolean, mutation, number, object, query, router, string, type Mutation
 import type { requirements } from "./requirements.js";
 import { loadAccess, readsEverything, requireAccess } from "./access.js";
 import { getMessageRow } from "./board.js";
-import { account, As, type M, type Q } from "./common.js";
+import { account, As, transactAs, type M, type Q } from "./common.js";
 import { Download, Upload } from "./schema.js";
 import { BoardError } from "./errors.js";
-import { describeActor, ensureActor, type Actor } from "./identity.js";
+import { describeActor, type Actor } from "./identity.js";
 
 /** Largest part an upload call takes, as base64 characters (about 750 KB of data). */
 export const MAX_PART_BASE64 = 1_000_000;
@@ -88,8 +88,7 @@ export const upload = mutation(
     output: Upload,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
+    transactAs(ctx, input.as, (sql, actor) => {
       const data = input.base64.replace(/\s+/g, "");
       if (data.length > MAX_PART_BASE64) {
         throw new BoardError("part_too_large", `Send at most ${MAX_PART_BASE64} base64 characters per part.`);

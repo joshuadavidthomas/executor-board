@@ -1,9 +1,9 @@
 import { boolean, mutation, number, object, query, router, string, type SqlReader } from "apps";
 import { getMessageRow, hydrate, labelFilterSql, messageRows, validateChannel, type Message } from "./board.js";
-import { account, As, LabelFilters, sleep, type M, type Q } from "./common.js";
+import { account, As, transactAs, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
 import { BoardError } from "./errors.js";
-import { describeActor, ensureActor, type Actor } from "./identity.js";
+import { describeActor, type Actor } from "./identity.js";
 import * as S from "./schema.js";
 
 const MAX_WAIT_SECONDS = 240;
@@ -472,6 +472,11 @@ function itemOut(sql: SqlReader, actor: string, item: string) {
   return out;
 }
 
+/** Run `work` on an item in your inbox, inside one transaction. */
+function withItem<T>(ctx: M, input: { id: string; as?: string }, work: (sql: SqlReader, actor: Actor, item: ItemRow) => T): T {
+  return transactAs(ctx, input.as, (sql, actor) => work(sql, actor, findItem(sql, actor.id, input.id)));
+}
+
 const ItemId = string({ description: "A message id: the thread's first message for the whole item, or a reply" });
 
 export const mark = mutation(
@@ -482,9 +487,7 @@ export const mark = mutation(
     output: S.InboxItem,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const item = findItem(sql, actor.id, input.id);
+    withItem(ctx, input, (sql, actor, item) => {
       const msg = getMessageRow(sql, input.id);
       const now = Date.now();
       if (input.unread) {
@@ -558,9 +561,7 @@ export const snooze = mutation(
     output: S.InboxItem,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const item = findItem(sql, actor.id, input.id);
+    withItem(ctx, input, (sql, actor, item) => {
       sql.exec("UPDATE inbox_items SET snoozed_until = ? WHERE actor = ? AND item = ?", parseUntil(input.until), actor.id, item.item);
       recordChange(sql, actor.id, item.item, "snoozed", true);
       return itemOut(sql, actor.id, item.item);
@@ -574,9 +575,7 @@ export const unsnooze = mutation(
     output: S.InboxItem,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const item = findItem(sql, actor.id, input.id);
+    withItem(ctx, input, (sql, actor, item) => {
       sql.exec("UPDATE inbox_items SET snoozed_until = NULL, sort_at = ? WHERE actor = ? AND item = ?", Date.now(), actor.id, item.item);
       recordChange(sql, actor.id, item.item, "unsnoozed", true);
       return itemOut(sql, actor.id, item.item);
@@ -591,8 +590,7 @@ export const remove = mutation(
     output: S.InboxRemoved,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
+    transactAs(ctx, input.as, (sql, actor) => {
       let item: ItemRow;
       try {
         item = findItem(sql, actor.id, input.id);
@@ -613,8 +611,7 @@ export const add = mutation(
     output: S.InboxItem,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
+    transactAs(ctx, input.as, (sql, actor) => {
       const msg = getMessageRow(sql, input.id);
       requireAccess(sql, actor, msg.channel, "read");
       const thread = msg.re ?? msg.id;
@@ -672,6 +669,20 @@ function requireFollowAccess(sql: SqlReader, actor: Actor, kind: "channel" | "th
   requireAccess(sql, actor, channel, "read");
 }
 
+/** Change how you follow a channel or thread you can read, inside one transaction; returns what changed. */
+function withFollowTarget(
+  ctx: M,
+  input: { channel?: string; thread?: string; as?: string },
+  work: (sql: SqlReader, actor: Actor, kind: "channel" | "thread", target: string) => void,
+) {
+  return transactAs(ctx, input.as, (sql, actor) => {
+    const { kind, target } = followTarget(sql, input);
+    requireFollowAccess(sql, actor, kind, target);
+    work(sql, actor, kind, target);
+    return { kind, target };
+  });
+}
+
 export const follow = mutation(
   {
     description:
@@ -680,12 +691,8 @@ export const follow = mutation(
     output: S.Followed,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const { kind, target } = followTarget(sql, input);
-      requireFollowAccess(sql, actor, kind, target);
+    withFollowTarget(ctx, input, (sql, actor, kind, target) => {
       followRow(sql, actor.id, kind, target, "asked");
-      return { kind, target };
     }),
 );
 
@@ -697,10 +704,7 @@ export const unfollow = mutation(
     output: S.Followed,
   },
   async (ctx: M, input) =>
-    ctx.sql.transaction((sql) => {
-      const actor = ensureActor(sql, account(ctx), input.as);
-      const { kind, target } = followTarget(sql, input);
-      requireFollowAccess(sql, actor, kind, target);
+    withFollowTarget(ctx, input, (sql, actor, kind, target) => {
       if (kind === "channel") {
         sql.exec("DELETE FROM follows WHERE actor = ? AND kind = 'channel' AND target = ?", actor.id, target);
       } else {
@@ -712,7 +716,6 @@ export const unfollow = mutation(
           Date.now(),
         );
       }
-      return { kind, target };
     }),
 );
 
