@@ -21,8 +21,9 @@ import {
   validateChannel,
   type ActorRef,
   type Message,
+  type Provenance,
 } from "./board.js";
-import { account, As, transactAs, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
+import { account, As, transactAs, BOARD_ACTOR, LabelFilters, sleep, UNTRUSTED, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
 import {
   can,
@@ -381,6 +382,7 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
   return tasks.map((t) => {
     const state = effectiveState(t, now);
     const held = state === "claimed";
+    const message = messages.get(t.id)!;
     return {
       id: t.id,
       channel: t.channel,
@@ -395,9 +397,24 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
       needs: needs.get(t.id) ?? [],
       createdAt: new Date(t.created_at).toISOString(),
       updatedAt: new Date(t.updated_at).toISOString(),
-      message: messages.get(t.id)!,
+      message,
+      ...eligibility(message.provenance),
     };
   });
+}
+
+/**
+ * Whether a task's root may be executed, from its provenance. Informational
+ * for now: claims don't check it yet.
+ */
+function eligibility(provenance: Provenance) {
+  const blockedBy = provenance.origin === "github" ? ["external-origin"] : [];
+  return {
+    provenance,
+    executionEligible: blockedBy.length === 0,
+    ...(blockedBy.length ? { blockedBy } : {}),
+    approvalRequired: provenance.origin === "github",
+  };
 }
 
 const taskOut = (sql: SqlReader, task: TaskRow, access: Access) => tasksOut(sql, [task], access)[0]!;
@@ -613,7 +630,7 @@ export const createMany = mutation(
 
 export const list = query(
   {
-    description: "List tasks, oldest first (the order a queue works them in). Defaults to open tasks.",
+    description: `List tasks, oldest first (the order a queue works them in). Defaults to open tasks. ${UNTRUSTED}`,
     input: object({
       channel: string({ description: "A channel or subtree such as `work/`; omit for all" }).optional(),
       state: string({
@@ -734,7 +751,7 @@ function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
 export const claim = mutation(
   {
     description:
-      "Claim a task to work on: one task by `id`, or the oldest ready task in `channel` (or a subtree like `work/`) with every `label`. Takes `read` and `task.claim` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. Returns a `claim` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release.",
+      `Claim a task to work on: one task by \`id\`, or the oldest ready task in \`channel\` (or a subtree like \`work/\`) with every \`label\`. Takes \`read\` and \`task.claim\` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. Returns a \`claim\` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release. ${UNTRUSTED}`,
     input: object({
       id: TaskId.optional(),
       channel: string({ description: "Claim the oldest ready task here instead of a specific `id`" }).optional(),

@@ -23,11 +23,31 @@ export const Actor = object({
   displayName: string().optional(),
 });
 
+/**
+ * Who wrote a piece of content and where it came from. `principal` and
+ * `profile` name the identity that acted, not whether a person or an agent
+ * did: Executor can't tell them apart.
+ */
+export const Provenance = object({
+  actorKind: string({
+    description:
+      "`principal` (a member's own identity), `profile` (one of a member's profiles, via `as`), `external` (a synced GitHub user) or `system` (the board itself)",
+  }),
+  origin: string({ description: "`github` for content that came in through sync; `board` for everything written here, even if copied out" }),
+  actorId: string(),
+  principal: string({ description: "The identity account that acted; says nothing about whether a person or an agent did" }).optional(),
+  repository: string({ description: "For `github`: the repository it came from, `owner/name`" }).optional(),
+  externalId: string({ description: "For `github`: its kind and id there, such as `issue:7` or `comment:99`" }).optional(),
+  url: string({ description: "For `github`: the original's link" }).optional(),
+  revision: number({ description: "The content's revision this describes" }),
+});
+
 export const FileRef = object({
   id: string({ description: "Download with `files.download`" }),
   name: string(),
   contentType: string(),
   size: number({ description: "Bytes" }),
+  provenance: Provenance,
 });
 
 export const Message = object({
@@ -50,6 +70,7 @@ export const Message = object({
   cursor: string(),
   createdAt: string(),
   editedAt: string().optional(),
+  provenance: Provenance,
 });
 
 export const WriteResult = object({
@@ -82,6 +103,10 @@ export const Task = object({
   createdAt: string(),
   updatedAt: string(),
   message: Message,
+  provenance: Provenance,
+  executionEligible: boolean({ description: "Whether the root's provenance lets the task be executed; independent of `state`" }),
+  blockedBy: array(string({ description: "Why it isn't eligible, such as `external-origin` for a root that came from GitHub" })).optional(),
+  approvalRequired: boolean({ description: "Whether a member must approve it before it's executed" }),
 });
 
 export const Claim = object({
@@ -128,6 +153,7 @@ export const Event = object({
   threadId: string().optional(),
   payload: json(),
   message: Message.optional(),
+  provenance: Provenance,
 });
 
 export const EventsResult = object({
@@ -153,6 +179,7 @@ export const InboxItem = object({
   unreadTask: string({ description: "`assigned` or `ready` until you read the item" }).optional(),
   snoozedUntil: string().optional(),
   updatedAt: string(),
+  provenance: Provenance,
 });
 
 export const InboxList = object({

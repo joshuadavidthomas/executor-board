@@ -339,6 +339,43 @@ type MessageRow = {
 export type ActorRef = Infer<typeof S.ActorRef>;
 export type Author = Infer<typeof S.Author>;
 export type Message = Infer<typeof S.Message>;
+export type Provenance = Infer<typeof S.Provenance>;
+
+// ---------------------------------------------------------------------------
+// Provenance: who wrote something and where it came from. Executor can't tell
+// a person from an agent, so this names the identity that acted, never which.
+
+/** The board's own actor, BOARD_ACTOR in common.ts (which imports this file). */
+const SYSTEM_ACTOR_ID = "board";
+
+/** A GitHub user (`github:<id>`, made by sync.ts) or the GitHub principal. */
+export const isExternalActor = (id: string) => id === "github" || id.startsWith("github:");
+
+/**
+ * A message's GitHub original, from `sync_copies`. The table has no direction:
+ * a row is inbound when the message's author is a GitHub actor, since sync
+ * only writes as GitHub users and only copies out messages written on the board.
+ */
+export type InboundCopy = { repo: string; kind: string; external_id: number; url: string | null };
+
+export function provenanceOf(
+  actor: { id: string; principal?: string | null; profile?: string | null },
+  revision: number,
+  copy?: InboundCopy | Pick<Provenance, "repository" | "externalId" | "url">,
+): Provenance {
+  const external = isExternalActor(actor.id);
+  const actorKind = actor.id === SYSTEM_ACTOR_ID ? "system" : external ? "external" : actor.profile ? "profile" : "principal";
+  const origin = external ? { origin: "github", ...githubWhere(copy) } : { origin: "board" };
+  return { actorKind, ...origin, actorId: actor.id, ...(actor.principal ? { principal: actor.principal } : {}), revision };
+}
+
+/** Where on GitHub: from a `sync_copies` row, or another provenance's. */
+function githubWhere(copy: Parameters<typeof provenanceOf>[2]): Pick<Provenance, "repository" | "externalId" | "url"> {
+  if (!copy) return {};
+  const [repository, externalId, url] =
+    "repo" in copy ? [copy.repo, `${copy.kind}:${copy.external_id}`, copy.url] : [copy.repository, copy.externalId, copy.url];
+  return { ...(repository ? { repository } : {}), ...(externalId ? { externalId } : {}), ...(url ? { url } : {}) };
+}
 
 const MESSAGE_COLUMNS =
   "id, channel, re, reply_to, author, text, blocks, no_sync, revision, posted_seq, created_at, edited_at, deleted_at";
@@ -415,6 +452,12 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
   const mentionIds = byMessage(mentionRows, (m) => m.actor);
   const files = byMessage(fileRows, (f) => ({ id: f.id, name: f.name, contentType: f.content_type, size: f.size }));
   const syncErrors = new Map(syncErrorRows.map((r) => [r.message_id, r.last_error!]));
+  const inbound = new Map(
+    select<InboundCopy & { message_id: string }>(
+      `SELECT c.message_id, c.repo, c.kind, c.external_id, c.url FROM sync_copies c JOIN messages m ON m.id = c.message_id
+       WHERE c.provider = 'github' AND (m.author = 'github' OR m.author LIKE 'github:%') AND c.message_id IN (SELECT value FROM json_each(?))`,
+    ).map((c) => [c.message_id, c]),
+  );
 
   const { actors, authors } = loadActors(
     sql,
@@ -425,12 +468,14 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
 
   return rows.map((row) => {
     const deleted = row.deleted_at !== null;
+    const by = authors.get(row.author) ?? { id: row.author, handle: row.author, principal: row.author };
+    const provenance = provenanceOf(by, row.revision, inbound.get(row.id));
     return {
       id: row.id,
       channel: row.channel,
       ...(row.re ? { re: row.re } : {}),
       ...(row.reply_to ? { replyTo: row.reply_to } : {}),
-      by: authors.get(row.author) ?? { id: row.author, handle: row.author, principal: row.author },
+      by,
       // Every message that came in through sync is by a GitHub user.
       ...(row.author.startsWith("github:") ? { from: "github" } : {}),
       text: deleted ? "" : renderText(row.text, handles),
@@ -438,7 +483,8 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
       reactions: groupReactions(reactions.get(row.id) ?? [], (id) => ref(id).handle),
       mentions: (mentionIds.get(row.id) ?? []).map(ref),
       blocks: deleted ? [] : (JSON.parse(row.blocks) as Message["blocks"]),
-      files: deleted ? [] : (files.get(row.id) ?? []),
+      // A file is attached by the message's author, in the same write.
+      files: deleted ? [] : (files.get(row.id) ?? []).map((f) => ({ ...f, provenance })),
       ...(row.no_sync ? { noSync: true } : {}),
       ...(syncErrors.has(row.id) ? { syncError: syncErrors.get(row.id)! } : {}),
       revision: row.revision,
@@ -446,6 +492,7 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
       cursor: encodeCursor(row.posted_seq),
       createdAt: new Date(row.created_at).toISOString(),
       ...(row.edited_at ? { editedAt: new Date(row.edited_at).toISOString() } : {}),
+      provenance,
     };
   });
 }

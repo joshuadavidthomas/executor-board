@@ -1,6 +1,6 @@
 import { boolean, mutation, number, object, query, router, string, type SqlReader } from "apps";
 import { getMessageRow, hydrate, labelFilterSql, messageRows, validateChannel, type Message } from "./board.js";
-import { account, As, transactAs, LabelFilters, sleep, type M, type Q } from "./common.js";
+import { account, As, transactAs, LabelFilters, sleep, UNTRUSTED, type M, type Q } from "./common.js";
 import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
 import { BoardError } from "./errors.js";
 import { describeActor, type Actor } from "./identity.js";
@@ -322,11 +322,12 @@ function itemsOut(sql: SqlReader, rows: ListedItem[]) {
   return rows.map((r) => {
     const state = itemState(r, now);
     const last = r.last_message ?? (r.item !== r.thread ? r.item : null);
+    const first = messages.get(r.thread)!;
     return {
       item: r.item,
       thread: r.thread,
       channel: r.channel,
-      first: messages.get(r.thread)!,
+      first,
       ...(last && last !== r.thread && messages.has(last) ? { last: messages.get(last)! } : {}),
       reasons: JSON.parse(r.reasons) as string[],
       unread: state.unread,
@@ -334,6 +335,7 @@ function itemsOut(sql: SqlReader, rows: ListedItem[]) {
       ...(r.unread_task ? { unreadTask: r.unread_task } : {}),
       ...(state.snooze === "snoozed" ? { snoozedUntil: new Date(r.snoozed_until!).toISOString() } : {}),
       updatedAt: new Date(r.eff_sort).toISOString(),
+      provenance: first.provenance,
     };
   });
 }
@@ -341,7 +343,7 @@ function itemsOut(sql: SqlReader, rows: ListedItem[]) {
 export const list = query(
   {
     description:
-      "List your inbox: threads that mention you, tasks assigned to you, and threads and channels you follow, the item that changed last first, with unread counts. Ends with a cursor for `inbox.wait`.",
+      `List your inbox: threads that mention you, tasks assigned to you, and threads and channels you follow, the item that changed last first, with unread counts. Ends with a cursor for \`inbox.wait\`. ${UNTRUSTED}`,
     input: object({
       unread: boolean({ description: "Only items with something unread" }).optional(),
       read: boolean({ description: "Only items with nothing unread" }).optional(),
@@ -401,7 +403,7 @@ export const list = query(
 export const wait = query(
   {
     description:
-      "Block until something reaches your inbox (a message, an assigned or newly ready task, or a snoozed item returning), then return the item and the cursor to wait on from. Your own marks and snoozes don't end the wait. Inbox changes are kept for 30 days: an older cursor fails with `cursor_expired`; list again.",
+      `Block until something reaches your inbox (a message, an assigned or newly ready task, or a snoozed item returning), then return the item and the cursor to wait on from. Your own marks and snoozes don't end the wait. Inbox changes are kept for 30 days: an older cursor fails with \`cursor_expired\`; list again. ${UNTRUSTED}`,
     input: object({
       after: string({ description: "An inbox cursor from `inbox.list` or a previous `inbox.wait`; omit to wait from now" }).optional(),
       timeout: number({ description: `Seconds to wait, 1-${MAX_WAIT_SECONDS}, default 60` }).optional(),

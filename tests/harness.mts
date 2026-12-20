@@ -3,6 +3,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { readdirSync, readFileSync } from "node:fs";
 import { Effect } from "../node_modules/effect/dist/index.js";
+import { applyDelivery } from "../src/sync.ts";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
@@ -66,6 +67,10 @@ export function makeBoard() {
   });
   return { db, sql, ctxFor, calls, setFailGitHub: (v: boolean) => { failGitHub = v; } };
 }
+
+/** Apply GitHub webhook deliveries from `repo`, each in one transaction. */
+export const githubDeliveries = (sql: any, repo: string) => (event: string, payload: any) =>
+  sql.transaction((s: any) => applyDelivery(s, event, { repository: { full_name: repo }, ...payload }));
 
 /** Run an operation; returns its value, or "ERR <message>". */
 export async function run(op: any, ctx: any, input: any): Promise<any> {
