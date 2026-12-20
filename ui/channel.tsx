@@ -1,47 +1,45 @@
-import { attempt, live, m, mutate, schemas, useLive, type Actor, type ThreadSummary } from "./api.js";
+import { ArrowPathIcon, LockClosedIcon } from "@heroicons/react/16/solid";
+import { useRouter } from "@tanstack/react-router";
 import { useState } from "react";
-import { LockClosedIcon } from "@heroicons/react/16/solid";
+import { attempt, live, m, mutate, schemas, toast, useAction, useLive } from "./api.js";
 import { AccessPanel } from "./access.js";
-import { useRowLink } from "./links.js";
-import { Button, Column, Composer, Empty, ErrorLine, FollowButton, Loading, PageHeader } from "./components.js";
-import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji, plain, showsLabels } from "./format.js";
+import { Button } from "./buttons.js";
+import { Composer } from "./composer.js";
+import { ConfirmDialog } from "./dialog.js";
+import { describeError } from "./errors.js";
+import { FollowButton } from "./follow.js";
+import { Column, Empty, ErrorLine, Meta, Notice, PageHeader } from "./layout.js";
+import { Menu } from "./menu.js";
+import { ThreadList } from "./thread-list.js";
 
-export function ChannelView({ channel, me }: { channel: string; me: Actor | undefined }) {
+export function ChannelView({ channel }: { channel: string }) {
   const { data, pending, error } = useLive(live.channel(channel));
-  const follows = useLive(live.follows());
-  const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
-  const threads = data?.threads ?? [];
   const subtree = channel.endsWith("/");
   const check = useLive(live.check(channel.replace(/\/$/, "")));
-  const perms = check.data?.can ?? [];
-  const canPost = check.data === undefined || perms.includes("post");
+  const canPost = check.data === undefined || check.data.can.includes("post");
+  const manages = !subtree && (check.data?.can.includes("manage") ?? false);
   const [showAccess, setShowAccess] = useState(false);
-  const isPrivate = check.data?.private ?? false;
-  const repos = (useLive(live.sync()).data?.links ?? []).filter((l) => l.pulls === channel || l.issues === channel).map((l) => l.repo);
-  const repo = repos.length ? repos.join(", ") : undefined;
+  const threads = data?.threads ?? [];
+
+  if (error && !data) {
+    return (
+      <Column>
+        <Empty title="Can't open this channel">{describeError(error)}</Empty>
+      </Column>
+    );
+  }
   return (
     <>
-      <PageHeader
-        title={
-          <span className="inline-flex items-center gap-2 font-mono">
-            #{channel}
-            {isPrivate && <LockClosedIcon className="size-4 fill-zinc-400" aria-label="Private" />}
-          </span>
-        }
-        subtitle={data ? channelSubtitle(threads.length, { isPrivate, subtree, repo }) : "\u00a0"}
-        actions={
-          <>
-          {!subtree && perms.includes("manage") && (
-            <Button kind="ghost" onClick={() => setShowAccess((s) => !s)}>
-              Access
-            </Button>
-          )}
-          <FollowButton target={{ channel }} following={following} followingLabel="Following" />
-          </>
-        }
+      <ChannelHeader
+        channel={channel}
+        threads={data ? threads.length : undefined}
+        isPrivate={check.data?.private ?? false}
+        manages={manages}
+        showAccess={showAccess}
+        onToggleAccess={() => setShowAccess((s) => !s)}
       />
       <Column>
-        {showAccess && !subtree && <AccessPanel channel={channel} />}
+        {showAccess && manages && <AccessPanel channel={channel} className="mb-4" />}
         {!subtree && canPost && (
           <Composer
             name="message"
@@ -50,92 +48,106 @@ export function ChannelView({ channel, me }: { channel: string; me: Actor | unde
             onSubmit={async (text, files) => Boolean(await attempt(() => mutate(m.post, { channel, text, files }, schemas.write)))}
           />
         )}
+        {!subtree && !canPost && <Notice>You can read #{channel}, but not post here. Ask someone who manages it for access.</Notice>}
         <ErrorLine error={error} />
-        <div className="mt-4">
-          <ThreadList pending={pending} threads={threads} showChannel={subtree} />
-        </div>
+        <ThreadList
+          className="mt-4"
+          pending={pending}
+          threads={threads}
+          showChannel={subtree}
+          empty={subtree ? "Nothing in these channels yet." : canPost ? "Post the first one above, or have an agent post here with the board tools." : undefined}
+        />
       </Column>
     </>
   );
 }
 
-/** Such as `Private · 3 threads in this subtree · Synced with acme/web`. */
-function channelSubtitle(count: number, { isPrivate, subtree, repo }: { isPrivate: boolean; subtree: boolean; repo: string | undefined }) {
-  const privacy = isPrivate ? "Private · " : "";
-  const threads = `${count} thread${count === 1 ? "" : "s"}`;
-  const scope = subtree ? " in this subtree" : "";
-  const synced = repo ? ` · Synced with ${repo}` : "";
-  return `${privacy}${threads}${scope}${synced}`;
-}
-
-function ThreadList({ pending, threads, showChannel }: { pending: boolean; threads: readonly ThreadSummary[]; showChannel: boolean }) {
-  if (pending) return <Loading />;
-  if (threads.length === 0) {
-    return <Empty title="No threads yet">Post the first one above, or have an agent post here with the board tools.</Empty>;
-  }
+/** The channel's name, what kind it is, and following, access and delete. */
+function ChannelHeader({
+  channel,
+  threads,
+  isPrivate,
+  manages,
+  showAccess,
+  onToggleAccess,
+}: {
+  channel: string;
+  threads: number | undefined;
+  isPrivate: boolean;
+  manages: boolean;
+  showAccess: boolean;
+  onToggleAccess: () => void;
+}) {
+  const follows = useLive(live.follows());
+  const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
+  const repos = (useLive(live.sync()).data?.links ?? []).filter((l) => l.pulls === channel || l.issues === channel).map((l) => l.repo);
+  const [deleting, setDeleting] = useState(false);
+  const scope = channel.endsWith("/") ? " in this subtree" : "";
   return (
-    <ul role="list" className="-mx-4 divide-y divide-zinc-950/5 sm:-mx-3">
-      {threads.map((t) => (
-        <ThreadRow key={t.root.id} summary={t} showChannel={showChannel} />
-      ))}
-    </ul>
+    <PageHeader
+      title={
+        <span className="font-mono">
+          #{channel}
+          {isPrivate && <LockClosedIcon className="ml-2 inline size-4 h-lh fill-zinc-400 align-top dark:fill-zinc-500" aria-label="Private" />}
+        </span>
+      }
+      titleText={`#${channel}`}
+      subtitle={
+        <Meta>
+          {isPrivate && <span>Private</span>}
+          <span className="tabular-nums">{threads === undefined ? "\u00a0" : `${threads} thread${threads === 1 ? "" : "s"}${scope}`}</span>
+          {repos.length > 0 && (
+            <span className="inline-flex min-w-0 items-center gap-1" title="New issues, pull requests and comments arrive here as threads">
+              <ArrowPathIcon className="size-3.5 shrink-0 fill-zinc-400 dark:fill-zinc-500" aria-hidden="true" />
+              <span className="truncate">Synced with {repos.join(", ")}</span>
+            </span>
+          )}
+        </Meta>
+      }
+      actions={
+        <>
+          {manages && (
+            <Button kind="ghost" aria-expanded={showAccess} onClick={onToggleAccess}>
+              Access
+            </Button>
+          )}
+          <FollowButton target={{ channel }} following={following} followingLabel="Following" />
+          {manages && <Menu label="Channel actions" items={[{ label: "Delete channel", danger: true, onSelect: () => setDeleting(true) }]} />}
+          {manages && <DeleteChannelDialog channel={channel} open={deleting} onClose={() => setDeleting(false)} />}
+        </>
+      }
+    />
   );
 }
 
-function ThreadRow({ summary, showChannel }: { summary: ThreadSummary; showChannel: boolean }) {
-  const { root, replyCount, latestReply } = summary;
-  const task = root.labels["board.task"];
-  const link = useRowLink(`/t/${root.id}`);
-  const hasLabels = showsLabels(root.labels);
+/** Deleting a channel: the board refuses unless it's empty, and the dialog says why in words. */
+function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open: boolean; onClose: () => void }) {
+  const remove = useAction(true);
+  const router = useRouter();
   return (
-    <li
-      role="link"
-      tabIndex={0}
-      {...link}
-      className="flex cursor-pointer gap-3 px-4 py-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-none sm:rounded-lg sm:px-3"
+    <ConfirmDialog
+      open={open}
+      title={`Delete #${channel}?`}
+      confirmLabel="Delete channel"
+      busyLabel="Deleting…"
+      busy={remove.busy}
+      error={remove.error}
+      onClose={() => {
+        remove.reset();
+        onClose();
+      }}
+      onConfirm={async () => {
+        const done = await remove.run(() => mutate(m.removeChannel, { channel }, schemas.channelRemoved));
+        if (!done) return;
+        onClose();
+        toast(`Deleted #${done.path}.`);
+        void router.navigate({ to: "/" });
+      }}
     >
-      <Avatar handle={root.by.handle} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <p className="min-w-0 truncate text-sm/7 sm:text-sm/6">
-            <Who handle={root.by.handle} />
-            <span className="text-zinc-400 tabular-nums"> · {ago(root.createdAt)}</span>
-            {showChannel && <span className="font-mono text-zinc-400"> · #{root.channel}</span>}
-          </p>
-          {task && (
-            <span className="ml-auto">
-              <TaskBadge state={task} />
-            </span>
-          )}
-        </div>
-        {root.deleted ? (
-          <p className="text-base/7 text-zinc-400 italic sm:text-sm/6">Deleted message</p>
-        ) : (
-          <Text text={root.text} clamp />
-        )}
-        {(hasLabels || root.reactions.length > 0) && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <Labels labels={root.labels} />
-            {root.reactions.map((r) => (
-              <span key={r.emoji} className="rounded-full px-2 py-0.5 text-sm/6 text-zinc-600 ring-1 ring-zinc-950/10 sm:text-xs/5">
-                {emoji(r.emoji)} <span className="tabular-nums">{r.by.length}</span>
-              </span>
-            ))}
-          </div>
-        )}
-        {replyCount > 0 && latestReply && (
-          <p className="mt-2 truncate text-sm/6 text-zinc-500">
-            <span className="font-medium text-sky-700 tabular-nums">
-              {replyCount} {replyCount === 1 ? "reply" : "replies"}
-            </span>
-            <span className="max-sm:hidden">
-              {" · "}
-              <Who handle={latestReply.by.handle} />: {latestReply.deleted ? "deleted" : plain(latestReply.text)}
-            </span>
-            <span className="tabular-nums"> · {ago(latestReply.createdAt)}</span>
-          </p>
-        )}
-      </div>
-    </li>
+      <p>
+        Only an empty channel can go: no messages left, no channels under it, no GitHub repository syncing into it, and no open tasks.
+      </p>
+      <p>Its finished tasks, follows and access settings go with it. This can't be undone.</p>
+    </ConfirmDialog>
   );
 }

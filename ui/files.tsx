@@ -1,6 +1,7 @@
 import { ArrowDownTrayIcon, DocumentIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import { useEffect, useState } from "react";
 import { fileUrl, toast, type FileRef } from "./api.js";
+import { TouchTarget } from "./buttons.js";
 
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -16,7 +17,7 @@ export function Attachments({ files }: { files: readonly FileRef[] }) {
   const images = files.filter((f) => IMAGE.test(f.contentType));
   const others = files.filter((f) => !IMAGE.test(f.contentType));
   return (
-    <div className="mt-2 grid gap-2">
+    <div className="mt-2 grid grid-cols-1 gap-2">
       {images.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {images.map((f) => (
@@ -27,7 +28,7 @@ export function Attachments({ files }: { files: readonly FileRef[] }) {
       {others.length > 0 && (
         <ul role="list" className="flex flex-wrap gap-2">
           {others.map((f) => (
-            <li key={f.id}>
+            <li key={f.id} className="max-w-full">
               <FileChip file={f} />
             </li>
           ))}
@@ -51,13 +52,13 @@ function ImageFile({ file }: { file: FileRef }) {
       href={url}
       target="_blank"
       rel="noreferrer"
-      title={`${file.name} · ${formatSize(file.size)}`}
-      className="block overflow-hidden rounded-lg bg-zinc-950/5 ring-1 ring-zinc-950/10"
+      title={`${file.name} (${formatSize(file.size)})`}
+      className="block max-w-full overflow-hidden rounded-[min(2vw,var(--radius-lg))] bg-zinc-950/5 ring-1 ring-zinc-950/10 dark:bg-white/5 dark:ring-white/10"
     >
       {url ? (
         <img src={url} alt={file.name} className="max-h-64 max-w-full object-contain sm:max-w-sm" />
       ) : (
-        <span className="block h-32 w-48 animate-pulse" aria-label={`Loading ${file.name}`} />
+        <span className="block h-32 w-48 max-w-full animate-pulse" role="img" aria-label={`Loading ${file.name}`} />
       )}
     </a>
   );
@@ -82,12 +83,14 @@ function FileChip({ file }: { file: FileRef }) {
           setBusy(false);
         }
       }}
-      className="inline-flex max-w-full items-center gap-2 rounded-lg bg-white px-2.5 py-1.5 text-left text-sm/5 ring-1 ring-zinc-950/10 hover:bg-zinc-50 disabled:opacity-60"
+      aria-label={`Download ${file.name}, ${formatSize(file.size)}`}
+      aria-busy={busy || undefined}
+      className="inline-flex max-w-full items-center gap-2 rounded-lg bg-white py-2.5 pr-2.5 pl-2 text-left text-base/6 ring-1 ring-zinc-950/10 hover:bg-zinc-50 disabled:opacity-60 sm:text-sm/5 sm:pointer-coarse:py-3 sm:pointer-fine:py-1.5 dark:bg-white/5 dark:ring-white/10 dark:hover:bg-white/10"
     >
-      <DocumentIcon className="size-4 shrink-0 fill-zinc-400" />
-      <span className="min-w-0 truncate font-medium text-zinc-950">{file.name}</span>
-      <span className="shrink-0 text-zinc-500 tabular-nums">{formatSize(file.size)}</span>
-      <ArrowDownTrayIcon className="size-4 shrink-0 fill-zinc-400" />
+      <DocumentIcon className="size-4 shrink-0 fill-zinc-400 dark:fill-zinc-500" />
+      <span className="min-w-0 truncate font-medium text-zinc-950 dark:text-white">{file.name}</span>
+      <span className="shrink-0 text-zinc-500 tabular-nums dark:text-zinc-400">{busy ? "Downloading…" : formatSize(file.size)}</span>
+      <ArrowDownTrayIcon className="size-4 shrink-0 fill-zinc-400 dark:fill-zinc-500" />
     </button>
   );
 }
@@ -96,19 +99,22 @@ function FileChip({ file }: { file: FileRef }) {
 export function PendingFiles({ files, onRemove }: { files: File[]; onRemove: (index: number) => void }) {
   if (files.length === 0) return null;
   return (
-    <ul role="list" className="flex flex-wrap gap-2 px-3.5 pb-2">
+    <ul role="list" className="flex flex-wrap gap-2 px-3.5 pb-2" aria-label="Files to send">
       {files.map((f, i) => (
-        <li key={`${f.name}-${i}`} className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-zinc-50 py-1 pr-1 pl-2.5 text-sm/5 ring-1 ring-zinc-950/10">
-          <span className="min-w-0 truncate">{f.name}</span>
-          <span className="shrink-0 text-zinc-500 tabular-nums">{formatSize(f.size)}</span>
+        <li
+          key={`${f.name}-${i}`}
+          className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-zinc-50 py-1 pr-1 pl-2.5 text-base/6 ring-1 ring-zinc-950/10 sm:text-sm/5 dark:bg-white/5 dark:ring-white/10"
+        >
+          <span className="min-w-0 truncate text-zinc-950 dark:text-white">{f.name}</span>
+          <span className="shrink-0 text-zinc-500 tabular-nums dark:text-zinc-400">{formatSize(f.size)}</span>
           <button
             type="button"
             onClick={() => onRemove(i)}
             aria-label={`Remove ${f.name}`}
-            className="relative grid size-6 place-items-center rounded-md text-zinc-500 hover:bg-zinc-950/5 hover:text-zinc-950"
+            className="relative grid size-7 shrink-0 place-items-center rounded-md hover:bg-zinc-950/5 dark:hover:bg-white/10 [&_svg]:fill-zinc-500 hover:[&_svg]:fill-zinc-950 dark:hover:[&_svg]:fill-white"
           >
-            <span className="absolute top-1/2 left-1/2 size-[max(100%,3rem)] -translate-1/2 pointer-fine:hidden" aria-hidden="true" />
-            <XMarkIcon className="size-4 fill-current" />
+            <TouchTarget />
+            <XMarkIcon className="size-4" />
           </button>
         </li>
       ))}

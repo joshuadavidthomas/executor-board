@@ -2,8 +2,10 @@ import { array, type Infer, type Schema } from "apps";
 import { createAppClient, mutationReference, queryReference, type OperationReference } from "apps/client";
 import { useAppQuery } from "apps/react";
 import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { describeError } from "./errors.js";
 import type * as A from "../src/access-tools.js";
+import type * as C from "../src/channel-remove.js";
 import type * as F from "../src/files.js";
 import type * as I from "../src/inbox.js";
 import type * as Y from "../src/sync.js";
@@ -42,6 +44,7 @@ export const m = {
   remove: mutationReference<typeof T.remove>("remove"),
   react: mutationReference<typeof T.react>("react"),
   createChannel: mutationReference<typeof T.createChannel>("channels.create"),
+  removeChannel: mutationReference<typeof C.removeChannel>("channels.remove"),
   mark: mutationReference<typeof I.mark>("inbox.mark"),
   snooze: mutationReference<typeof I.snooze>("inbox.snooze"),
   unsnooze: mutationReference<typeof I.unsnooze>("inbox.unsnooze"),
@@ -71,6 +74,7 @@ export const schemas = {
   write: S.WriteResult,
   message: S.Message,
   channel: S.Channel,
+  channelRemoved: S.ChannelRemoved,
   item: S.InboxItem,
   task: S.Task,
   removed: S.InboxRemoved,
@@ -242,21 +246,23 @@ export function fileUrl(ref: FileRef): Promise<string> {
 }
 
 // ---------------------------------------------------------------------------
-// A tiny toast store for failed writes.
+// A tiny toast store for failed writes. Up to three show at once.
 
 type Toast = { id: number; text: string };
 let toasts: Toast[] = [];
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((l) => l());
 
+export function dismissToast(id: number) {
+  toasts = toasts.filter((t) => t.id !== id);
+  emit();
+}
+
 export function toast(text: string) {
   const id = Date.now() + Math.random();
-  toasts = [...toasts, { id, text }];
+  toasts = [...toasts.slice(-2), { id, text }];
   emit();
-  setTimeout(() => {
-    toasts = toasts.filter((t) => t.id !== id);
-    emit();
-  }, 6000);
+  setTimeout(() => dismissToast(id), 8000);
 }
 
 export function useToasts() {
@@ -274,10 +280,31 @@ export async function attempt<T>(work: () => Promise<T>): Promise<T | undefined>
   try {
     return await work();
   } catch (error) {
-    const raw = error instanceof Error ? error.message : String(error);
-    const code = /BoardError \((\w+)\)/.exec(raw)?.[1];
-    const detail = /: (\w+): (.+?)(?:"|$)/.exec(raw)?.[2];
-    toast(code ? `${code.replace(/_/g, " ")}${detail ? ` — ${detail}` : ""}` : raw.slice(0, 200));
+    toast(describeError(error instanceof Error ? error.message : String(error)));
     return undefined;
   }
+}
+
+/**
+ * A write with its pending state, for a button that says "Approving…" while
+ * it runs. Failures show as a toast, or with `inline`, in `error` instead.
+ */
+export function useAction(inline = false) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  async function run<T>(work: () => Promise<T>): Promise<T | undefined> {
+    setBusy(true);
+    setError(undefined);
+    try {
+      return await work();
+    } catch (e) {
+      const raw = e instanceof Error ? e.message : String(e);
+      if (inline) setError(raw);
+      else toast(describeError(raw));
+      return undefined;
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { busy, error, run, reset: () => setError(undefined) };
 }

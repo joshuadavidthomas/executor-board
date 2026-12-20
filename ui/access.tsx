@@ -1,7 +1,10 @@
 import { XMarkIcon } from "@heroicons/react/16/solid";
 import { useState } from "react";
-import { attempt, live, m, mutate, schemas, useLive } from "./api.js";
-import { Button } from "./components.js";
+import { live, m, mutate, schemas, useAction, useLive } from "./api.js";
+import { Button, TouchTarget } from "./buttons.js";
+import { cx } from "./cx.js";
+import { ConfirmDialog } from "./dialog.js";
+import { Input, Select } from "./forms.js";
 import { Avatar, Who } from "./format.js";
 
 const ROLES = {
@@ -23,20 +26,17 @@ function roleOf(perms: string[]): string {
   return perms.join(", ");
 }
 
-const FIELD =
-  "w-full rounded-lg bg-white px-2.5 py-1.5 text-base/6 ring-1 ring-zinc-950/10 placeholder:text-zinc-400 focus:outline-2 focus:-outline-offset-1 focus:outline-blue-500 sm:text-sm/6";
+type Grant = { handle: string; scope: string; perms: string[] };
 
 /** Who can see and write in a channel, for people who manage it. */
-export function AccessPanel({ channel }: { channel: string }) {
-  const { data } = useLive(live.access(channel));
+export function AccessPanel({ channel, className }: { channel: string; className?: string }) {
+  const { data, pending } = useLive(live.access(channel));
   const check = useLive(live.check(channel));
-  const [handle, setHandle] = useState("");
-  const [role, setRole] = useState<Role>("member");
   const isPrivate = check.data?.private ?? false;
   const ownPrivate = data?.private.includes(channel) ?? false;
 
   // One row per person per scope that covers this channel.
-  const rows = new Map<string, { handle: string; scope: string; perms: string[] }>();
+  const rows = new Map<string, Grant>();
   for (const g of data?.grants ?? []) {
     const key = `${g.principal} ${g.scope}`;
     const row = rows.get(key) ?? { handle: g.handle, scope: g.scope, perms: [] };
@@ -45,84 +45,161 @@ export function AccessPanel({ channel }: { channel: string }) {
   }
 
   return (
-    <section aria-labelledby="access-title" className="mb-4 rounded-xl bg-zinc-50 p-4 ring-1 ring-zinc-950/5">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <h2 id="access-title" className="text-base/7 font-semibold sm:text-sm/6">
+    <section aria-labelledby="access-title" className={cx("rounded-xl bg-zinc-50 p-4 ring-1 ring-zinc-950/5 dark:bg-white/2.5 dark:ring-white/10", className)}>
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+        <div className="min-w-0 flex-1 basis-64">
+          <h2 id="access-title" className="text-base/7 font-semibold text-zinc-950 sm:text-sm/6 dark:text-white">
             Access
           </h2>
-          <p className="text-sm/6 text-zinc-500">
+          <p className="text-base/6 text-pretty text-zinc-500 sm:text-sm/6 dark:text-zinc-400">
             {isPrivate
               ? ownPrivate
-                ? "Only the people below can see this channel."
+                ? "Private: only the people below can see this channel."
                 : "A private parent hides this channel; only the people below can see it."
-              : "Every member can read and post here. Grants below add running tasks and managing."}
+              : "Every member can read and post here. Add people below to let them run tasks or manage the channel."}
           </p>
         </div>
-        {(!isPrivate || ownPrivate) && (
-          <Button
-            onClick={() =>
-              void attempt(() => mutate(m.setPrivate, { scope: channel, private: !isPrivate }, schemas.access))
-            }
-          >
-            {isPrivate ? "Open to everyone" : "Make private"}
-          </Button>
-        )}
+        {(!isPrivate || ownPrivate) && <PrivacyToggle channel={channel} isPrivate={isPrivate} />}
       </div>
 
-      <ul role="list" className="mt-3 divide-y divide-zinc-950/5">
-        {[...rows.values()].map((r) => (
-          <li key={`${r.handle} ${r.scope}`} className="flex items-center gap-3 py-2">
-            <Avatar handle={r.handle} />
-            <div className="min-w-0 flex-1 text-base/6 sm:text-sm/6">
-              <Who handle={r.handle} />
-              <p className="text-sm/5 text-zinc-500">
-                {roleOf(r.perms)}
-                {r.scope !== channel && <span className="font-mono"> · {r.scope === "/" ? "whole board" : r.scope}</span>}
-              </p>
-            </div>
-            {r.scope === channel && (
-              <button
-                type="button"
-                aria-label={`Remove ${r.handle}`}
-                title="Remove"
-                className="relative grid size-7 place-items-center rounded-md text-zinc-500 hover:bg-zinc-950/5 hover:text-zinc-950"
-                onClick={() => void attempt(() => mutate(m.revoke, { from: r.handle, scope: channel }, schemas.access))}
-              >
-                <span className="absolute top-1/2 left-1/2 size-[max(100%,3rem)] -translate-1/2 pointer-fine:hidden" aria-hidden="true" />
-                <XMarkIcon className="size-4 fill-current" />
-              </button>
-            )}
-          </li>
-        ))}
-      </ul>
+      {pending ? (
+        <p className="mt-3 text-base/6 text-zinc-500 sm:text-sm/6 dark:text-zinc-400">Loading who has access…</p>
+      ) : rows.size === 0 ? (
+        <p className="mt-3 text-base/6 text-zinc-500 sm:text-sm/6 dark:text-zinc-400">No one has been added here yet.</p>
+      ) : (
+        <ul role="list" className="mt-3 divide-y divide-zinc-950/5 dark:divide-white/5">
+          {[...rows.values()].map((r) => (
+            <GrantRow key={`${r.handle} ${r.scope}`} grant={r} channel={channel} />
+          ))}
+        </ul>
+      )}
+      <GrantForm channel={channel} />
+    </section>
+  );
+}
 
-      <form
-        className="mt-3 flex flex-wrap gap-2"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const to = handle.trim();
-          if (!to) return;
-          const done = await attempt(() => mutate(m.grant, { to, scope: channel, can: [...ROLES[role].can] }, schemas.access));
-          if (done) setHandle("");
+function PrivacyToggle({ channel, isPrivate }: { channel: string; isPrivate: boolean }) {
+  const [confirming, setConfirming] = useState(false);
+  const toggle = useAction(true);
+  return (
+    <>
+      <Button onClick={() => setConfirming(true)}>{isPrivate ? "Open to everyone" : "Make private"}</Button>
+      <ConfirmDialog
+        open={confirming}
+        title={isPrivate ? `Open #${channel} to everyone?` : `Make #${channel} private?`}
+        confirmLabel={isPrivate ? "Open to everyone" : "Make private"}
+        kind="primary"
+        busy={toggle.busy}
+        error={toggle.error}
+        onClose={() => {
+          toggle.reset();
+          setConfirming(false);
+        }}
+        onConfirm={async () => {
+          if (await toggle.run(() => mutate(m.setPrivate, { scope: channel, private: !isPrivate }, schemas.access))) setConfirming(false);
         }}
       >
-        <label className="min-w-40 flex-1">
-          <span className="sr-only">Member handle</span>
-          <input name="handle" className={FIELD} placeholder="Handle, such as ada" value={handle} onChange={(e) => setHandle(e.target.value)} />
-        </label>
-        <label>
-          <span className="sr-only">Access</span>
-          <select name="role" className={FIELD} value={role} onChange={(e) => setRole(e.target.value as Role)}>
-            {Object.entries(ROLES).map(([key, r]) => (
-              <option key={key} value={key}>
-                {r.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <Button type="submit">Add</Button>
-      </form>
-    </section>
+        <p>
+          {isPrivate
+            ? "Every member, and their agents, will be able to read and post here, including everything already posted."
+            : "Only the people listed in Access, and their agents, will see it. Everyone else loses access to its threads and tasks."}
+        </p>
+      </ConfirmDialog>
+    </>
+  );
+}
+
+function GrantRow({ grant: r, channel }: { grant: Grant; channel: string }) {
+  const [confirming, setConfirming] = useState(false);
+  const revoke = useAction(true);
+  const inherited = r.scope !== channel;
+  return (
+    <li className="flex items-center gap-3 py-2.5">
+      <Avatar handle={r.handle} />
+      <div className="min-w-0 flex-1 text-base/6 sm:text-sm/6">
+        <p className="truncate">
+          <Who handle={r.handle} />
+        </p>
+        <p className="flex flex-wrap gap-x-2 text-sm/5 text-zinc-500 dark:text-zinc-400">
+          <span>{roleOf(r.perms)}</span>
+          {inherited && (
+            <span className="min-w-0 truncate" title="Granted on a wider scope; change it there">
+              from <span className="font-mono">{r.scope === "/" ? "the whole board" : r.scope}</span>
+            </span>
+          )}
+        </p>
+      </div>
+      {!inherited && (
+        <button
+          type="button"
+          aria-label={`Remove ${r.handle}`}
+          title="Remove"
+          className="relative grid size-7 shrink-0 place-items-center rounded-md hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:bg-white/10 [&_svg]:fill-zinc-500 hover:[&_svg]:fill-zinc-950 dark:hover:[&_svg]:fill-white"
+          onClick={() => setConfirming(true)}
+        >
+          <TouchTarget />
+          <XMarkIcon className="size-4" />
+        </button>
+      )}
+      <ConfirmDialog
+        open={confirming}
+        title={`Remove ${r.handle} from #${channel}?`}
+        confirmLabel="Remove"
+        busyLabel="Removing…"
+        busy={revoke.busy}
+        error={revoke.error}
+        onClose={() => {
+          revoke.reset();
+          setConfirming(false);
+        }}
+        onConfirm={async () => {
+          if (await revoke.run(() => mutate(m.revoke, { from: r.handle, scope: channel }, schemas.access))) setConfirming(false);
+        }}
+      >
+        <p>
+          They lose what this grant gave them here ({roleOf(r.perms).toLowerCase()}), and so do their agents. An agent working on a task here stops at its
+          next step.
+        </p>
+      </ConfirmDialog>
+    </li>
+  );
+}
+
+function GrantForm({ channel }: { channel: string }) {
+  const [handle, setHandle] = useState("");
+  const [role, setRole] = useState<Role>("member");
+  const grant = useAction();
+  return (
+    <form
+      className="mt-3 flex flex-wrap gap-2"
+      aria-label="Add someone"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        const to = handle.trim().replace(/^@/, "");
+        if (!to) return;
+        if (await grant.run(() => mutate(m.grant, { to, scope: channel, can: [...ROLES[role].can] }, schemas.access))) setHandle("");
+      }}
+    >
+      <Input
+        name="handle"
+        aria-label="Member handle"
+        placeholder="Handle, such as ada"
+        autoCapitalize="none"
+        spellCheck={false}
+        className="min-w-0 basis-full sm:flex-1 sm:basis-40"
+        value={handle}
+        onChange={(e) => setHandle(e.target.value)}
+      />
+      <Select name="role" aria-label="Role" value={role} onChange={(e) => setRole(e.target.value as Role)} className="min-w-36 flex-1 sm:flex-none">
+        {Object.entries(ROLES).map(([key, r]) => (
+          <option key={key} value={key}>
+            {r.label}
+          </option>
+        ))}
+      </Select>
+      <Button type="submit" busy={grant.busy} disabled={!handle.trim()}>
+        Add
+      </Button>
+    </form>
   );
 }
