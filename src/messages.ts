@@ -5,8 +5,8 @@
  *
  * Files attach after the insert, sync records an inbound message's origin,
  * then GitHub trust and the risk queue decide whether the message wakes
- * agents, and inbox delivery runs last. Phase 6 emits `message.posted` after
- * the commit.
+ * agents: inbox delivery, then `message.posted` (posted.ts), in the same
+ * transaction.
  */
 import { Effect } from "effect";
 import { hiddenChannels, loadAccess, requireAccess, visibleActorClause } from "./access.ts";
@@ -18,6 +18,7 @@ import type { Actor } from "./identity.ts";
 import { deliverMessage } from "./inbox/deliver.ts";
 import { appendEvent, encodeCursor } from "./log.ts";
 import { resolveMentions } from "./mentions.ts";
+import { announcePosted } from "./posted.ts";
 import { deferWake, queueRisk } from "./risk/queue.ts";
 import { trustOfMessage } from "./trust.ts";
 import { validateBlocks, validateLabelKey, validateLabelValue, validateText } from "./validate.ts";
@@ -109,10 +110,10 @@ const validated = (input: PostInput) =>
   }));
 
 /**
- * Decide, once and here, whether the new message wakes agents, and deliver it
- * to the inboxes it reaches. Untrusted GitHub content never reaches a
- * profile's inbox; where risk is enforced, a scorable message waits for its
- * score to reach them.
+ * Decide, once and here, whether the new message wakes agents, deliver it
+ * to the inboxes it reaches, and announce it. Untrusted GitHub content never
+ * reaches a profile's inbox or emits `message.posted`; where risk is
+ * enforced, a scorable message waits for its score to do either.
  */
 const wake = (db: Db, actor: Actor, input: PostInput, id: string, seq: number, mentioned: string[], now: number) =>
   Effect.gen(function* () {
@@ -123,6 +124,7 @@ const wake = (db: Db, actor: Actor, input: PostInput, id: string, seq: number, m
     const thread = input.re ?? id;
     const delivery = { id, thread, channel: input.channel, author: actor.id, seq, mentioned, quarantine: quarantine || held };
     yield* deliverMessage(db, delivery, now);
+    if (!quarantine && !held) yield* announcePosted(db, id, now);
   });
 
 /** Insert a root or reply with its labels and mentions, and log `message.posted`. */

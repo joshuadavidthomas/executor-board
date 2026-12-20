@@ -112,7 +112,7 @@ export const dropRisk = (db: Db, id: string) =>
 export const deferWake = (db: Db, id: string) =>
   db.run("UPDATE message_risk SET deferred = 1 WHERE message_id = ? AND status = 'pending'", id);
 
-/** Whether the message's wake (profiles' inboxes and `wait`; `message.posted` in phase 6) is held for its score. */
+/** Whether the message's wake (profiles' inboxes and `wait`, and `message.posted`) is held for its score. */
 export const wakeDeferred = (db: Db, id: string): Effect.Effect<boolean> =>
   Effect.map(db.first("SELECT 1 FROM message_risk WHERE message_id = ? AND deferred = 1 LIMIT 1", id), (r) => r !== undefined);
 

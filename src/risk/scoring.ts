@@ -63,7 +63,7 @@ export const scoreRevision = (db: Db, classify: Classify | undefined, id: string
             Effect.catch((error) => Effect.succeed<Outcome>({ kind: "error", error })),
           );
     const now = yield* Clock.currentTimeMillis;
-    // Released wakes are announced with `message.posted` in phase 6.
+    // A low score that releases a held wake announces it in this transaction (score.ts).
     yield* db.transaction(recordOutcome(db, id, revision, outcome, now));
     return (yield* dueRow(db, id, revision))?.status ?? "unscored";
   });

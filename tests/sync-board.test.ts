@@ -23,7 +23,8 @@ it.effect("inbound GitHub content is scored in the background; a low score never
     const label = (msg: string) => Effect.map(db.first<{ value: string }>("SELECT value FROM labels WHERE message_id = ? AND key = 'board.risk'", msg), (r) => r?.value);
     expect(yield* label(id)).toBe("low");
     expect(yield* label((yield* idOf(comment.html_url))!)).toBe("high");
-    // Still quarantined: no agent inbox item, and it can't become a task.
+    // Still quarantined: no message.posted, no agent inbox item, and it can't become a task.
+    expect((yield* board.events).filter((e) => e.name === "message.posted")).toEqual([]);
     const items = (yield* ada("inbox.list", { limit: 500, as: "agent" })).items;
     expect(items.find((i: any) => i.thread === id)).toBeUndefined();
     expect(codeOf(yield* ada("tasks.create", { id }))).toBe("external_root");

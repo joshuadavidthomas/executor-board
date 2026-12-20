@@ -6,8 +6,8 @@
 // releases a held wake while enforce and shadow differ (56, 57). A superseded
 // revision (52) needs the order of a write and its workflow fixed, so it's
 // in risk.test.ts, on the fake scorer; jobs.test.ts has the sweep, and an
-// account unlinked between a write and its scoring. `message.posted` checks
-// wait for phase 6.
+// account unlinked between a write and its scoring. With the workflow's
+// `message.posted`: a low score emits what it releases, once.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";
@@ -135,6 +135,8 @@ it.effect("with no classifier linked: nothing is asked, rescore refuses, and enf
 it.effect("enforced, a low score from the workflow releases the held wake and claim; high keeps them; shadow holds nothing", () =>
   Effect.gen(function* () {
     const { board, clef, ada, page, label, taskOf, inboxItem } = yield* setup();
+    const emitted = (id: string) =>
+      Effect.map(board.events, (events) => events.filter((e) => e.name === "message.posted" && (e.data as { messageId: string }).messageId === id).length);
     yield* page.ada("risk.configure", { scope: "guarded", enforce: true });
     yield* ada("channels.create", { path: "guarded" });
     yield* ada("inbox.follow", { channel: "guarded", as: "agent" });
@@ -146,9 +148,11 @@ it.effect("enforced, a low score from the workflow releases the held wake and cl
     expect([yield* inboxItem(low.id), yield* inboxItem(kept.id)]).toEqual([undefined, undefined]);
     expect(codeOf(yield* ada("tasks.claim", { id: low.id, as: "agent" }))).toBe("risk_held");
     expect(yield* inboxItem(shadow.id)).toBeDefined();
+    expect([yield* emitted(high.id), yield* emitted(low.id), yield* emitted(kept.id), yield* emitted(shadow.id)]).toEqual([0, 0, 0, 1]);
 
     clef.release();
     yield* board.settle;
+    expect([yield* emitted(high.id), yield* emitted(low.id), yield* emitted(kept.id), yield* emitted(shadow.id)]).toEqual([0, 1, 1, 1]);
     expect(yield* inboxItem(low.id)).toBeDefined();
     expect((yield* inboxItem(kept.id))?.unreadTask).toBe("assigned");
     expect((yield* ada("tasks.claim", { id: low.id, as: "agent" })).claim.task.id).toBe(low.id);

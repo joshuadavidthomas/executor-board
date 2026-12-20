@@ -5,21 +5,22 @@
  * In the background, a workflow scores what agents may act on for prompt
  * injection (`src/risk/workflow.ts`), GitHub deliveries arrive at a webhook
  * and replies go back through workflows (`src/sync/`), and scheduled jobs
- * keep the board tidy (`src/jobs.ts`). Events come in a later phase
- * (docs/apps2-port.md).
+ * keep the board tidy (`src/jobs.ts`). The MCP server announces
+ * `message.posted` (`src/posted.ts`), which Executor delivers to subscribers.
  */
 import { McpServer } from "apps";
 import { Layer } from "effect";
 import { McpProtocol } from "effect/ai";
 import { ToolsRoute } from "./src/http/tools-route.ts";
 import { Jobs } from "./src/jobs.ts";
+import { MessagePosted } from "./src/posted.ts";
 import { RiskScoringLive, ScoreRiskLive } from "./src/risk/workflow.ts";
 import { GitHubWebhooks } from "./src/sync/webhook.ts";
 import { GitHubSyncLive, SyncWorkflowsLive } from "./src/sync/workflow.ts";
 import { BoardTools, BoardToolsLive } from "./src/tools/index.ts";
 import { INSTRUCTIONS } from "./src/tools/text.ts";
 
-const Mcp = McpServer.toolkit(BoardTools).pipe(
+const Mcp = Layer.mergeAll(McpServer.toolkit(BoardTools), McpServer.events(MessagePosted)).pipe(
   Layer.provide(BoardToolsLive),
   Layer.provide(
     McpServer.layerHttpRequestScoped({

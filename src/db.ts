@@ -22,6 +22,8 @@ export type Param = string | number | null;
 export type Row = Record<string, unknown>;
 
 export interface Db {
+  /** The client itself, for what reads it from the context, such as an event's `emit`. */
+  readonly sql: SqlClient.SqlClient;
   readonly all: <R extends object = Row>(query: string, ...params: ReadonlyArray<Param>) => Effect.Effect<Array<R>>;
   readonly first: <R extends object = Row>(query: string, ...params: ReadonlyArray<Param>) => Effect.Effect<R | undefined>;
   /** Exactly one row, or a defect: for aggregates such as COUNT. */
@@ -37,6 +39,7 @@ export const makeDb = (sql: SqlClient.SqlClient): Db => {
   const all = <R extends object>(query: string, ...params: ReadonlyArray<Param>) =>
     Effect.map(Effect.orDie(sql.unsafe<R>(query, params)), (rows) => rows as Array<R>);
   return {
+    sql,
     all,
     first: <R extends object>(query: string, ...params: ReadonlyArray<Param>) =>
       Effect.map(all<R>(query, ...params), (rows) => rows[0]),

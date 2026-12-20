@@ -7,6 +7,7 @@ import { Effect } from "effect";
 import type { Db } from "../db.ts";
 import { isExternalActor } from "../hydrate.ts";
 import { deliverMessage, deliverTask } from "../inbox/deliver.ts";
+import { announcePosted } from "../posted.ts";
 import { RISK_QUESTIONS_VERSION, type Classification, type RiskState } from "./classifier.ts";
 import { labelFor, policyFor, setRiskLabel, type RiskLabel, type RiskPolicy, type RiskStatus } from "./policy.ts";
 import { messageRow, type QueueRow } from "./queue.ts";
@@ -45,7 +46,7 @@ export const riskState = (db: Db, id: string): Effect.Effect<RiskState | undefin
 
 export type Outcome = { kind: "scored"; classification: Classification } | { kind: "error"; error: string } | { kind: "unlinked" };
 
-/** A message whose held wake a score released: phase 6 announces it (`message.posted`) after the transaction. */
+/** A message whose held wake a score released, and announced (`message.posted`). */
 export type Released = { id: string; author: string };
 
 /** Store the classifier's answer; returns its label. */
@@ -101,7 +102,7 @@ const recordUnlinked = (db: Db, due: DueRisk, policy: RiskPolicy) =>
     return "skipped" as const;
   });
 
-/** Deliver a held message to the profiles' inboxes it skipped, and clear the hold. */
+/** Deliver a held message to the profiles' inboxes it skipped, clear the hold, and announce it as its write would have. */
 const release = (db: Db, message: QueueRow, now: number) =>
   Effect.gen(function* () {
     const held = yield* db.changed("UPDATE message_risk SET deferred = 0 WHERE message_id = ? AND deferred = 1", message.id);
@@ -117,6 +118,7 @@ const release = (db: Db, message: QueueRow, now: number) =>
       message.id,
     );
     if (task?.assignee) yield* deliverTask(db, task, "assigned", { id: message.author }, now);
+    yield* announcePosted(db, message.id, now);
     return [{ id: message.id, author: message.author }];
   });
 
