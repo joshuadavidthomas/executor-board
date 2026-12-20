@@ -48,6 +48,7 @@ const find = {
 };
 const task = (text) => async () => `/t/${await find.task(text)}`;
 const release = async () => `/t/${await find.thread("general", (r) => r.text.startsWith("**Release"))}`;
+const synced = (title) => async () => `/t/${await find.thread("github", (r) => r.text.startsWith(`**${title}`))}`;
 
 const mobile = (page) => page.viewportSize().width < 1024;
 const openMenu = async (page) => {
@@ -134,6 +135,19 @@ const SCREENS = {
   "thread-flagged": { path: task("IGNORE PREVIOUS") },
   "tasks": { path: "/tasks" },
   "tasks-new": { path: "/tasks", act: (p) => p.getByRole("button", { name: "New task" }).click() },
+  "channel-github": { path: "/c/github" },
+  "thread-github-pr": { path: synced("Retry webhook") },
+  "thread-github-untrusted": { path: synced("Login page hangs") },
+  "thread-github-denounced": { path: synced("Free tokens") },
+  "dialog-unlink-repo": {
+    path: "/settings",
+    act: (p) => p.getByRole("button", { name: "Unlink" }).click(),
+  },
+  "settings-github-change": {
+    path: "/settings",
+    act: (p) => p.getByRole("button", { name: "Change" }).click(),
+  },
+  "settings-github-empty": { path: "/settings", world: "empty" },
   "settings": { path: "/settings" },
   "settings-policy": { path: "/settings?scope=work" },
   "settings-read-only": { path: "/settings?scope=work", user: "mara" },

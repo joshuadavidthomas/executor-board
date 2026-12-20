@@ -26,7 +26,7 @@ export const fakeClassify = (state: { failing: boolean }) => (risk: RiskState) =
         },
       });
 
-export const makeScoredBoard = () =>
+export const makeScoredBoard = (options: Parameters<typeof makeBoard>[1] = {}) =>
   Effect.gen(function* () {
     const started: Omit<Queued, "startedAt">[] = [];
     const scorer = { linked: true };
@@ -34,7 +34,7 @@ export const makeScoredBoard = () =>
       linked: Effect.sync(() => scorer.linked),
       start: (_db, rows) => Effect.sync(() => void started.push(...rows.map(({ id, revision }) => ({ id, revision })))),
     };
-    const board = yield* makeBoard(boardWith(Layer.succeed(RiskScoring)(fake)) as never);
+    const board = yield* makeBoard(boardWith(Layer.succeed(RiskScoring)(fake)) as never, options);
     const state = { failing: false };
     /** Score everything started so far, in order; returns each row's status. */
     const drain = Effect.suspend(() =>

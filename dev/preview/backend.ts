@@ -1,11 +1,12 @@
 // Dev-only: the board's real app (index.ts) under `apps/testing`, with a fake
-// risk classifier, as the preview's backend. The page's calls go through the
+// risk classifier and a fake GitHub (tests/github.ts), as the preview's backend. The page's calls go through the
 // app's own route as a person at its address (`kind: "request"`); the seed's
 // agent writes go over MCP with a profile, as an agent's would.
 import { CALL_HEADER } from "apps/contract";
 import { Context, Effect, Exit, Layer, Scope } from "effect";
 import { TestClock } from "effect/testing";
 import { makeDb } from "../../src/db.ts";
+import { deliver, fakeGitHub } from "../../tests/github.ts";
 import { makeScoredBoard } from "../../tests/scoring.ts";
 import { seed } from "./seed.ts";
 
@@ -19,7 +20,12 @@ export async function makeWorld(seeded: boolean) {
   // apps/testing runs on Effect's TestClock; the preview keeps it at the real time (`catchUp`).
   const clock = await Effect.runPromise(Layer.buildWithScope(TestClock.layer(), scope));
   const run = <A>(effect: Effect.Effect<A, unknown>) => Effect.runPromise(Effect.provideContext(effect, clock));
-  const { board, drain } = await run(Scope.provide(makeScoredBoard(), scope));
+  // GitHub, faked: the board's account is linked, and acme/web keeps a Vouch list.
+  const github = fakeGitHub();
+  github.state.files.set("acme/web:VOUCHED.td", "# Vouched by the maintainers\nlena-k\n-wallet-promo-bot Opened forty issues advertising a crypto wallet\n");
+  const testing = { http: github.http, tokens: { "github#gh": "gh-token" }, settings: { GITHUB_HOOK_SECRET: "preview-hook-secret" } };
+  const { board, drain } = await run(Scope.provide(makeScoredBoard(testing), scope));
+  await run(board.link("github#gh"));
   /** Move the board's clock to now, running whatever came due (lease expiries, snoozes ending). */
   const catchUp = () => run(Effect.flatMap(Effect.clockWith((c) => c.currentTimeMillis), (at) => board.advance(Math.max(0, Date.now() - at))));
   const readOnly = new Set(
@@ -54,8 +60,15 @@ export async function makeWorld(seeded: boolean) {
     return result.structured;
   }
 
+  /** A GitHub delivery for a linked repository, signed and sent to its webhook as GitHub would. */
+  async function fromGitHub(event: string, payload: Record<string, unknown>): Promise<void> {
+    await catchUp();
+    await run(deliver(board, github, event, payload));
+    await run(drain);
+  }
+
   const sql = (query: string, ...params: Array<string | number | null>) => run(makeDb(board.sql).all<any>(query, ...params));
-  const world = { page, asPage, asAgent, sql, isWrite: (name: string) => !readOnly.has(name), close: () => run(Scope.close(scope, Exit.void)) };
+  const world = { page, asPage, asAgent, fromGitHub, sql, isWrite: (name: string) => !readOnly.has(name), close: () => run(Scope.close(scope, Exit.void)) };
   if (seeded) await seed(world);
   return world;
 }

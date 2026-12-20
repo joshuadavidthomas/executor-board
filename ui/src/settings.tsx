@@ -5,15 +5,17 @@ import { Button } from "./buttons.tsx";
 import { Field, Input } from "./forms.tsx";
 import { Column, ErrorLine, PageHeader, Section } from "./layout.tsx";
 import { Policies } from "./policies.tsx";
+import { SyncSettings } from "./sync-settings.tsx";
 
-/** Your handle, and the approval and risk policies for a scope, editable where you manage it. */
+/** Your handle, the approval and risk policies for a scope, editable where you manage it, and GitHub sync. */
 export function SettingsView({ scope }: { scope: string }) {
   return (
     <>
-      <PageHeader title="Settings" subtitle="How others mention you, and the policies for tasks in channels you manage." />
+      <PageHeader title="Settings" subtitle="How others mention you, the policies for tasks in channels you manage, and GitHub sync." />
       <Column className="grid grid-cols-1 gap-10">
         <HandleSection />
         <Policies scope={scope} />
+        <SyncSettings channel={scope === "/" ? undefined : scope} />
       </Column>
     </>
   );

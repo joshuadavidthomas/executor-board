@@ -56,6 +56,10 @@ const MESSAGES: Record<string, string> = {
   open_tasks: "This channel has open tasks. Finish or cancel them first.",
   channel_has_children: "This channel has channels under it. Delete those first.",
   task_dependents: "Open tasks in other channels wait on unfinished tasks here. Change or cancel those first.",
+  github_not_linked: "No GitHub account is linked to the board yet. An admin links the app's github account in Executor first.",
+  invalid_repo: "Name the repository as owner/name, such as acme/web.",
+  invalid_link: "That isn't a link to a GitHub issue or pull request.",
+  not_synced: "Nothing on the board is synced with that.",
   unknown_tool: "This page asked the board for something it doesn't do. Reload the page; it may be out of date.",
   internal: "The board hit an unexpected error. Try again; if it keeps happening, tell whoever runs the board.",
 };

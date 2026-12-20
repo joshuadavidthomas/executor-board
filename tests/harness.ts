@@ -11,8 +11,9 @@ import { app } from "../index.ts";
 
 export const MIGRATIONS = new URL("../migrations", import.meta.url);
 
-export const makeBoard = (layer: Layer.Layer<never, unknown, unknown> = app as never) =>
-  Testing.make(layer, { migrations: MIGRATIONS, print: "errors" });
+/** The board under apps/testing; `options` adds what a test fakes, such as GitHub's HTTP and its account. */
+export const makeBoard = (layer: Layer.Layer<never, unknown, unknown> = app as never, options: Partial<Testing.Options> = {}) =>
+  Testing.make(layer, { migrations: MIGRATIONS, print: "errors", ...options });
 
 export type Board = Effect.Success<ReturnType<typeof makeBoard>>;
 

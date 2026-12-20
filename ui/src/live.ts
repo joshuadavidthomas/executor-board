@@ -33,6 +33,7 @@ export const live = {
   check: (channel: string) => spec("access.check", { channel }),
   approvals: (scope: string) => spec("approvals.status", { scope }),
   risk: (scope: string) => spec("risk.status", { scope }),
+  sync: () => spec("sync.list", {}),
 };
 
 /** A board refusal (4xx) won't change on a retry; the network or a 5xx might. */

@@ -76,6 +76,7 @@ export function PolicyForm({
   label,
   save,
   onSaved,
+  onCancel,
   children,
 }: {
   manages: boolean;
@@ -83,6 +84,8 @@ export function PolicyForm({
   label: string;
   save: () => Promise<unknown>;
   onSaved: () => void;
+  /** Shows a Cancel button beside Save. */
+  onCancel?: (() => void) | undefined;
   children: ReactNode;
 }) {
   const action = useAction(true);
@@ -97,7 +100,12 @@ export function PolicyForm({
       {children}
       <ErrorLine error={action.error} className="mt-0" />
       {manages && (
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2">
+          {onCancel && (
+            <Button kind="ghost" onClick={onCancel}>
+              Cancel
+            </Button>
+          )}
           <Button type="submit" kind="primary" busy={action.busy} disabled={!changed}>
             {action.busy ? "Saving…" : label}
           </Button>

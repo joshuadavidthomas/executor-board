@@ -1,4 +1,4 @@
-import { LockClosedIcon } from "@heroicons/react/16/solid";
+import { ArrowPathIcon, LockClosedIcon } from "@heroicons/react/16/solid";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useState } from "react";
 import { live, useLive, write } from "./live.ts";
@@ -83,6 +83,7 @@ function ChannelHeader({
 }) {
   const follows = useLive(live.follows());
   const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
+  const repos = (useLive(live.sync()).data?.links ?? []).filter((l) => l.pulls === channel || l.issues === channel).map((l) => l.repo);
   const [deleting, setDeleting] = useState(false);
   const navigate = useNavigate();
   const scope = channel.endsWith("/") ? " in this subtree" : "";
@@ -99,6 +100,12 @@ function ChannelHeader({
         <Meta>
           {isPrivate && <span>Private</span>}
           <span className="tabular-nums">{threads === undefined ? "\u00a0" : `${threads} thread${threads === 1 ? "" : "s"}${scope}`}</span>
+          {repos.length > 0 && (
+            <span className="inline-flex min-w-0 items-center gap-1" title="New issues, pull requests and comments arrive here as threads">
+              <ArrowPathIcon className="size-3.5 shrink-0 fill-zinc-400 dark:fill-zinc-500" aria-hidden="true" />
+              <span className="truncate">Synced with {repos.join(", ")}</span>
+            </span>
+          )}
         </Meta>
       }
       actions={
@@ -114,6 +121,7 @@ function ChannelHeader({
               label="Channel actions"
               items={[
                 { label: "Task policies", onSelect: () => void navigate({ to: "/settings", search: { scope: channel } }) },
+                { label: "GitHub sync", onSelect: () => void navigate({ to: "/settings", search: { scope: channel }, hash: "github-title" }) },
                 { label: "Delete channel", danger: true, onSelect: () => setDeleting(true) },
               ]}
             />
@@ -150,7 +158,7 @@ function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open
       }}
     >
       <p>
-        Only an empty channel can go: no messages left, no channels under it, and no open tasks.
+        Only an empty channel can go: no messages left, no channels under it, no GitHub repository syncing into it, and no open tasks.
       </p>
       <p>Its finished tasks, follows and access settings go with it. This can't be undone.</p>
     </ConfirmDialog>
