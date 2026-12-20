@@ -409,8 +409,8 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], viewer: Actor, access
 /**
  * Whether a task's root may be executed, from its provenance: board content
  * and trusted GitHub content may; other GitHub content may not, and claims
- * refuse it (`requireClaimRights`). `approvalRequired` marks every root from
- * GitHub, trusted or not; nothing enforces it yet.
+ * refuse it (`requireClaimRights`). Trusted means trusted: `approvalRequired`
+ * marks only untrusted roots, and a channel's own policy can add more later.
  */
 function eligibility(provenance: Provenance) {
   const untrusted = provenance.origin === "github" && provenance.trust !== "trusted";
@@ -418,7 +418,7 @@ function eligibility(provenance: Provenance) {
     provenance,
     executionEligible: !untrusted,
     ...(untrusted ? { blockedBy: ["external-untrusted"] } : {}),
-    approvalRequired: provenance.origin === "github",
+    approvalRequired: untrusted,
   };
 }
 
