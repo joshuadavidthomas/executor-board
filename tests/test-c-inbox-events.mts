@@ -11,6 +11,8 @@ await run(Tools.createChannel, ada, { path: "general" });
 await run(Tools.createChannel, bob, { path: "general" });
 await run(Tools.createChannel, ada, { path: "secret", private: true });
 await run(A.grant, ada, { to: "bob", scope: "secret", can: ["read", "post"] });
+// Tasks take their own permissions; ada made general, so bob needs a grant to make and assign tasks there.
+await run(A.grant, ada, { to: "bob", scope: "general", can: ["task.create", "task.assign"] });
 const item = async (ctx: any, id: string) => (await run(I.list, ctx, { limit: 500 })).items.find((i: any) => i.item === id);
 
 console.log("19. mark unread");

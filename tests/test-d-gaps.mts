@@ -13,6 +13,8 @@ await run(Tools.createChannel, ada, { path: "general" });
 await run(Tools.createChannel, bob, { path: "general" });
 await run(Tools.createChannel, cy, { path: "general" });
 await run(Tools.createChannel, ada, { path: "secret", private: true });
+// Tasks take their own permissions; ada made general, so bob needs a grant to make and claim tasks there.
+await run(A.grant, ada, { to: "bob", scope: "general", can: ["task.create", "task.claim"] });
 const b64 = Buffer.from("hello file").toString("base64");
 
 console.log("28/29. attachments outlive a deleted message; files-only messages");

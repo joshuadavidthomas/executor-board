@@ -24,7 +24,16 @@ import {
 } from "./board.js";
 import { account, As, transactAs, BOARD_ACTOR, LabelFilters, sleep, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
-import { can, hiddenChannels, loadAccess, readableClause, requireAccess, type Access } from "./access.js";
+import {
+  can,
+  canClaimIn,
+  hiddenChannels,
+  loadAccess,
+  readableClause,
+  requireAccess,
+  requireClaimRights,
+  type Access,
+} from "./access.js";
 import { actorsForHandle, canModify, describeActor, normalizeProfile, type Actor } from "./identity.js";
 import { deliverTask } from "./inbox.js";
 import { emitPosted, findIdempotent, insertMessage, startThread } from "./messages.js";
@@ -211,13 +220,18 @@ function requireOwner(sql: SqlReader, actor: Actor, task: TaskRow) {
 type ClaimAction = "renew" | "release" | "complete" | "fail" | "block";
 type OwnerAction = "hold" | "unblock" | "reopen" | "cancel" | "assign" | "needs";
 
-/** A claim that is over can't change the task: `action` takes a live claim, and this one. */
-function requireClaim(action: ClaimAction, actor: Actor, task: TaskRow, claim: string, now: number) {
+/**
+ * A claim that is over can't change the task: `action` takes a live claim, and
+ * this one. Each step checks the holder may still claim in the task's channel,
+ * so revoking `read` or `task.claim` stops a claim at its next step.
+ */
+function requireClaim(sql: SqlReader, action: ClaimAction, actor: Actor, task: TaskRow, claim: string, now: number) {
   requireTransition(action, task, now);
   if (task.claim_id !== claim) throw new BoardError(...claimLost(task));
   if (task.holder !== actor.id) {
     throw new BoardError("claim_not_held", `${task.id} is held by ${task.holder}, not ${actor.id}. Use the same \`as\` you claimed with.`);
   }
+  requireClaimRights(sql, actor, task.channel);
 }
 
 function leaseMs(seconds: number | undefined): number {
@@ -290,6 +304,8 @@ function createTaskRow(
   forProfile: string | undefined,
 ): TaskRow {
   const now = Date.now();
+  requireAccess(sql, actor, channel, "task.create");
+  if (forProfile) requireAccess(sql, actor, channel, "task.assign");
   const assignee = forProfile ? profileOf(sql, actor.id, forProfile) : null;
   sql.exec(
     `INSERT INTO tasks (id, channel, owner, assignee, state, created_at, updated_at) VALUES (?, ?, ?, ?, 'ready', ?, ?)`,
@@ -427,7 +443,7 @@ const For = string({
 export const create = mutation(
   {
     description:
-      "Create a task agents can claim: a new thread in `channel` with `text`, or make the existing thread `id` a task.",
+      "Create a task agents can claim: a new thread in `channel` with `text`, or make the existing thread `id` a task. Takes `task.create` in the channel (whoever created a channel has it there), and `task.assign` for `for`.",
     input: object({
       channel: string({ description: "Channel for a new task thread" }).optional(),
       text: string({ description: "The work, as instructions for whoever claims it (Markdown)" }).optional(),
@@ -492,7 +508,7 @@ export const create = mutation(
 export const createMany = mutation(
   {
     description:
-      "Create a plan of tasks in one channel in one write, where later tasks can wait for earlier ones by `key`. With `idempotencyKey`, running the same plan again creates nothing. One write holds 15 units (14 with `idempotencyKey`): each task, label, file and prerequisite counts one. Split a longer plan into several calls, earliest tasks first, passing the ids an earlier call returned in `needs`; a ready task from an earlier call can be claimed before a later one lands.",
+      "Create a plan of tasks in one channel in one write (takes `task.create` there, and `task.assign` for `for`), where later tasks can wait for earlier ones by `key`. With `idempotencyKey`, running the same plan again creates nothing. One write holds 15 units (14 with `idempotencyKey`): each task, label, file and prerequisite counts one. Split a longer plan into several calls, earliest tasks first, passing the ids an earlier call returned in `needs`; a ready task from an earlier call can be claimed before a later one lands.",
     input: object({
       channel: string(),
       tasks: array(
@@ -675,7 +691,7 @@ const MAX_CLAIM_CHANNELS = 50;
 
 /**
  * Where `claim` with a channel looks: the channels under the selector you can
- * label in, and the owners you take from. Bounded as the spec bounds it.
+ * claim in, and the owners you take from. Bounded as the spec bounds it.
  */
 function claimPlaces(sql: SqlReader, actor: Actor, target: string, from: readonly string[]) {
   const selector = channelSelector("path", target);
@@ -692,7 +708,7 @@ function claimPlaces(sql: SqlReader, actor: Actor, target: string, from: readonl
       `${target} holds ${inTree.length} channels; claim from a subtree of at most ${MAX_CLAIM_CHANNELS}.`,
     );
   }
-  const channels = inTree.filter((path) => can(access, path, "label"));
+  const channels = inTree.filter((path) => canClaimIn(access, path));
   const owners = claimableOwners(sql, actor, from);
   if (channels.length * owners.length > MAX_CLAIM_PLACES) {
     throw new BoardError(
@@ -718,7 +734,7 @@ function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
 export const claim = mutation(
   {
     description:
-      "Claim a task to work on: one task by `id`, or the oldest ready task in `channel` (or a subtree like `work/`) with every `label`. Returns a `claim` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release.",
+      "Claim a task to work on: one task by `id`, or the oldest ready task in `channel` (or a subtree like `work/`) with every `label`. Takes `read` and `task.claim` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. Returns a `claim` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release.",
     input: object({
       id: TaskId.optional(),
       channel: string({ description: "Claim the oldest ready task here instead of a specific `id`" }).optional(),
@@ -741,8 +757,8 @@ export const claim = mutation(
       const claimed = transactAs(ctx, input.as, (sql, actor) => {
         expireLeases(sql, Date.now());
         const task = getTask(sql, input.id!);
-        // Anyone who can label in a task's channel can claim it by its id.
-        requireAccess(sql, actor, task.channel, "label");
+        // Anyone who can claim in a task's channel can claim it by its id, whoever owns it.
+        requireClaimRights(sql, actor, task.channel);
         if (task.assignee && task.assignee !== actor.id) {
           throw new BoardError("task_assigned", `${task.id} is kept for ${task.assignee}; only that profile can claim it.`);
         }
@@ -811,7 +827,7 @@ function withClaim(ctx: M, action: ClaimAction, input: { id: string; claim: stri
   return transactAs(ctx, input.as, (sql, actor) => {
     const now = Date.now();
     const task = getTask(sql, input.id);
-    requireClaim(action, actor, task, input.claim, now);
+    requireClaim(sql, action, actor, task, input.claim, now);
     return step(sql, actor, task, action, work);
   });
 }
@@ -935,7 +951,7 @@ export const cancel = mutation(
 
 export const assign = mutation(
   {
-    description: "Keep a task for one of its owner's profiles (`to`), or return it to anyone who can claim it (`pool: true`). For the task's owner, or anyone with `manage` in its channel.",
+    description: "Keep a task for one of its owner's profiles (`to`), or return it to anyone who can claim it (`pool: true`). For the task's owner, or anyone with `manage` in its channel, with `task.assign` there.",
     input: object({
       id: TaskId,
       to: string({ description: "One of your profiles, such as `deployer`" }).optional(),
@@ -947,6 +963,7 @@ export const assign = mutation(
   async (ctx: M, input) =>
     asOwner(ctx, "assign", input, ({ sql, actor, task, move }) => {
       if (!input.pool === !input.to) throw new BoardError("invalid_input", "Give either `to` or `pool: true`.");
+      requireAccess(sql, actor, task.channel, "task.assign");
       const assignee = input.to ? profileOf(sql, task.owner, input.to) : null;
       const assigned = move({ assignee }, { assignee });
       if (assignee) deliverTask(sql, assigned, "assigned", actor);

@@ -182,7 +182,9 @@ export const Grant = object({
   handle: string(),
   displayName: string().optional(),
   scope: string(),
-  permission: string(),
+  permission: string({
+    description: "read, post, react, label, manage, sync, task.create, task.assign, task.claim, task.approve or all",
+  }),
   grantedBy: string(),
   createdAt: string(),
 });
@@ -196,7 +198,12 @@ export const AccessList = object({
 export const Check = object({
   channel: string(),
   private: boolean(),
-  can: array(string()),
+  can: array(
+    string({
+      description:
+        "What you can do here: read, post, react, label, manage, sync, task.create, task.assign, task.claim, task.approve",
+    }),
+  ),
 });
 
 export const Upload = object({

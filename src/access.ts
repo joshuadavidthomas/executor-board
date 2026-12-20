@@ -6,11 +6,20 @@ import type { Actor } from "./identity.js";
 /**
  * Per-channel access. Every member can read, post, react and label in a
  * channel no private scope covers. In a private channel each of those needs a
- * grant whose scope covers it. `manage` (grant, revoke, change privacy) and
- * `sync` (link to GitHub) always need a grant. A profile uses its principal's
- * grants.
+ * grant whose scope covers it. `manage` (grant, revoke, change privacy),
+ * `sync` (link to GitHub) and the task permissions always need a grant, except
+ * that whoever created a channel holds the task permissions there. A profile
+ * uses its principal's grants.
+ *
+ * Task permissions keep posting apart from making and taking work, because a
+ * task's text is instructions to whoever claims it:
+ *   task.create   make a task, a plan, or a task of an existing thread
+ *   task.assign   keep a task for a profile (`for`, `tasks.assign`)
+ *   task.claim    claim tasks (with `read`) and keep working them
+ *   task.approve  reserved for approving held work; nothing checks it yet
  */
-export const PERMISSIONS = ["read", "post", "react", "label", "manage", "sync"] as const;
+export const TASK_PERMISSIONS = ["task.create", "task.assign", "task.claim", "task.approve"] as const;
+export const PERMISSIONS = ["read", "post", "react", "label", "manage", "sync", ...TASK_PERMISSIONS] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 const MEMBER_DEFAULTS: readonly Permission[] = ["read", "post", "react", "label"];
 
@@ -47,10 +56,30 @@ export function loadAccess(sql: SqlReader, actorOrPrincipal: Actor | string): Ac
   return {
     principal,
     privateScopes: sql.exec<{ scope: string }>("SELECT scope FROM private_scopes").toArray().map((r) => r.scope),
-    grants: sql
-      .exec<{ scope: string; permission: string }>("SELECT scope, permission FROM grants WHERE principal = ?", principal)
-      .toArray(),
+    grants: [
+      ...sql
+        .exec<{ scope: string; permission: string }>("SELECT scope, permission FROM grants WHERE principal = ?", principal)
+        .toArray(),
+      ...creatorGrants(sql, principal),
+    ],
   };
+}
+
+/**
+ * The task permissions a principal holds in each channel it, or one of its
+ * profiles, created. Derived from `channels.created_by`, so they cover
+ * channels made before task permissions existed, and aren't listed as grants.
+ */
+function creatorGrants(sql: SqlReader, principal: string): { scope: string; permission: string }[] {
+  return sql
+    .exec<{ path: string }>(
+      "SELECT path FROM channels WHERE created_by = ? OR substr(created_by, 1, length(?) + 1) = ? || '+'",
+      principal,
+      principal,
+      principal,
+    )
+    .toArray()
+    .flatMap((c) => TASK_PERMISSIONS.map((permission) => ({ scope: c.path, permission })));
 }
 
 export function isPrivate(access: Pick<Access, "privateScopes">, channel: string): boolean {
@@ -69,6 +98,21 @@ export function can(access: Access, channel: string, permission: Permission): bo
 
 export function permissionsIn(access: Access, channel: string): Permission[] {
   return PERMISSIONS.filter((p) => can(access, channel, p));
+}
+
+/** Whether the actor may claim tasks in the channel, and keep working one it holds: `read` and `task.claim`. */
+export function canClaimIn(access: Access, channel: string): boolean {
+  return can(access, channel, "read") && can(access, channel, "task.claim");
+}
+
+/** Throw `forbidden` unless the actor may claim, or keep working, tasks in the channel. */
+export function requireClaimRights(sql: SqlReader, actor: Actor, channel: string) {
+  if (!canClaimIn(loadAccess(sql, actor), channel)) {
+    throw new BoardError(
+      "forbidden",
+      `You can't claim or work tasks in #${channel}; that takes read and task.claim. Ask someone who manages it for access.`,
+    );
+  }
 }
 
 /** Throw `forbidden` unless the actor may do this in the channel. */

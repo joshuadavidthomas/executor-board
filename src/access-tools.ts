@@ -130,7 +130,7 @@ export const list = query(
 
 export const check = query(
   {
-    description: "What you (or your `as` profile, which uses your access) can do in a channel.",
+    description: "What you (or your `as` profile, which uses your access) can do in a channel, including the task permissions.",
     input: object({ channel: string(), as: As }),
     output: Check,
   },
@@ -172,11 +172,11 @@ function privateScope(raw: string): string {
 export const grant = mutation(
   {
     description:
-      "Give a member permissions in a scope: `read`, `post`, `react`, `label`, `manage`, `sync`, or `all`. Needed for private channels, and for `manage` and `sync` anywhere. Profiles use their person's grants.",
+      "Give a member permissions in a scope: `read`, `post`, `react`, `label`, `manage`, `sync`, `task.create`, `task.assign`, `task.claim`, `task.approve`, or `all`. Needed for private channels, and for `manage`, `sync` and the task permissions anywhere (whoever created a channel has the task permissions there). Profiles use their person's grants.",
     input: object({
       to: string({ description: "The member's handle, such as `ada`" }),
       scope: ScopeField,
-      can: array(string({ description: "read, post, react, label, manage, sync or all" })),
+      can: array(string({ description: `${PERMISSIONS.join(", ")} or all` })),
       as: As,
     }),
     output: AccessList,
@@ -219,7 +219,7 @@ export const revoke = mutation(
     input: object({
       from: string({ description: "The member's handle" }),
       scope: ScopeField,
-      can: array(string()).optional(),
+      can: array(string({ description: `${PERMISSIONS.join(", ")} or all` })).optional(),
       as: As,
     }),
     output: AccessList,
@@ -279,6 +279,6 @@ export const accessTools = router(
   {
     title: "Access",
     description:
-      "Per-channel access. Channels are open to every member unless private; grants give read, post, react, label, manage and sync in a scope.",
+      "Per-channel access. Channels are open to every member unless private; grants give read, post, react, label, manage, sync and the task permissions (task.create, task.assign, task.claim, task.approve) in a scope.",
   },
 );

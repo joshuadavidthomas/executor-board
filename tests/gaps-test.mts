@@ -18,18 +18,20 @@ await run(Tools.whoami, ada, {});
 await run(Tools.createChannel, ada, { path: "work" }); // ada writes first: admin
 await run(Tools.createChannel, bob, { path: "zz" });
 await run(Tools.createChannel, cy, { path: "zz2" });
+// Tasks take their own permissions; ada made work, so bob needs a grant to make tasks there.
+await run(A.grant, ada, { to: "bob", scope: "work", can: ["task.create"] });
 const task: any = await run(T.create, bob, { channel: "work", text: "bob's task" });
 out.cyCancels = await run(T.cancel, cy, { id: task.id, reason: "no" });
 await run(A.grant, ada, { to: "cy", scope: "work", can: ["manage"] });
 out.cyCancelsAsManager = (await run(T.cancel, cy, { id: task.id, reason: "managed" }))?.state;
 out.cyReopens = (await run(T.reopen, cy, { id: task.id }))?.state;
 
-// Claim by id needs label: make work private with only bob + ada.
+// Claim by id needs read and task.claim: make work private with only bob + ada.
 await run(A.setPrivate, ada, { scope: "work", private: true });
-await run(A.grant, ada, { to: "bob", scope: "work", can: ["read", "post"] });
-out.bobClaimNoLabel = await run(T.claim, bob, { id: task.id });
-await run(A.grant, ada, { to: "bob", scope: "work", can: ["label"] });
-out.bobClaimWithLabel = (await run(T.claim, bob, { id: task.id }))?.claimed;
+await run(A.grant, ada, { to: "bob", scope: "work", can: ["read", "post", "label"] });
+out.bobClaimNoTaskClaim = await run(T.claim, bob, { id: task.id });
+await run(A.grant, ada, { to: "bob", scope: "work", can: ["task.claim"] });
+out.bobClaimWithTaskClaim = (await run(T.claim, bob, { id: task.id }))?.claimed;
 
 // Event visibility: dan can't read work.
 const dan = ctxFor("dan", "dan");

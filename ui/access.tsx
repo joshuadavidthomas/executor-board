@@ -6,14 +6,18 @@ import { Avatar, Who } from "./format.js";
 
 const ROLES = {
   member: { label: "Can post", can: ["read", "post", "react", "label"] },
+  worker: {
+    label: "Can run tasks",
+    can: ["read", "post", "react", "label", "task.create", "task.assign", "task.claim"],
+  },
   reader: { label: "Can read", can: ["read"] },
   manager: { label: "Manages", can: ["all"] },
 } as const;
 type Role = keyof typeof ROLES;
 
 function roleOf(perms: string[]): string {
-  if (perms.includes("all")) return "Manages";
-  if (perms.includes("manage")) return "Manages";
+  if (perms.includes("all") || perms.includes("manage")) return "Manages";
+  if (perms.includes("task.claim") && perms.includes("task.create")) return "Can run tasks";
   if (perms.includes("post")) return "Can post";
   if (perms.length === 1 && perms[0] === "read") return "Can read";
   return perms.join(", ");
@@ -52,7 +56,7 @@ export function AccessPanel({ channel }: { channel: string }) {
               ? ownPrivate
                 ? "Only the people below can see this channel."
                 : "A private parent hides this channel; only the people below can see it."
-              : "Every member can read and post here. Grants below add managing."}
+              : "Every member can read and post here. Grants below add running tasks and managing."}
           </p>
         </div>
         {(!isPrivate || ownPrivate) && (
