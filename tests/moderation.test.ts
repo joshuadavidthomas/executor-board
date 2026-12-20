@@ -1,0 +1,73 @@
+// Managers delete others' messages. From legacy/tests test-l-moderation, less
+// GitHub content (section 83, phase 5). channels.remove is page-only now, and
+// Executor approval annotations are no longer the board's to declare, so 84
+// checks only that a manager can empty a channel and then remove it.
+import { expect, it } from "@effect/vitest";
+import { Effect } from "effect";
+import { makeDb } from "../src/db.ts";
+import { codeOf, crew, makeBoard } from "./harness.ts";
+
+const setup = Effect.gen(function* () {
+  const board = yield* makeBoard();
+  const c = yield* crew(board, "ada", "bob", "carol");
+  yield* c.ada("channels.create", { path: "mod" });
+  yield* c.page.ada("access.grant", { to: "carol", scope: "mod", can: ["manage"] });
+  const db = makeDb(board.sql);
+  const row = (id: string) => db.one<{ text: string; deleted_at: number | null; deleted_by: string | null }>("SELECT text, deleted_at, deleted_by FROM messages WHERE id = ?", id);
+  return { db, row, ...c };
+});
+
+it.effect("a channel's manager, as themselves, deletes anyone's message there; deletedBy names them", () =>
+  Effect.gen(function* () {
+    const { db, row, ada, bob, carol } = yield* setup;
+    const bobs = yield* bob("post", { channel: "mod", text: "spam spam" });
+    const elsewhere = yield* bob("post", { channel: "general", text: "fine here" });
+    const profilePost = yield* bob("post", { channel: "mod", text: "from my agent", as: "helper" });
+    const carols = yield* carol("post", { channel: "mod", text: "carol's" });
+    expect(codeOf(yield* bob("remove", { id: carols.message.id }))).toBe("not_author");
+    expect(codeOf(yield* carol("remove", { id: bobs.message.id, as: "bot" }))).toBe("not_author");
+    expect(codeOf(yield* carol("remove", { id: elsewhere.message.id }))).toBe("not_author");
+    expect(codeOf(yield* carol("remove", { id: bobs.message.id, ifRevision: 99 }))).toBe("revision_conflict");
+
+    const modded = yield* carol("remove", { id: bobs.message.id, ifRevision: bobs.message.revision });
+    expect(modded).toMatchObject({ deleted: true, text: "", deletedBy: { handle: "carol" } });
+    expect(yield* row(bobs.message.id)).toMatchObject({ deleted_by: "user:carol" });
+    expect((yield* row(bobs.message.id)).deleted_at).not.toBeNull();
+    const logged = yield* db.one<{ n: number }>("SELECT COUNT(*) AS n FROM events WHERE type = 'message.deleted' AND message_id = ? AND actor = 'user:carol'", bobs.message.id);
+    expect(logged.n).toBe(1);
+    expect(codeOf(yield* carol("remove", { id: bobs.message.id }))).toBe("message_deleted");
+    expect(yield* carol("remove", { id: profilePost.message.id })).toMatchObject({ deleted: true, deletedBy: { handle: "carol" } });
+    expect(yield* ada("remove", { id: elsewhere.message.id })).toMatchObject({ deleted: true, deletedBy: { handle: "ada" } });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("editing stays the author's; deleting a task's root cancels the task", () =>
+  Effect.gen(function* () {
+    const { db, ada, bob, carol } = yield* setup;
+    const another = yield* bob("post", { channel: "mod", text: "edit me" });
+    expect(codeOf(yield* carol("edit", { id: another.message.id, text: "changed" }))).toBe("not_author");
+    const own = yield* bob("remove", { id: another.message.id });
+    expect(own.deleted).toBe(true);
+    expect(own.deletedBy).toBeUndefined();
+
+    const task = yield* ada("tasks.create", { channel: "mod", text: "do a thing" });
+    yield* carol("remove", { id: task.id });
+    expect((yield* db.one<{ state: string }>("SELECT state FROM tasks WHERE id = ?", task.id)).state).toBe("canceled");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a manager empties a channel of others' messages, then removes it", () =>
+  Effect.gen(function* () {
+    const { ada, bob, carol, page } = yield* setup;
+    yield* ada("channels.create", { path: "trash" });
+    yield* page.ada("access.grant", { to: "carol", scope: "trash", can: ["manage"] });
+    const t1 = yield* bob("post", { channel: "trash", text: "one" });
+    const t2 = yield* ada("reply", { id: t1.message.id, text: "two" });
+    const blocked = yield* page.carol("channels.remove", { channel: "trash" });
+    expect(blocked.code).toBe("channel_not_empty");
+    expect(blocked.message).toContain("anyone's");
+    yield* carol("remove", { id: t2.message.id });
+    yield* carol("remove", { id: t1.message.id });
+    expect((yield* page.carol("channels.remove", { channel: "trash" })).path).toBe("trash");
+  }).pipe(Effect.scoped),
+);

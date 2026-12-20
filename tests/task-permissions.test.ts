@@ -1,6 +1,7 @@
 // Task permissions: posting doesn't make or take work. ada (admin) makes
 // "work"; bob, cy and dan are plain members until granted. From
-// legacy/tests test-f-security, and the task parts of test-a-leaks.
+// legacy/tests test-f-security, the task parts of test-a-leaks, and the
+// checks of the gaps-test script.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";
@@ -157,5 +158,28 @@ it.effect("a channel claim counts only the channels you can read", () =>
     yield* page.ada("access.setPrivate", { scope: "hush/", private: true });
     expect(codeOf(yield* ada("tasks.claim", { channel: "hush/" }))).toBe("channel_tree_too_large");
     expect(yield* bob("tasks.claim", { channel: "hush/" })).toEqual({ claimed: false, reason: "nothing_ready" });
+    // Six channels for forty profiles is 240 places to look, over the 200 a claim takes.
+    for (let i = 0; i < 40; i++) {
+      yield* db.run(
+        "INSERT INTO actors (id, principal, profile, handle, handle_lower, created_at, updated_at) VALUES (?, 'user:x', ?, ?, ?, 0, 0)",
+        `user:x+p${i}`, `p${i}`, `x/p${i}`, `x/p${i}`,
+      );
+    }
+    for (let i = 0; i < 6; i++) yield* db.run("INSERT INTO channels (path, created_by, created_at) VALUES (?, 'user:ada', 0)", `mid/c${i}`);
+    expect(codeOf(yield* ada("tasks.claim", { channel: "mid/", from: ["x/"] }))).toBe("claim_too_wide");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a channel's manager may cancel and reopen others' tasks; others may not", () =>
+  Effect.gen(function* () {
+    const board = yield* makeBoard();
+    const { ada, bob, cy, page } = yield* crew(board, "ada", "bob", "cy");
+    yield* ada("channels.create", { path: "work" });
+    yield* page.ada("access.grant", { to: "bob", scope: "work", can: ["task.create"] });
+    const task = yield* bob("tasks.create", { channel: "work", text: "bob's task" });
+    expect(codeOf(yield* cy("tasks.cancel", { id: task.id, reason: "no" }))).toBe("task_not_owned");
+    yield* page.ada("access.grant", { to: "cy", scope: "work", can: ["manage"] });
+    expect((yield* cy("tasks.cancel", { id: task.id, reason: "managed" })).state).toBe("canceled");
+    expect((yield* cy("tasks.reopen", { id: task.id })).state).toBe("ready");
   }).pipe(Effect.scoped),
 );

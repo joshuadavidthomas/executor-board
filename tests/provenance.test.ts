@@ -1,11 +1,12 @@
-// Provenance basics (legacy test-g-provenance section 35, and the actor kinds
-// of 38), the event log, and that a refused write leaves nothing behind.
+// Provenance (legacy test-g-provenance sections 35, 39 and 40, and the actor kinds
+// of 38), the event log, and that a refused write leaves nothing behind. The
+// GitHub sections (36-38) come with sync (phase 5).
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { provenanceOf } from "../src/hydrate.ts";
 import { BOARD_ACTOR } from "../src/identity.ts";
 import { encodeCursor } from "../src/log.ts";
-import { call, codeOf, makeBoard } from "./harness.ts";
+import { call, codeOf, crew, makeBoard } from "./harness.ts";
 
 it.effect("a board post names the member, or their profile, that wrote it", () =>
   Effect.gen(function* () {
@@ -71,5 +72,33 @@ it.effect("a refused write leaves nothing behind, not even the profile it named"
     expect(codeOf(late)).toBe("invalid_blocks");
     const last = yield* board.sql<{ n: number }>`SELECT (SELECT count(*) FROM actors) + (SELECT count(*) FROM events) + (SELECT count(*) FROM channels) AS n`;
     expect(last[0]!.n).toBe(before[0]!.n + 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("edits, tasks, files, events and inbox items carry provenance", () =>
+  Effect.gen(function* () {
+    const board = yield* makeBoard();
+    const { ada, bob } = yield* crew(board, "ada", "bob");
+    const mine = yield* ada("post", { channel: "general", text: "by ada" });
+    expect((yield* ada("edit", { id: mine.message.id, text: "by ada, edited" })).message.provenance.revision).toBe(2);
+
+    const local = yield* ada("tasks.create", { channel: "general", text: "local work" });
+    expect(local).toMatchObject({ executionEligible: true, approvalRequired: false });
+    expect(local.blockedBy).toBeUndefined();
+    expect(local.provenance).toMatchObject({ actorKind: "principal", actorId: local.message.by.id });
+    expect((yield* ada("tasks.list", {})).find((t: { id: string }) => t.id === local.id)).toMatchObject({ approvalRequired: false });
+
+    const up = yield* ada("files.upload", { name: "notes.txt", contentType: "text/plain", base64: btoa("hello") });
+    const withFile = yield* ada("post", { channel: "general", text: "attached", files: [up.id], as: "fixer-1" });
+    expect(withFile.message.files[0].provenance).toMatchObject({ actorKind: "profile", actorId: "user:ada+fixer-1", origin: "board" });
+    const posted = (yield* ada("events", { after: "cur_0", types: ["message.posted"], limit: 200 })).events;
+    const byProfile = posted.find((e: { messageId: string }) => e.messageId === withFile.message.id);
+    expect(byProfile.provenance).toMatchObject({ actorKind: "profile", principal: "user:ada" });
+    expect(posted.every((e: { provenance?: { actorKind: unknown } }) => typeof e.provenance?.actorKind === "string")).toBe(true);
+
+    yield* bob("post", { channel: "general", text: "hi @ada" });
+    const inbox = (yield* ada("inbox.list", {})).items;
+    expect(inbox.length).toBeGreaterThan(0);
+    for (const i of inbox) expect(i.provenance.actorId).toBe(i.first.provenance.actorId);
   }).pipe(Effect.scoped),
 );
