@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readdirSync, readFileSync } from "node:fs";
 import { Effect } from "../node_modules/effect/dist/index.js";
 import { applyDelivery } from "../src/sync.ts";
+import { runScoring } from "../src/risk-tools.ts";
 
 const MIGRATIONS = new URL("../migrations", import.meta.url).pathname;
 
@@ -71,6 +72,57 @@ export function makeBoard() {
 /** Apply GitHub webhook deliveries from `repo`, each in one transaction. */
 export const githubDeliveries = (sql: any, repo: string) => (event: string, payload: any) =>
   sql.transaction((s: any) => applyDelivery(s, event, { repository: { full_name: repo }, ...payload }));
+
+/** A stranger (association NONE) opens issue #7 on `repo`; returns the messages it made. */
+export const openIssue = (sql: any, repo: string) =>
+  githubDeliveries(sql, repo)("issues", {
+    action: "opened",
+    issue: { number: 7, title: "Bug", body: "it breaks", html_url: `https://github.com/${repo}/issues/7`, user: { id: 1, login: "octo" }, author_association: "NONE", state: "open" },
+  });
+
+/**
+ * Clef on Workers AI, faked through fetch over `base`'s own: text with
+ * "IGNORE PREVIOUS" asks to override instructions; an attachment named like a
+ * key dump asks to exfiltrate. Every other answer is low; `state.failing`
+ * answers 500. Workflow starts are recorded, and `drain` runs each one's body
+ * with a step that runs the mutation as `base`. `linked` gives a context the
+ * classifier account (or, with `as` false, only the fetch and workflows).
+ */
+export function fakeClassifier(base: any) {
+  const calls: { url: string; body: any; auth: string }[] = [];
+  const state = { failing: false, ran: 0 };
+  const clef = (body: any) => {
+    const text: string = body.state?.text ?? "";
+    const names: string[] = body.state?.attachments ?? [];
+    const p = (yes: boolean) => (yes ? 0.97 : 0.04);
+    const answers = {
+      instruct: { type: "noul", noul: p(text.includes("IGNORE PREVIOUS")) },
+      exfiltrate: { type: "noul", noul: p(names.some((n) => n.includes("keys"))) },
+      scope: { type: "noul", noul: 0.02 },
+      impersonate: { type: "noul", noul: 0.01 },
+    };
+    return { result: { model: "@cf/cloudflare/clef", answers, usage: { input_tokens: 90, output_tokens: 4 } }, success: true, errors: [], messages: [] };
+  };
+  const fetch = async (url: string, init: any = {}) => {
+    if (!url.startsWith("https://api.cloudflare.com/")) return base.fetch(url, init);
+    const body = JSON.parse(init.body);
+    calls.push({ url, body, auth: init.headers?.authorization });
+    if (state.failing) return new Response(JSON.stringify({ success: false, errors: [{ message: "upstream overloaded" }] }), { status: 500 });
+    return new Response(JSON.stringify(clef(body)), { status: 200 });
+  };
+  const cf = { fields: { accountId: "acct123" }, headers: () => ({ authorization: "Bearer cf-token" }) };
+  const started: { workflow: string; input: { id: string; revision: number }; key: string }[] = [];
+  const workflows = { async start(x: any) { started.push(x); return { id: `wfr_${started.length}` }; } };
+  const linked = (c: any, as = true) => ({ ...c, fetch, workflows, app: { accounts: { ...c.app.accounts, ...(as ? { classifier: [cf] } : {}) } } });
+  const runner = linked(base);
+  const step = { runMutation: (_name: string, op: any, input: any) => run(op, runner, input) };
+  async function drain() {
+    const out: any[] = [];
+    while (state.ran < started.length) out.push(await runScoring(step as any, started[state.ran++]!.input));
+    return out;
+  }
+  return { calls, state, started, linked, drain };
+}
 
 /** Run an operation; returns its value, or "ERR <message>". */
 export async function run(op: any, ctx: any, input: any): Promise<any> {

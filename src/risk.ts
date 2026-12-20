@@ -1,6 +1,5 @@
 import type { SqlReader } from "apps";
-import { covers, isPrivate, loadAccess } from "./access.js";
-import { BoardError } from "./errors.js";
+import { isPrivate, loadAccess, mostSpecificScope, policyCovers } from "./access.js";
 import { RISK_QUESTIONS_VERSION, type Classification, type RiskState } from "./classifier.js";
 import { deliverMessage, deliverTask } from "./inbox.js";
 import { isExternalActor } from "./trust.js";
@@ -16,12 +15,16 @@ import { isExternalActor } from "./trust.js";
 // and the `board.risk` label and changes nothing else. Where a policy
 // enforces:
 //   high              the task can't be claimed (`blockedBy: ["risk"]`,
-//                     `approvalRequired`), and the message wakes no agent
+//                     `approvalRequired`) until a member approves the
+//                     revision (approval.ts), and the message wakes no agent
 //   pending, failed,  fail closed: the task can't be claimed
 //   skipped           (`blockedBy: ["risk-pending"]`) and a new message's wake
 //                     (message.posted, profiles' inboxes) waits for its score;
-//                     a low score releases it from the scoring mutation
-// Members reading as themselves still see everything.
+//                     a low score releases it from the scoring mutation.
+//                     Failed and skipped need approval, which clears them;
+//                     nothing clears pending but its score
+// Members reading as themselves still see everything. approval.ts decides
+// what holds a task, from these and the rest.
 //
 // Queueing happens in the writing transaction: a `pending` row per revision.
 // After the transaction, the write starts the `scoreRisk` workflow, which
@@ -62,21 +65,9 @@ const policyOut = (row: PolicyRow): RiskPolicy => ({
   scorePrivate: row.score_private === 1,
 });
 
-/** Whether a policy on `policy` applies to `target`, a channel or a scope such as `www/`. */
-function policyCovers(policy: string, target: string): boolean {
-  if (policy === "/" || policy === target) return true;
-  if (!policy.endsWith("/")) return false;
-  const base = target.endsWith("/") ? target.slice(0, -1) : target;
-  return covers(policy, base);
-}
-
 /** The policy for a channel or scope: the most specific row covering it (exact, then the longest subtree, then "/"), or the defaults. */
 export function policyFor(sql: SqlReader, target: string): RiskPolicy {
-  const best = sql
-    .exec<PolicyRow>("SELECT scope, threshold, enforce, score_private FROM risk_policies")
-    .toArray()
-    .filter((r) => policyCovers(r.scope, target))
-    .sort((a, b) => Number(b.scope === target) - Number(a.scope === target) || b.scope.length - a.scope.length)[0];
+  const best = mostSpecificScope(sql.exec<PolicyRow>("SELECT scope, threshold, enforce, score_private FROM risk_policies").toArray(), target);
   return best ? policyOut(best) : DEFAULT_POLICY;
 }
 
@@ -258,42 +249,6 @@ export function riskHold(risk: Pick<RiskOut, "revision"> & { status: string } | 
   if (!policy.enforce || !risk || risk.revision !== revision) return undefined;
   if (risk.status === "low") return undefined;
   return risk.status === "high" ? "risk" : "risk-pending";
-}
-
-/** Throw `risk_held` unless risk lets the task rooted at `id` be claimed. */
-export function requireRiskClear(sql: SqlReader, id: string) {
-  const row = messageRow(sql, id);
-  if (!row) return;
-  const hold = riskHold(riskOf(sql, [row]).get(id), row.revision, policyFor(sql, row.channel));
-  if (!hold) return;
-  throw new BoardError(
-    "risk_held",
-    hold === "risk"
-      ? `Task ${id}'s root scored as a likely prompt injection (\`board.risk=high\`) where risk is enforced, so it can't be claimed. A member must review it.`
-      : `Task ${id}'s root hasn't been scored for prompt-injection risk yet (\`board.risk\` pending, failed or skipped) where risk is enforced, so it can't be claimed yet.`,
-  );
-}
-
-/**
- * SQL true when risk lets the task row `alias` be claimed, for a claim from a
- * channel. `enforced` maps each enforcing channel among the candidates to
- * its threshold; bind it twice.
- */
-export function riskClearSql(alias: string): string {
-  const threshold = `json_extract(?, '$."' || ${alias}.channel || '"')`;
-  return `NOT EXISTS (SELECT 1 FROM messages rm JOIN message_risk rr ON rr.message_id = rm.id AND rr.revision = rm.revision
-    WHERE rm.id = ${alias}.id AND ${threshold} IS NOT NULL
-      AND (rr.status != 'scored' OR rr.max_score >= ${threshold}))`;
-}
-
-/** The enforcing channels among `channels`, with their thresholds, as `riskClearSql` binds them. */
-export function enforcedThresholds(sql: SqlReader, channels: readonly string[]): string {
-  const out: Record<string, number> = {};
-  for (const c of channels) {
-    const p = policyFor(sql, c);
-    if (p.enforce) out[c] = p.threshold;
-  }
-  return JSON.stringify(out);
 }
 
 // ---------------------------------------------------------------------------

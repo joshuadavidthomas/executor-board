@@ -11,7 +11,8 @@ import {
   type WorkflowContext,
   type WorkflowStep,
 } from "apps";
-import { canManageScope, hiddenChannels, loadAccess, requireAccess, validateScope } from "./access.js";
+import { hiddenChannels, loadAccess, requireAccess, validateScope } from "./access.js";
+import { configureScope } from "./access-tools.js";
 import { appendEvent, getMessageRow, hydrateOne } from "./board.js";
 import { CLEF_MODEL, clefClassifier, type ClassifierAccount } from "./classifier.js";
 import { account, As, transactAs, type M, type Q } from "./common.js";
@@ -243,11 +244,7 @@ export const configure = mutation(
     output: RiskStatus,
   },
   async (ctx: M, input) =>
-    transactAs(ctx, input.as, (sql, actor) => {
-      const scope = validateScope(input.scope);
-      if (!canManageScope(loadAccess(sql, actor), scope)) {
-        throw new BoardError("forbidden", `You can't manage ${scope === "/" ? "the board" : scope}; setting its risk policy takes \`manage\` there.`);
-      }
+    configureScope(ctx, input, "its risk policy", (sql, actor, scope) => {
       if (input.threshold !== undefined && !(input.threshold > 0 && input.threshold <= 1)) {
         throw new BoardError("invalid_input", "`threshold` is a probability above 0 and at most 1.");
       }

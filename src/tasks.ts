@@ -1,3 +1,4 @@
+import { always } from "apps/operations/approval";
 import {
   array,
   boolean,
@@ -22,7 +23,6 @@ import {
   validateChannel,
   type ActorRef,
   type Message,
-  type Provenance,
 } from "./board.js";
 import { account, As, transactAs, BOARD_ACTOR, LabelFilters, sleep, UNTRUSTED, type M, type Q } from "./common.js";
 import { BoardError } from "./errors.js";
@@ -31,16 +31,18 @@ import {
   canClaimIn,
   hiddenChannels,
   loadAccess,
+  principalOf,
   readableClause,
   requireAccess,
   requireClaimRights,
   type Access,
 } from "./access.js";
+import { approvalPolicyFor, gate, gateSql, taskGate, validApprovals } from "./approval.js";
 import { actorsForHandle, canModify, describeActor, normalizeProfile, type Actor } from "./identity.js";
 import { deliverTask } from "./inbox.js";
 import { emitPosted, insertMessage, startThread, type WriteInput } from "./messages.js";
-import { requireTrustedRoot, trustedSql, trustOfMessage } from "./trust.js";
-import { enforcedThresholds, policyFor, queueRisk, riskClearSql, riskHold } from "./risk.js";
+import { requireTrustedRoot } from "./trust.js";
+import { policyFor, queueRisk } from "./risk.js";
 import { startScoring } from "./risk-tools.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
@@ -380,15 +382,17 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], viewer: Actor, access
     .toArray()) {
     needs.set(n.task_id, [...(needs.get(n.task_id) ?? []), { id: n.needs_id, state: needState(n, access, now) }]);
   }
-  const refs = actorRefs(
-    sql,
-    tasks.flatMap((t) => [t.owner, ...(t.assignee ? [t.assignee] : []), ...(t.holder ? [t.holder] : [])]),
-  );
+  const approvals = validApprovals(sql, tasks.map((t) => t.id));
+  const refs = actorRefs(sql, [
+    ...tasks.flatMap((t) => [t.owner, ...(t.assignee ? [t.assignee] : []), ...(t.holder ? [t.holder] : [])]),
+    ...[...approvals.values()].map((a) => a.approvedBy),
+  ]);
   const ref = (id: string): ActorRef => refs.get(id) ?? { id, handle: id };
   return tasks.map((t) => {
     const state = effectiveState(t, now);
     const held = state === "claimed";
     const message = messages.get(t.id)!;
+    const approval = approvals.get(t.id);
     return {
       id: t.id,
       channel: t.channel,
@@ -406,27 +410,38 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], viewer: Actor, access
       message,
       ...(message.labels[PROMOTED_FROM] ? { promotedFrom: message.labels[PROMOTED_FROM] } : {}),
       ...(message.risk ? { risk: message.risk } : {}),
-      ...eligibility(message.provenance, riskHold(message.risk, message.revision, policyFor(sql, t.channel))),
+      ...eligibility(sql, t, message, approval !== undefined),
+      approval: approval
+        ? { by: { ...ref(approval.approvedBy) }, at: new Date(approval.approvedAt).toISOString(), revision: approval.revision }
+        : null,
     };
   });
 }
 
 /**
- * Whether a task's root may be executed, from its provenance and, where a
- * risk policy enforces, its risk score: board content and trusted GitHub
- * content may; other GitHub content may not, and claims refuse it
- * (`requireClaimRights`). Trusted means trusted: `approvalRequired` marks
- * untrusted roots, and roots an enforced policy scored high. Risk only adds
- * holds: a low score never clears one.
+ * Whether a task's root may be executed (approval.ts's `gate`): board content
+ * and trusted GitHub content may, unless risk or the channel's approval
+ * policy holds it; claims refuse the same (`requireClaimRights`). Trusted
+ * means trusted: approval is required for untrusted roots, roots an enforced
+ * risk policy scored high (or couldn't score), and where the channel's policy
+ * asks. Risk only adds holds: a low score never clears one.
  */
-function eligibility(provenance: Provenance, hold: ReturnType<typeof riskHold>) {
-  const untrusted = provenance.origin === "github" && provenance.trust !== "trusted";
-  const blockedBy = [...(untrusted ? ["external-untrusted"] : []), ...(hold ? [hold] : [])];
+function eligibility(sql: SqlReader, task: TaskRow, message: Message, approved: boolean) {
+  const { provenance } = message;
+  const { blockedBy, approvalRequired } = gate({
+    owner: task.owner,
+    untrusted: provenance.origin === "github" && provenance.trust !== "trusted",
+    risk: message.risk,
+    revision: message.revision,
+    riskPolicy: policyFor(sql, task.channel),
+    require: approvalPolicyFor(sql, task.channel).require,
+    approved,
+  });
   return {
     provenance,
     executionEligible: blockedBy.length === 0,
     ...(blockedBy.length ? { blockedBy } : {}),
-    approvalRequired: untrusted || hold === "risk",
+    approvalRequired,
   };
 }
 
@@ -729,6 +744,9 @@ export const list = query(
       label: LabelFilters,
       by: string({ description: "Only tasks owned by this handle; `ada/` includes ada's profiles" }).optional(),
       for: string({ description: "Only tasks assigned to this handle" }).optional(),
+      needsApproval: boolean({
+        description: "`true`: only tasks that require approval (`approvalRequired`) and have no valid `approval`; `false`: only the rest",
+      }).optional(),
       after: string({ description: "The id of the last task on the previous page, for the next page" }).optional(),
       limit: number({ description: "1-50, default 50" }).optional(),
     }),
@@ -772,6 +790,12 @@ export const list = query(
     if (input.for) {
       clauses.push("t.assignee IN (SELECT value FROM json_each(?))");
       bindings.push(JSON.stringify(actorsForHandle(sql, input.for)));
+    }
+    if (input.needsApproval !== undefined) {
+      const channels = sql.exec<{ channel: string }>("SELECT DISTINCT channel FROM tasks").toArray().map((r) => r.channel);
+      const needs = gateSql(sql, "t", channels).needsApproval;
+      clauses.push(input.needsApproval ? needs.sql : `NOT ${needs.sql}`);
+      bindings.push(...needs.bindings);
     }
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 50);
     const rows = sql
@@ -842,7 +866,7 @@ function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
 export const claim = mutation(
   {
     description:
-      `Claim a task to work on: one task by \`id\`, or the oldest ready task in \`channel\` (or a subtree like \`work/\`) with every \`label\`. Takes \`read\` and \`task.claim\` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. A task whose root came from GitHub and isn't trusted (\`executionEligible: false\`) can't be claimed (\`external_root\`); a channel claim skips it. Where a risk policy enforces (\`risk.configure\`), a task whose root scored high, or isn't scored yet, can't be claimed either (\`risk_held\`); a channel claim skips it. Returns a \`claim\` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release. ${UNTRUSTED}`,
+      `Claim a task to work on: one task by \`id\`, or the oldest ready task in \`channel\` (or a subtree like \`work/\`) with every \`label\`. Takes \`read\` and \`task.claim\` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. A task whose root came from GitHub and isn't trusted (\`executionEligible: false\`) can't be claimed (\`external_root\`); a channel claim skips it. Where a risk policy enforces (\`risk.configure\`), a task whose root scored high, or isn't scored yet, can't be claimed either (\`risk_held\`), and where the channel's approval policy (\`approvals.configure\`) requires one, nor can a task without a valid approval (\`approval_required\`); an approval of the root's current revision (\`tasks.approve\`) clears a high score and the policy, never a pending score or untrusted content. A channel claim skips what it can't claim. Returns a \`claim\` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release. ${UNTRUSTED}`,
     input: object({
       id: TaskId.optional(),
       channel: string({ description: "Claim the oldest ready task here instead of a specific `id`" }).optional(),
@@ -884,7 +908,7 @@ export const claim = mutation(
         const now = Date.now();
         expireLeases(sql, now);
         const places = claimPlaces(sql, actor, input.channel!, input.from ?? []);
-        const enforced = enforcedThresholds(sql, places.channels);
+        const executable = gateSql(sql, "t", places.channels).executable;
         const labelClauses: string[] = [];
         const labelBindings: string[] = [];
         for (const raw of input.label ?? []) {
@@ -896,13 +920,12 @@ export const claim = mutation(
           .exec<TaskRow>(
             `SELECT ${TASK_COLUMNS} FROM tasks t
              WHERE t.state = 'ready' AND t.channel IN (SELECT value FROM json_each(?)) ${labelClauses.join(" ")}
-               AND ${trustedSql("t.id")} AND ${riskClearSql("t")}
+               AND ${executable.sql}
                AND (t.assignee = ? OR (t.assignee IS NULL AND t.owner IN (SELECT value FROM json_each(?))))
              ORDER BY (t.assignee = ?) DESC, t.created_at LIMIT 1`,
             JSON.stringify(places.channels),
             ...labelBindings,
-            enforced,
-            enforced,
+            ...executable.bindings,
             actor.id,
             JSON.stringify(places.owners),
             actor.id,
@@ -945,10 +968,16 @@ function withClaim(ctx: M, action: ClaimAction, input: { id: string; claim: stri
 }
 
 /** Run `work` for `action` on a task you own or manage, inside one transaction. */
-function asOwner(ctx: M, action: OwnerAction, input: { id: string; as?: string }, work: (step: Step) => TaskRow) {
+/** Run `work` on a task as the caller, in one transaction, after recording lapsed leases. */
+function onTask<T>(ctx: M, input: { id: string; as?: string | undefined }, work: (sql: SqlReader, actor: Actor, task: TaskRow) => T): T {
   return transactAs(ctx, input.as, (sql, actor) => {
     expireLeases(sql, Date.now());
-    const task = getTask(sql, input.id);
+    return work(sql, actor, getTask(sql, input.id));
+  });
+}
+
+function asOwner(ctx: M, action: OwnerAction, input: { id: string; as?: string }, work: (step: Step) => TaskRow) {
+  return onTask(ctx, input, (sql, actor, task) => {
     requireOwner(sql, actor, task);
     // A task whose root was deleted stays canceled.
     if (getMessageRow(sql, task.id).deleted_at !== null) {
@@ -1096,6 +1125,117 @@ export const needs = mutation(
     }),
 );
 
+// ---------------------------------------------------------------------------
+// Approvals (the rules are in approval.ts)
+
+/**
+ * Throw `self_approval` when the approver's principal is behind the task: its
+ * owner, its root's author, its assignee or the holder of its current claim.
+ */
+function requireNotSelf(sql: SqlReader, actor: Actor, task: TaskRow) {
+  const related: [string, string | null][] = [
+    ["owner", task.owner],
+    ["root's author", getMessageRow(sql, task.id).author],
+    ["assignee", task.assignee],
+    ["claim's holder", effectiveState(task, Date.now()) === "claimed" ? task.holder : null],
+  ];
+  const self = related.find(([, id]) => id !== null && principalOf(id) === actor.principal);
+  if (self) {
+    throw new BoardError(
+      "self_approval",
+      `You can't approve ${task.id}: you, or a profile of yours, are its ${self[0]}. Another member with task.approve must approve it.`,
+    );
+  }
+}
+
+/** Change a task's approvals as the caller, in one transaction; return the task as they see it. */
+function approvalChange(ctx: M, input: { id: string; as?: string | undefined }, work: (sql: SqlReader, actor: Actor, task: TaskRow) => void) {
+  return onTask(ctx, input, (sql, actor, task) => {
+    work(sql, actor, task);
+    return taskOut(sql, task, actor);
+  });
+}
+
+/** Log an approval change on the task's thread. */
+function approvalEvent(sql: SqlReader, actor: Actor, task: TaskRow, type: string, payload: Record<string, unknown>) {
+  appendEvent(sql, { type, actor, channel: task.channel, messageId: task.id, threadId: task.id, payload: { state: task.state, ...payload } });
+}
+
+export const approve = mutation(
+  {
+    description:
+      "Approve a task's root at its current revision, so a task that requires approval (`approvalRequired`) can be claimed: it clears a high (or unscorable) risk score where risk is enforced, and the channel's approval policy (`approvals.configure`). It never clears untrusted GitHub content or a risk score still pending. Editing the root makes the approval stop counting. Takes `read` and `task.approve` in the task's channel, called as yourself (not `as` a profile), by a member who isn't the task's owner, its root's author, its assignee or its claim's holder. Pass `revision` to approve only that revision. Approving an approved revision again changes nothing. The board checks who approves and which revision; it can't tell whether a person did.",
+    input: object({
+      id: TaskId,
+      revision: number({ description: "Approve only if the root is at this revision; else `revision_conflict`" }).optional(),
+      note: string({ description: "Why, for the record; it's in the `task.approved` event" }).optional(),
+      as: As,
+    }),
+    output: S.Task,
+    approval: always(),
+  },
+  async (ctx: M, input) =>
+    approvalChange(ctx, input, (sql, actor, task) => {
+      if (actor.profile !== null) {
+        throw new BoardError("approver_profile", "Approvals come from members: call tasks.approve as yourself, without `as`.");
+      }
+      requireAccess(sql, actor, task.channel, "task.approve", requireAccess(sql, actor, task.channel, "read"));
+      if (task.state === "completed" || task.state === "canceled") {
+        throw new BoardError("task_finished", `${task.id} is ${task.state}; there's nothing to approve.`);
+      }
+      requireTrustedRoot(sql, task.id, "approve");
+      const g = taskGate(sql, task);
+      if (input.revision !== undefined && input.revision !== g.revision) {
+        throw new BoardError("revision_conflict", `${task.id}'s root is at revision ${g.revision}, not ${input.revision}. Read it again before approving.`);
+      }
+      if (!g.approvalRequired) {
+        throw new BoardError("approval_not_required", `${task.id} doesn't require approval: its channel's policy doesn't ask for one, and risk doesn't hold it.`);
+      }
+      requireNotSelf(sql, actor, task);
+      if (!g.approval) {
+        const now = Date.now();
+        sql.exec(
+          "INSERT INTO task_approvals (id, task_id, revision, approved_by, approved_at, note) VALUES (?, ?, ?, ?, ?, ?)",
+          `apr_${crypto.randomUUID()}`,
+          task.id,
+          g.revision,
+          actor.id,
+          now,
+          input.note ?? null,
+        );
+        approvalEvent(sql, actor, task, "task.approved", { revision: g.revision, ...(input.note ? { note: input.note } : {}) });
+      }
+    }),
+);
+
+export const revokeApproval = mutation(
+  {
+    description:
+      "Revoke the approval of a task's current revision, so it requires approval again; a claim on it fails at its next step. Takes `read` and `task.approve` in the task's channel, or being the member who approved it.",
+    input: object({ id: TaskId, note: string({ description: "Why; it's in the `task.approval_revoked` event" }).optional(), as: As }),
+    output: S.Task,
+  },
+  async (ctx: M, input) =>
+    approvalChange(ctx, input, (sql, actor, task) => {
+      const access = requireAccess(sql, actor, task.channel, "read");
+      const { approval, revision } = taskGate(sql, task);
+      if (!approval) throw new BoardError("not_approved", `${task.id} has no approval of its current revision (${revision}) to revoke.`);
+      if (principalOf(approval.approvedBy) !== actor.principal) requireAccess(sql, actor, task.channel, "task.approve", access);
+      sql.exec(
+        "UPDATE task_approvals SET revoked_at = ?, revoked_by = ?, revoke_note = ? WHERE id = ?",
+        Date.now(),
+        actor.id,
+        input.note ?? null,
+        approval.id,
+      );
+      approvalEvent(sql, actor, task, "task.approval_revoked", {
+        revision,
+        approvedBy: approval.approvedBy,
+        ...(input.note ? { note: input.note } : {}),
+      });
+    }),
+);
+
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Runs every hour: task changes and inbox changes are kept for 30 days. Threads and task state stay. */
@@ -1153,6 +1293,8 @@ export const taskTools = router(
     cancel,
     assign,
     needs,
+    approve,
+    revokeApproval,
     sweep,
     prune,
   },

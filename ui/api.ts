@@ -13,6 +13,9 @@ import type * as T from "../src/tools.js";
 
 export type Message = Infer<typeof S.Message>;
 export type Task = Infer<typeof S.Task>;
+/** A task's valid approval, as `S.Task` reports it in `approval` (JSON, or null). */
+export type Approval = { by: { id: string; handle: string; displayName?: string }; at: string; revision: number };
+export const approvalOf = (task: Task) => task.approval as Approval | null;
 export type InboxItem = Infer<typeof S.InboxItem>;
 export type Actor = Infer<typeof S.Actor>;
 export type ThreadSummary = Infer<typeof S.ThreadSummary>;
@@ -49,6 +52,8 @@ export const m = {
   unblock: mutationReference<typeof K.unblock>("tasks.unblock"),
   reopen: mutationReference<typeof K.reopen>("tasks.reopen"),
   cancel: mutationReference<typeof K.cancel>("tasks.cancel"),
+  approve: mutationReference<typeof K.approve>("tasks.approve"),
+  revokeApproval: mutationReference<typeof K.revokeApproval>("tasks.revokeApproval"),
   grant: mutationReference<typeof A.grant>("access.grant"),
   revoke: mutationReference<typeof A.revoke>("access.revoke"),
   setPrivate: mutationReference<typeof A.setPrivate>("access.setPrivate"),

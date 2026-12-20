@@ -26,6 +26,20 @@ function requireManage(access: Access, scope: string) {
   }
 }
 
+/**
+ * Set a policy (risk, approval) on a scope as the caller, in one transaction:
+ * `forbidden` unless they may manage the scope.
+ */
+export function configureScope<T>(ctx: M, input: { scope: string; as?: string | undefined }, policy: string, work: (sql: SqlReader, actor: Actor, scope: string) => T): T {
+  return transactAs(ctx, input.as, (sql, actor) => {
+    const scope = validateScope(input.scope);
+    if (!canManageScope(loadAccess(sql, actor), scope)) {
+      throw new BoardError("forbidden", `You can't manage ${scope === "/" ? "the board" : scope}; setting ${policy} takes \`manage\` there.`);
+    }
+    return work(sql, actor, scope);
+  });
+}
+
 function scopeBase(scope: string): string | null {
   if (scope === "/") return null;
   return scope.endsWith("/") ? scope.slice(0, -1) : scope;

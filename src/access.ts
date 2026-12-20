@@ -2,8 +2,7 @@ import type { SqlReader } from "apps";
 import { validateChannel } from "./board.js";
 import { BoardError } from "./errors.js";
 import type { Actor } from "./identity.js";
-import { requireTrustedRoot } from "./trust.js";
-import { requireRiskClear } from "./risk.js";
+import { requireExecutable } from "./approval.js";
 
 /**
  * Per-channel access. Every member can read, post, react and label in a
@@ -18,7 +17,7 @@ import { requireRiskClear } from "./risk.js";
  *   task.create   make a task, a plan, or a task of an existing thread
  *   task.assign   keep a task for a profile (`for`, `tasks.assign`)
  *   task.claim    claim tasks (with `read`) and keep working them
- *   task.approve  reserved for approving held work; nothing checks it yet
+ *   task.approve  approve a task's current revision, or revoke an approval (approval.ts)
  */
 export const TASK_PERMISSIONS = ["task.create", "task.assign", "task.claim", "task.approve"] as const;
 export const PERMISSIONS = ["read", "post", "react", "label", "manage", "sync", ...TASK_PERMISSIONS] as const;
@@ -31,6 +30,25 @@ export function validateScope(raw: string): string {
   if (scope === "" || scope === "/") return "/";
   if (scope.endsWith("/")) return `${validateChannel(scope.slice(0, -1))}/`;
   return validateChannel(scope);
+}
+
+/** Whether a policy on `policy` applies to `target`, a channel or a scope such as `www/`. */
+export function policyCovers(policy: string, target: string): boolean {
+  if (policy === "/" || policy === target) return true;
+  if (!policy.endsWith("/")) return false;
+  const base = target.endsWith("/") ? target.slice(0, -1) : target;
+  return covers(policy, base);
+}
+
+/**
+ * The most specific of per-scope policy rows covering a channel or scope:
+ * exact, then the longest subtree, then "/". Risk and approval policies both
+ * pick their row this way.
+ */
+export function mostSpecificScope<R extends { scope: string }>(rows: readonly R[], target: string): R | undefined {
+  return rows
+    .filter((r) => policyCovers(r.scope, target))
+    .sort((a, b) => Number(b.scope === target) - Number(a.scope === target) || b.scope.length - a.scope.length)[0];
 }
 
 export function covers(scope: string, channel: string): boolean {
@@ -109,21 +127,21 @@ export function canClaimIn(access: Access, channel: string): boolean {
 
 /**
  * Throw unless the actor may claim, or keep working, this task: `forbidden`
- * without read and task.claim in its channel, and `external_root` when its
- * root is GitHub content that isn't trusted (trust.ts), which may have changed
- * since the task was made, and `risk_held` where a risk policy enforces and
- * the root scored high or isn't scored yet (risk.ts). A claim from a channel
+ * without read and task.claim in its channel; then whatever holds the task
+ * itself (`requireExecutable`, approval.ts): `external_root` for an untrusted
+ * root, `risk_held` where a risk policy enforces, and `approval_required`
+ * where the channel's approval policy wants an approval it doesn't have. Each
+ * may have changed since the task was made or claimed. A claim from a channel
  * filters by the same rules.
  */
-export function requireClaimRights(sql: SqlReader, actor: Actor, task: { id: string; channel: string }) {
+export function requireClaimRights(sql: SqlReader, actor: Actor, task: { id: string; channel: string; owner: string }) {
   if (!canClaimIn(loadAccess(sql, actor), task.channel)) {
     throw new BoardError(
       "forbidden",
       `You can't claim or work tasks in #${task.channel}; that takes read and task.claim. Ask someone who manages it for access.`,
     );
   }
-  requireTrustedRoot(sql, task.id, "claim");
-  requireRiskClear(sql, task.id);
+  requireExecutable(sql, task);
 }
 
 /** Throw `forbidden` unless the actor may do this in the channel. */

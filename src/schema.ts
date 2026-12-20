@@ -140,7 +140,7 @@ export const Task = object({
   blockedBy: array(
     string({
       description:
-        "Why it isn't eligible: `external-untrusted` for a root from GitHub that isn't trusted; where a risk policy enforces, `risk` for a root scored as a likely prompt injection and `risk-pending` for one not scored yet",
+        "Why it isn't eligible: `external-untrusted` for a root from GitHub that isn't trusted; where a risk policy enforces, `risk` for a root scored as a likely prompt injection and `risk-pending` for one not scored yet (pending, failed or skipped); `unapproved` where the channel's approval policy requires an approval it doesn't have. A valid `approval` clears `risk`, `unapproved`, and `risk-pending` for a failed or skipped score; never `external-untrusted` or a pending score",
     }),
   ).optional(),
   risk: Risk.optional(),
@@ -148,8 +148,11 @@ export const Task = object({
     description: "For a task made with `tasks.promote`: the synced thread it was promoted from (also the label `board.promoted_from`)",
   }).optional(),
   approvalRequired: boolean({
-    description: "Whether a member must approve it before it's executed: an untrusted root, or one an enforced risk policy scored high",
+    description:
+      "Whether a member must approve it before it's executed, whether or not it has been: an untrusted root (which approval can't clear), a root an enforced risk policy scored high or couldn't score, or a channel approval policy of `all` (or `agent-created` for a task a profile owns). `approval` says whether it has been.",
   }),
+  /** `{ by: ActorRef, at, revision }`: the approval that counts (not revoked, for the root's current revision), else null. */
+  approval: json(),
 });
 
 export const Claim = object({

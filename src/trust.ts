@@ -83,11 +83,11 @@ export const trustOfMessage = (sql: SqlReader, id: string): MessageTrust | undef
 
 /**
  * Throw `external_root` unless the thread rooted at `root` may be worked as a
- * task: board content, or trusted GitHub content. Converting a thread and
- * every claim step check this, so a task made before its root lost trust
- * can't be claimed either.
+ * task: board content, or trusted GitHub content. Converting a thread, every
+ * claim step and approving check this, so a task made before its root lost
+ * trust can't be claimed, or approved, either.
  */
-export function requireTrustedRoot(sql: SqlReader, root: string, doing: "convert" | "claim") {
+export function requireTrustedRoot(sql: SqlReader, root: string, doing: "convert" | "claim" | "approve") {
   const t = trustOfMessage(sql, root);
   if (!t || t.trust === "trusted") return;
   const why = `came in from GitHub and is ${t.trust} (${t.trustReason})`;
@@ -95,7 +95,9 @@ export function requireTrustedRoot(sql: SqlReader, root: string, doing: "convert
     "external_root",
     doing === "convert"
       ? `${root} ${why}, so it can't become a task as it is. Read it, then write the work yourself with tasks.promote, which links back to it.`
-      : `Task ${root} is rooted in a message that ${why}, so it can't be claimed. Write the work yourself with tasks.promote, which links back to it.`,
+      : doing === "approve"
+        ? `Task ${root} is rooted in a message that ${why}; an approval doesn't override trust. Write the work yourself with tasks.promote, which links back to it.`
+        : `Task ${root} is rooted in a message that ${why}, so it can't be claimed. Write the work yourself with tasks.promote, which links back to it.`,
   );
 }
 
