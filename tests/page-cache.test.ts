@@ -84,43 +84,143 @@ it.effect("an edit, a reaction and a delete show wherever the message is cached"
     yield* write(bob, "remove", { id: reply.id });
     const gone = (r: any) => r.messages.find((m: any) => m.id === reply.id);
     same(gone(cached(keys.thread)), gone(yield* fresh.thread()));
-    expect(cached(keys.channel).threads[0].latestReply.deleted).toBe(true);
+    const summary = (r: any) => r.threads.find((t: any) => t.root.id === root.id);
+    const now = summary(yield* fresh.channel());
+    expect({ count: summary(cached(keys.channel)).replyCount, latest: summary(cached(keys.channel)).latestReply?.id }).toEqual({
+      count: now.replyCount,
+      latest: now.latestReply?.id,
+    });
   }).pipe(Effect.scoped),
 );
 
-it.effect("a task's change shows in task lists, its thread and its channel", () =>
+/** Cache a `tasks.list` as the page would, and say what a fresh one returns now. */
+const taskList = (client: QueryClient, ada: Calls, input: Record<string, unknown>) =>
+  Effect.gen(function* () {
+    client.setQueryData(["tasks.list", input], yield* ada("tasks.list", input));
+    return {
+      cachedIds: () => ids(client.getQueryData(["tasks.list", input]) as any[]),
+      freshIds: () => Effect.map(ada("tasks.list", input), (list: any[]) => ids(list)),
+    };
+  });
+
+it.effect("a task moves between task lists at once, and the sidebar's counts move with it", () =>
   Effect.gen(function* () {
     const { ada, keys, fresh, seed, write, cached, client } = yield* setup;
     const task = (yield* write(ada, "tasks.create", { channel: "dev", text: "ship it" })).result;
     expect(cached(keys.channel).threads[0].root.id).toBe(task.message.id);
+    expect(ids(cached(keys.tasks))).toEqual(ids(yield* fresh.tasks()));
+    expect(cached(keys.overview).tasks).toEqual((yield* fresh.overview()).tasks);
     yield* seed;
+    const done = yield* taskList(client, ada, { state: "completed|failed|canceled" });
     const thread = ["read", { target: task.message.id }];
     client.setQueryData(thread, yield* ada("read", { target: task.message.id }));
-    const { applied } = yield* write(ada, "tasks.cancel", { id: task.id, reason: "not now" });
-    expect(applied).toBe(true);
-    const done = (yield* ada("tasks.list", { state: "all" })).find((t: any) => t.id === task.id);
-    expect(cached(keys.tasks).find((t: any) => t.id === task.id)).toEqual(done);
-    expect(cached(thread).task).toEqual(done);
+    expect((yield* write(ada, "tasks.cancel", { id: task.id, reason: "not now" })).applied).toBe(true);
+    expect(ids(cached(keys.tasks))).toEqual(ids(yield* fresh.tasks()));
+    expect(done.cachedIds()).toEqual(yield* done.freshIds());
+    expect(done.cachedIds()).toContain(task.id);
+    expect(cached(thread).task).toEqual((yield* ada("read", { target: task.message.id })).task);
+    expect(cached(keys.overview).tasks).toEqual((yield* fresh.overview()).tasks);
     const badge = (r: any) => r.threads.find((t: any) => t.root.id === task.message.id).root.labels;
     expect(badge(cached(keys.channel))).toEqual(badge(yield* fresh.channel()));
+    yield* write(ada, "tasks.reopen", { id: task.id });
+    expect(ids(cached(keys.tasks))).toEqual(ids(yield* fresh.tasks()));
+    expect(done.cachedIds()).toEqual(yield* done.freshIds());
   }).pipe(Effect.scoped),
 );
 
-it.effect("marking an inbox item read moves the unread count with it", () =>
+it.effect("approving takes a task off the waiting list, and editing its text puts it back", () =>
+  Effect.gen(function* () {
+    const { ada, write, client } = yield* setup;
+    yield* ada("approvals.configure", { scope: "dev", require: "all" });
+    const task = (yield* write(ada, "tasks.create", { channel: "dev", text: "deploy" })).result;
+    const waiting = yield* taskList(client, ada, { channel: "dev", state: "open", needsApproval: true });
+    expect(waiting.cachedIds()).toEqual([task.id]);
+    yield* write(ada, "tasks.approve", { id: task.id, revision: task.message.revision });
+    expect(waiting.cachedIds()).toEqual(yield* waiting.freshIds());
+    expect(waiting.cachedIds()).toEqual([]);
+    yield* write(ada, "edit", { id: task.message.id, text: "deploy, everywhere" });
+    expect(waiting.cachedIds()).toEqual(yield* waiting.freshIds());
+    expect(waiting.cachedIds()).toEqual([task.id]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("any change in a thread moves it to the top of its channel, as the server orders them", () =>
+  Effect.gen(function* () {
+    const { ada, bob, root, keys, fresh, write, cached } = yield* setup;
+    const second = (yield* write(ada, "post", { channel: "dev", text: "second" })).result.message;
+    const order = () => Effect.map(fresh.channel(), (r: any) => r.threads.map((t: any) => t.root.id));
+    const cachedOrder = () => cached(keys.channel).threads.map((t: any) => t.root.id);
+    expect(cachedOrder()).toEqual(yield* order());
+    yield* write(bob, "reply", { id: root.id, text: "bump" });
+    expect(cachedOrder()).toEqual(yield* order());
+    expect(cachedOrder()[0]).toBe(root.id);
+    yield* write(bob, "react", { id: second.id, emoji: "eyes" });
+    expect(cachedOrder()).toEqual(yield* order());
+    expect(cachedOrder()[0]).toBe(second.id);
+    yield* write(ada, "edit", { id: root.id, text: "first, again" });
+    expect(cachedOrder()).toEqual(yield* order());
+  }).pipe(Effect.scoped),
+);
+
+it.effect("inbox items move between tabs at once, and the unread count moves with them", () =>
   Effect.gen(function* () {
     const { bob, keys, fresh, write, client } = yield* setup;
+    const tabs = [{}, { unread: true }, { snoozed: true }];
+    for (const tab of tabs) client.setQueryData(["inbox.list", tab], yield* bob("inbox.list", tab));
     client.setQueryData(keys.overview, yield* fresh.overview(bob));
-    const item = (client.getQueryData(keys.inbox) as any).items[0];
+    const check = Effect.gen(function* () {
+      for (const tab of tabs) {
+        const cachedItems = (client.getQueryData(["inbox.list", tab]) as any).items;
+        expect(cachedItems).toEqual((yield* bob("inbox.list", tab)).items);
+      }
+      expect((client.getQueryData(keys.overview) as any).unread).toBe((yield* fresh.overview(bob)).unread);
+    });
+    const item = (client.getQueryData(["inbox.list", {}]) as any).items[0];
     expect(item.unread).toBe(true);
+    yield* write(bob, "inbox.snooze", { id: item.item, until: new Date(Date.now() + 3_600_000).toISOString() });
+    yield* check;
+    yield* write(bob, "inbox.unsnooze", { id: item.item });
+    yield* check;
     yield* write(bob, "inbox.mark", { id: item.item });
-    expect((client.getQueryData(keys.inbox) as any).items).toEqual((yield* fresh.inbox()).items);
-    expect((client.getQueryData(keys.overview) as any).unread).toBe((yield* fresh.overview(bob)).unread);
+    yield* check;
+    yield* write(bob, "inbox.mark", { id: item.item, unread: true });
+    yield* check;
+    expect((yield* write(bob, "inbox.remove", { id: item.item })).applied).toBe(true);
+    yield* check;
+  }).pipe(Effect.scoped),
+);
+
+it.effect("following, a new channel and a new handle show at once", () =>
+  Effect.gen(function* () {
+    const { ada, root, keys, fresh, write, client, cached } = yield* setup;
+    client.setQueryData(["inbox.follows", {}], yield* ada("inbox.follows", {}));
+    const follows = () => {
+      const f = client.getQueryData(["inbox.follows", {}]) as any;
+      return { channels: f.channels.map((c: any) => c.channel).sort(), threads: f.threads.map((t: any) => t.thread).sort() };
+    };
+    const freshFollows = Effect.map(ada("inbox.follows", {}), (f: any) => ({
+      channels: f.channels.map((c: any) => c.channel).sort(),
+      threads: f.threads.map((t: any) => t.thread).sort(),
+    }));
+    for (const [name, input] of [
+      ["inbox.follow", { channel: "dev" }],
+      ["inbox.unfollow", { channel: "dev" }],
+      ["inbox.unfollow", { thread: root.id }],
+      ["inbox.follow", { thread: root.id }],
+    ] as const) {
+      expect((yield* write(ada, name, input)).applied).toBe(true);
+      expect(follows()).toEqual(yield* freshFollows);
+    }
+    yield* write(ada, "channels.create", { path: "aaa" });
+    expect(cached(keys.overview).channels.map((c: any) => c.path)).toEqual((yield* fresh.overview()).channels.map((c: any) => c.path));
+    yield* write(ada, "handle.set", { handle: "ada2" });
+    expect(cached(keys.overview).me).toEqual((yield* fresh.overview()).me);
   }).pipe(Effect.scoped),
 );
 
 it.effect("a write the cache doesn't know is left to a refetch", () =>
   Effect.gen(function* () {
     const { ada, write } = yield* setup;
-    expect((yield* write(ada, "channels.create", { path: "new" })).applied).toBe(false);
+    expect((yield* write(ada, "approvals.configure", { scope: "dev", require: "all" })).applied).toBe(false);
   }).pipe(Effect.scoped),
 );

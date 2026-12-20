@@ -4,22 +4,36 @@
  *
  * The board's writes return what they changed: a message (`post`, `reply`,
  * `edit`, `remove`, `react`, `label`), a task with its root message (the task
- * tools), or an inbox item (`inbox.mark`, `snooze`, `unsnooze`). Each is put
- * in place wherever a cached read holds it: a channel's threads, a thread's
- * messages and task, task lists, inbox items. A new thread goes to the top of
- * its channel, and a reply to the end of its thread.
+ * tools), an inbox item (`inbox.mark`, `snooze`, `unsnooze`), and a few
+ * smaller results (a follow, a new channel, your actor). Each is applied the
+ * way the server's reads would show it:
  *
- * What a result can't say (counts, which list a task now belongs in, what an
- * agent did meanwhile) is left to Executor's change notice for the write,
+ * - a message is put in place wherever it's cached, and its thread moves to
+ *   the top of its channel (a channel lists threads by latest activity, and
+ *   every change in a thread is activity); a new thread goes to the top, a
+ *   reply to the end of its thread; editing a task's text ends its approval;
+ * - a task goes into the task lists whose filters it now matches, in their
+ *   order (oldest first), and out of the rest; the sidebar's counts move;
+ * - an inbox item goes into the inbox tabs it now belongs in (snoozed or not,
+ *   unread or not), newest first, and the unread count moves with it.
+ *
+ * What a result can't say (what an agent did meanwhile, a risk score, counts
+ * of things not cached) is left to Executor's change notice for the write,
  * which refetches what's shown once (`changes.ts`).
  */
-import type { QueryClient } from "@tanstack/react-query";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Input, Output, ToolName } from "./call.ts";
-import type { InboxItem, Message, Task, ThreadSummary } from "./types.ts";
+import type { Actor, InboxItem, Message, Task, ThreadSummary } from "./types.ts";
 
 type Read = { threads?: readonly ThreadSummary[]; messages?: readonly Message[]; task?: Task };
 type Items = { items: readonly InboxItem[] };
-type Overview = { unread: number; channels: readonly { path: string; threads: number }[] };
+type OverviewChannel = { path: string; threads: number };
+type Overview = { me: Actor; unread: number; channels: readonly OverviewChannel[]; tasks: Readonly<Record<string, number>> };
+type Follows = {
+  channels: readonly { channel: string; since: string }[];
+  threads: readonly { thread: string; how: string; since: string; root?: Message }[];
+};
+type Filter = Readonly<Record<string, unknown>>;
 
 /** The writes that add something to a list: a new thread, a reply, a task's new thread. */
 const ADDS = new Set<ToolName>(["post", "reply", "tasks.create"]);
@@ -31,6 +45,12 @@ const isTask = (v: unknown): v is Task => isObject(v) && typeof v["id"] === "str
 const isInboxItem = (v: unknown): v is InboxItem => isObject(v) && typeof v["item"] === "string" && isMessage(v["first"]) && typeof v["unread"] === "boolean";
 /** `post`, `reply` and `edit` return the message with any warnings. */
 const isWritten = (v: unknown): v is { message: Message } => isObject(v) && isMessage(v["message"]) && Array.isArray(v["warnings"]);
+const isFollowed = (v: unknown): v is { kind: string; target: string } => isObject(v) && typeof v["kind"] === "string" && typeof v["target"] === "string";
+const isChannel = (v: unknown): v is OverviewChannel => isObject(v) && typeof v["path"] === "string" && typeof v["threads"] === "number";
+const isActor = (v: unknown): v is Actor => isObject(v) && typeof v["id"] === "string" && typeof v["handle"] === "string" && typeof v["principal"] === "string";
+
+/** A query's input: the second part of its key. */
+const filterOf = (key: QueryKey): Filter => (isObject(key[1]) ? key[1] : {});
 
 /** Replace by id in a list, keeping the list itself when nothing matched. */
 function replaceIn<T>(list: readonly T[], match: (item: T) => boolean, next: (item: T) => T): readonly T[] {
@@ -43,16 +63,29 @@ function replaceIn<T>(list: readonly T[], match: (item: T) => boolean, next: (it
   return changed ? out : list;
 }
 
+/** Put `item` where `filter` says it belongs in `list`, sorted by `order`, or take it out. */
+function place<T>(list: readonly T[], item: T, same: (x: T) => boolean, belongs: boolean, order: (a: T, b: T) => number): readonly T[] {
+  const without = list.filter((x) => !same(x));
+  if (!belongs) return without.length === list.length ? list : without;
+  return [...without, item].sort(order);
+}
+
+/** Whether a channel read (`read` of a channel or subtree, or a `channel` filter) covers this channel. */
+const covers = (target: string, channel: string) => target === channel || (target.endsWith("/") && (channel === target.slice(0, -1) || channel.startsWith(target)));
+
+/** Every cached query of a tool, with its key. */
+const cached = <T>(client: QueryClient, tool: ToolName) => client.getQueriesData<T>({ queryKey: [tool] });
+
+// Messages and threads -------------------------------------------------------
+
 /** Put a message in place wherever a read holds it. */
 function withMessage(data: unknown, m: Message): unknown {
-  if (Array.isArray(data)) {
-    // A task list.
-    return data.every(isTask) ? replaceIn(data as Task[], (t) => t.message.id === m.id, (t) => ({ ...t, message: m })) : data;
-  }
-  if (!isObject(data)) return data;
+  if (!isObject(data) || Array.isArray(data)) return data;
   let out: Record<string, unknown> = data;
   const read = data as Read & Partial<Items>;
-  if (read.threads) {
+  // A read says its kind; the follows list's `threads` are follows, not summaries.
+  const isRead = typeof data["kind"] === "string";
+  if (isRead && read.threads) {
     const threads = replaceIn(
       read.threads,
       (t) => t.root.id === m.id || t.latestReply?.id === m.id,
@@ -64,7 +97,6 @@ function withMessage(data: unknown, m: Message): unknown {
     const messages = replaceIn(read.messages, (x) => x.id === m.id, () => m);
     if (messages !== read.messages) out = { ...out, messages };
   }
-  if (read.task?.message.id === m.id) out = { ...out, task: { ...read.task, message: m } };
   if (read.items) {
     const items = replaceIn(
       read.items,
@@ -73,46 +105,32 @@ function withMessage(data: unknown, m: Message): unknown {
     );
     if (items !== read.items) out = { ...out, items };
   }
+  const follows = data as Partial<Follows>;
+  if (!isRead && follows.threads) {
+    const threads = replaceIn(follows.threads, (t) => t.root?.id === m.id, (t) => ({ ...t, root: m }));
+    if (threads !== follows.threads) out = { ...out, threads };
+  }
   return out;
 }
 
-/** Put a task in place wherever a read holds it, and its root message too. */
-function withTask(data: unknown, t: Task): unknown {
-  const placed = Array.isArray(data) && data.every(isTask) ? replaceIn(data as Task[], (x) => x.id === t.id, () => t) : data;
-  const read = placed as Read;
-  const out = isObject(read) && read.task?.id === t.id ? { ...read, task: t } : placed;
-  return withMessage(out, t.message);
-}
-
-/** Put an inbox item in place, and move the overview's unread count with it. */
-function withInboxItem(client: QueryClient, item: InboxItem) {
-  let was: boolean | undefined;
-  client.setQueriesData<Items>({ queryKey: ["inbox.list"] }, (data) => {
-    if (!data) return data;
-    const items = replaceIn(
-      data.items,
-      (i) => i.item === item.item,
-      (i) => {
-        was ??= i.unread;
-        return item;
-      },
-    );
-    return items === data.items ? data : { ...data, items };
-  });
-  if (was !== undefined && was !== item.unread) {
-    client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => o && { ...o, unread: Math.max(0, o.unread + (item.unread ? 1 : -1)) });
+/** Move a thread to the top of the channel reads that list it: every change in a thread is activity. */
+function bumpThread(client: QueryClient, thread: string) {
+  for (const [key, data] of cached<Read>(client, "read")) {
+    const at = data?.threads?.findIndex((t) => t.root.id === thread) ?? -1;
+    if (!data?.threads || at <= 0) continue;
+    const threads = [data.threads[at]!, ...data.threads.slice(0, at), ...data.threads.slice(at + 1)];
+    client.setQueryData<Read>(key, { ...data, threads });
   }
 }
 
-/** Whether a channel read (`read` of a channel or subtree) shows threads in this channel. */
-const shows = (target: string, channel: string) => target === channel || (target.endsWith("/") && (channel === target.slice(0, -1) || channel.startsWith(target)));
-
 /** A new thread at the top of its channel's cached reads, and one more thread in the sidebar's count. */
-function withThread(client: QueryClient, m: Message) {
-  for (const [key, data] of client.getQueriesData<Read>({ queryKey: ["read"] })) {
-    const target = (key[1] as { target?: string } | undefined)?.target;
-    if (!data?.threads || !target || !shows(target, m.channel) || data.threads.some((t) => t.root.id === m.id)) continue;
-    client.setQueryData<Read>(key, { ...data, threads: [{ root: m, replyCount: 0 }, ...data.threads] });
+function addThread(client: QueryClient, m: Message) {
+  for (const [key, data] of cached<Read>(client, "read")) {
+    const target = filterOf(key)["target"];
+    if (!data?.threads || typeof target !== "string" || !covers(target, m.channel) || data.threads.some((t) => t.root.id === m.id)) continue;
+    // A channel read is a page of its newest threads; the new one pushes the last off a full page.
+    const limit = typeof filterOf(key)["limit"] === "number" ? (filterOf(key)["limit"] as number) : 25;
+    client.setQueryData<Read>(key, { ...data, threads: [{ root: m, replyCount: 0 }, ...data.threads].slice(0, Math.max(limit, data.threads.length)) });
   }
   client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) =>
     o && { ...o, channels: o.channels.map((c) => (c.path === m.channel ? { ...c, threads: c.threads + 1 } : c)) },
@@ -120,13 +138,12 @@ function withThread(client: QueryClient, m: Message) {
 }
 
 /** A reply at the end of its thread's cached read, and as the latest reply in its channel's. */
-function withReply(client: QueryClient, m: Message) {
+function addReply(client: QueryClient, m: Message) {
   const root = m.re;
   if (!root) return;
-  for (const [key, data] of client.getQueriesData<Read>({ queryKey: ["read"] })) {
+  for (const [key, data] of cached<Read>(client, "read")) {
     if (!data) continue;
-    const target = (key[1] as { target?: string } | undefined)?.target;
-    if (target === root && data.messages && !data.messages.some((x) => x.id === m.id)) {
+    if (filterOf(key)["target"] === root && data.messages && !data.messages.some((x) => x.id === m.id)) {
       client.setQueryData<Read>(key, { ...data, messages: [...data.messages, m] });
     } else if (data.threads) {
       const threads = replaceIn(data.threads, (t) => t.root.id === root, (t) => ({ ...t, replyCount: t.replyCount + 1, latestReply: m }));
@@ -135,30 +152,239 @@ function withReply(client: QueryClient, m: Message) {
   }
 }
 
+/** A message's change, everywhere: in place, its thread to the top, and the task it roots. */
+function applyMessage(client: QueryClient, name: ToolName, m: Message) {
+  if (ADDS.has(name)) {
+    if (m.re) addReply(client, m);
+    else addThread(client, m);
+  }
+  const task = findTask(client, (t) => t.message.id === m.id);
+  // Editing a task's text ends its approval: one approves a revision.
+  if (task) applyTask(client, withoutStaleApproval({ ...task, message: m }), task);
+  const wasLive = findMessage(client, m.id)?.deleted === false;
+  client.setQueriesData({}, (data: unknown) => withMessage(data, m));
+  if (m.deleted && m.re && wasLive) removeReply(client, m);
+  bumpThread(client, m.re ?? m.id);
+}
+
 /**
- * Apply a write's result to the cache, by its shape: a message, a task or an
- * inbox item is put in place wherever it's cached, and `post`, `reply` and
- * `tasks.create` also add theirs to the lists it belongs in. Returns whether
- * it applied anything: another result leaves the cache to a refetch.
+ * A deleted reply leaves its thread's summary: one fewer live reply, and the
+ * latest is the live one before it (from the thread, if it's cached; else
+ * none until the refetch says).
  */
-export function applyWrite<N extends ToolName>(client: QueryClient, name: N, _input: Input<N>, result: Output<N>): boolean {
+function removeReply(client: QueryClient, m: Message) {
+  const root = m.re!;
+  let thread: readonly Message[] | undefined;
+  for (const [key, data] of cached<Read>(client, "read")) if (filterOf(key)["target"] === root && data?.messages) thread = data.messages;
+  const previous = thread?.filter((x) => x.re === root && !x.deleted && x.id !== m.id).at(-1);
+  for (const [key, data] of cached<Read>(client, "read")) {
+    if (!data?.threads) continue;
+    const threads = replaceIn(
+      data.threads,
+      (t) => t.root.id === root,
+      (t) => {
+        const { latestReply, ...rest } = t;
+        const latest = latestReply?.id === m.id ? previous : latestReply;
+        return { ...rest, replyCount: Math.max(0, t.replyCount - 1), ...(latest ? { latestReply: latest } : {}) };
+      },
+    );
+    if (threads !== data.threads) client.setQueryData<Read>(key, { ...data, threads });
+  }
+}
+
+// Tasks ----------------------------------------------------------------------
+
+const OPEN = ["waiting", "ready", "claimed", "blocked"];
+/** Filters a task list's input may hold that the page can apply; any other leaves its membership to the refetch. */
+const TASK_FILTERS = new Set(["state", "channel", "needsApproval", "limit"]);
+
+const needsApproval = (t: Task) => t.approvalRequired && !t.approval;
+
+function withoutStaleApproval(t: Task): Task {
+  if (!t.approval || t.approval.revision === t.message.revision) return t;
+  const { approval: _, ...rest } = t;
+  return rest as Task;
+}
+
+/** Whether a task belongs in a `tasks.list` with this input; undefined when the page can't tell. */
+function taskBelongs(filter: Filter, t: Task): boolean | undefined {
+  if (Object.keys(filter).some((k) => !TASK_FILTERS.has(k))) return undefined;
+  const state = typeof filter["state"] === "string" ? filter["state"] : "open";
+  if (state !== "all" && !(state === "open" ? OPEN : state.split("|")).includes(t.state)) return false;
+  if (typeof filter["channel"] === "string" && !covers(filter["channel"], t.channel)) return false;
+  if (typeof filter["needsApproval"] === "boolean" && needsApproval(t) !== filter["needsApproval"]) return false;
+  return true;
+}
+
+/** `tasks.list`'s order: oldest first. */
+const taskOrder = (a: Task, b: Task) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+
+/** A task as cached, wherever it is: a task list, or a thread's read. */
+function findTask(client: QueryClient, match: (t: Task) => boolean): Task | undefined {
+  for (const [, list] of cached<readonly Task[]>(client, "tasks.list")) {
+    const found = list?.find(match);
+    if (found) return found;
+  }
+  for (const [, data] of cached<Read>(client, "read")) if (data?.task && match(data.task)) return data.task;
+  return undefined;
+}
+
+/** A task's change: into the lists it now belongs in and out of the rest, in its thread's read, and in the sidebar's counts. */
+function applyTask(client: QueryClient, t: Task, before: Task | undefined, created = false) {
+  for (const [key, list] of cached<readonly Task[]>(client, "tasks.list")) {
+    if (!Array.isArray(list)) continue;
+    const filter = filterOf(key);
+    const belongs = taskBelongs(filter, t);
+    const same = (x: Task) => x.id === t.id;
+    let next: readonly Task[];
+    if (belongs === undefined) next = replaceIn(list, same, () => t);
+    else {
+      // A full page ends where its limit cut it; a task past its end isn't on it.
+      const limit = typeof filter["limit"] === "number" ? filter["limit"] : undefined;
+      const last = list.at(-1);
+      const past = limit !== undefined && list.length >= limit && !list.some(same) && last !== undefined && taskOrder(t, last) > 0;
+      next = place(list, t, same, belongs && !past, taskOrder);
+    }
+    if (next !== list) client.setQueryData(key, next);
+  }
+  for (const [key, data] of cached<Read>(client, "read")) {
+    if (data?.task?.id === t.id) client.setQueryData<Read>(key, { ...data, task: t });
+  }
+  const from = created ? undefined : before?.state;
+  if (created || (from !== undefined && from !== t.state)) {
+    client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => {
+      if (!o) return o;
+      const tasks: Record<string, number> = { ...o.tasks, [t.state]: (o.tasks[t.state] ?? 0) + 1 };
+      if (from !== undefined) tasks[from] = (tasks[from] ?? 0) - 1;
+      // The server counts only states that have tasks.
+      for (const [state, n] of Object.entries(tasks)) if (n <= 0) delete tasks[state];
+      return { ...o, tasks };
+    });
+  }
+}
+
+// Inbox ----------------------------------------------------------------------
+
+const INBOX_FILTERS = new Set(["unread", "read", "snoozed", "limit"]);
+
+const awake = (i: InboxItem, now: number) => !i.snoozedUntil || Date.parse(i.snoozedUntil) <= now;
+/** What the overview's unread count counts: shown, with something unread. */
+const countsUnread = (i: InboxItem, now: number) => awake(i, now) && i.unread;
+
+/** Whether an item belongs in an `inbox.list` with this input; undefined when the page can't tell. */
+function itemBelongs(filter: Filter, i: InboxItem, now: number): boolean | undefined {
+  if (Object.keys(filter).some((k) => !INBOX_FILTERS.has(k))) return undefined;
+  if (filter["snoozed"] === true) return !awake(i, now);
+  if (!awake(i, now)) return false;
+  if (filter["unread"] === true && !i.unread) return false;
+  if (filter["read"] === true && i.unread) return false;
+  return true;
+}
+
+/** `inbox.list`'s order: what changed last first. */
+const itemOrder = (a: InboxItem, b: InboxItem) => b.updatedAt.localeCompare(a.updatedAt) || b.item.localeCompare(a.item);
+
+function findItem(client: QueryClient, id: string): InboxItem | undefined {
+  for (const [, data] of cached<Items>(client, "inbox.list")) {
+    const found = data?.items.find((i) => i.item === id);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** An inbox item's change (or its removal): into the tabs it belongs in, out of the rest, and the unread count with it. */
+function applyItem(client: QueryClient, id: string, item: InboxItem | undefined) {
+  const now = Date.now();
+  const before = findItem(client, id);
+  for (const [key, data] of cached<Items>(client, "inbox.list")) {
+    if (!data) continue;
+    const same = (i: InboxItem) => i.item === id;
+    const belongs = item ? itemBelongs(filterOf(key), item, now) : false;
+    const items =
+      belongs === undefined && item
+        ? replaceIn(data.items, same, () => item)
+        : place(data.items, item as InboxItem, same, belongs ?? false, itemOrder);
+    if (items !== data.items) client.setQueryData<Items>(key, { ...data, items });
+  }
+  if (!before) return;
+  const delta = Number(item ? countsUnread(item, now) : false) - Number(countsUnread(before, now));
+  if (delta) client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => o && { ...o, unread: Math.max(0, o.unread + delta) });
+}
+
+// Follows, channels, you -----------------------------------------------------
+
+function applyFollow(client: QueryClient, followed: { kind: string; target: string }, following: boolean) {
+  const since = new Date().toISOString();
+  const root = following && followed.kind === "thread" ? findMessage(client, followed.target) : undefined;
+  client.setQueriesData<Follows>({ queryKey: ["inbox.follows"] }, (f) => {
+    if (!f) return f;
+    if (followed.kind === "channel") {
+      const channels = f.channels.filter((c) => c.channel !== followed.target);
+      return { ...f, channels: following ? [{ channel: followed.target, since }, ...channels] : channels };
+    }
+    const threads = f.threads.filter((t) => t.thread !== followed.target);
+    return { ...f, threads: following ? [{ thread: followed.target, how: "asked", since, ...(root ? { root } : {}) }, ...threads] : threads };
+  });
+}
+
+function findMessage(client: QueryClient, id: string): Message | undefined {
+  for (const [, data] of cached<Read>(client, "read")) {
+    const found = data?.messages?.find((m) => m.id === id) ?? data?.threads?.find((t) => t.root.id === id)?.root;
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** A new channel in the sidebar, in its place (by path). */
+function addChannel(client: QueryClient, channel: OverviewChannel) {
+  client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) =>
+    o && !o.channels.some((c) => c.path === channel.path)
+      ? { ...o, channels: [...o.channels, channel].sort((a, b) => a.path.localeCompare(b.path)) }
+      : o,
+  );
+}
+
+// ----------------------------------------------------------------------------
+
+/**
+ * Apply a write's result to the cache, by its shape (and, for what adds to a
+ * list or what a result alone can't tell apart, the write's name). Returns
+ * whether it applied anything: another result leaves the cache to a refetch.
+ */
+export function applyWrite<N extends ToolName>(client: QueryClient, name: N, input: Input<N>, result: Output<N>): boolean {
   const r = result as unknown;
   const message = isWritten(r) ? r.message : isMessage(r) ? r : undefined;
   if (message) {
-    if (ADDS.has(name)) {
-      if (message.re) withReply(client, message);
-      else withThread(client, message);
-    }
-    client.setQueriesData({}, (data: unknown) => withMessage(data, message));
+    applyMessage(client, name, message);
     return true;
   }
   if (isTask(r)) {
-    if (ADDS.has(name)) withThread(client, r.message);
-    client.setQueriesData({}, (data: unknown) => withTask(data, r));
+    const created = name === "tasks.create";
+    if (created) addThread(client, r.message);
+    applyTask(client, r, findTask(client, (t) => t.id === r.id), created);
+    client.setQueriesData({}, (data: unknown) => withMessage(data, r.message));
+    bumpThread(client, r.message.id);
     return true;
   }
   if (isInboxItem(r)) {
-    withInboxItem(client, r);
+    applyItem(client, r.item, r);
+    return true;
+  }
+  const removing = name === "inbox.remove" ? (input as { id?: unknown }).id : undefined;
+  if (typeof removing === "string") {
+    applyItem(client, removing, undefined);
+    return true;
+  }
+  if ((name === "inbox.follow" || name === "inbox.unfollow") && isFollowed(r)) {
+    applyFollow(client, r, name === "inbox.follow");
+    return true;
+  }
+  if (name === "channels.create" && isChannel(r)) {
+    addChannel(client, r);
+    return true;
+  }
+  if (name === "handle.set" && isActor(r)) {
+    client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => (o && o.me.id === r.id ? { ...o, me: r } : o));
     return true;
   }
   return false;
