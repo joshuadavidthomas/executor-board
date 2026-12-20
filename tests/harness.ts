@@ -78,3 +78,33 @@ export const callWithKind = (board: Board, kind: "request" | "tool" | "mcp", nam
 
 /** The page: a person at the app's own address. */
 export const callAsPage = (board: Board, name: string, args: unknown, as: string) => callWithKind(board, "request", name, args, as);
+
+export type Calls = (name: string, args?: Record<string, unknown>) => Effect.Effect<any>;
+
+/**
+ * A member's calls as an agent: writes as the member (`asUser`) unless `as`
+ * names a profile. Reads ignore the extra field.
+ */
+export const agentOf =
+  (board: Board, who: string): Calls =>
+  (name, args = {}) =>
+    call(board, name, "as" in args ? args : { asUser: true, ...args }, who);
+
+/** A member's calls from the board's page, as themselves. */
+export const pageOf =
+  (board: Board, who: string): Calls =>
+  (name, args = {}) =>
+    callAsPage(board, name, args, who);
+
+/** Members in the order they first write (the first is the board's admin), each with their handle. */
+export const crew = <const N extends string>(board: Board, ...names: N[]) =>
+  Effect.gen(function* () {
+    const agents: Record<string, Calls> = {};
+    const page: Record<string, Calls> = {};
+    for (const who of names) {
+      yield* call(board, "handle.set", { handle: who, asUser: true }, who);
+      agents[who] = agentOf(board, who);
+      page[who] = pageOf(board, who);
+    }
+    return { ...(agents as Record<N, Calls>), page: page as Record<N, Calls> };
+  });

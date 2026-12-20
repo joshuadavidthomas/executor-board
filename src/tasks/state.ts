@@ -1,6 +1,6 @@
 // A task's state machine: the lease rule that turns a lapsed claim back into
 // `ready`, and the table of which actions may move a task from which states.
-import { BoardError } from "./errors.js";
+import { boardError } from "../errors.ts";
 
 export type TaskState = "waiting" | "ready" | "claimed" | "blocked" | "completed" | "failed" | "canceled";
 
@@ -24,7 +24,8 @@ export function effectiveState<S extends string | null>(task: { state: S; lease_
 
 /**
  * SQL true when the task row `alias` holds a lapsed claim. `now` is an SQL
- * expression: `?` for a bound time, or a clock such as `NOW_MS_SQL`.
+ * expression, `?` for a bound time: callers bind the `now` they read from
+ * Effect's Clock, so a test that moves the clock moves lease expiry too.
  */
 export function leaseLapsedSql(alias: string, now: string): string {
   return `(${alias}.state = 'claimed' AND ${alias}.lease_until < ${now})`;
@@ -126,11 +127,11 @@ export function permits(action: TaskAction, task: Task & Leased, now: number): b
   return (TRANSITIONS[action].from as readonly string[]).includes(effectiveState(task, now) ?? "");
 }
 
-/** Throw the action's error unless it may start from the task's effective state at `now`. */
+/** Throw the action's BoardError unless it may start from the task's effective state at `now`. */
 export function requireTransition(action: RequestedAction, task: Task & Leased, now: number): void {
   if (permits(action, task, now)) return;
   const [code, message] = TRANSITIONS[action].deny(task, effectiveState(task, now));
-  throw new BoardError(code, message);
+  throw boardError(code, message);
 }
 
 /** The state `action` moves the task to; `resume` is computed only when the target needs it. */

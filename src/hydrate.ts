@@ -1,14 +1,15 @@
 /**
  * Reading messages: rows into the Message tools return, with labels,
  * reactions, mentions, authors and provenance, in a few statements for any
- * number of rows. Later phases add files, GitHub origins and trust, risk and
- * sync errors here, each as one more batch query.
+ * number of rows, with files and risk scores. Later phases add GitHub origins
+ * and trust, and sync errors here, each as one more batch query.
  */
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import type { Db } from "./db.ts";
 import { boardError, type BoardError } from "./errors.ts";
 import { encodeCursor } from "./log.ts";
 import { renderText } from "./mentions.ts";
+import { riskOf, type RiskOut } from "./risk/policy.ts";
 import { labelValueSql } from "./selectors.ts";
 import type * as S from "./shapes.ts";
 
@@ -111,7 +112,11 @@ function groupReactions(rows: { emoji: string; actor: string }[], handle: (id: s
  */
 export type Viewer = string;
 
+type FileOut = { id: string; name: string; contentType: string; size: number };
+
 type Parts = {
+  files: Map<string, FileOut[]>;
+  risk: Map<string, RiskOut>;
   labels: Map<string, (readonly [string, string])[]>;
   reactions: Map<string, { emoji: string; actor: string }[]>;
   mentions: Map<string, string[]>;
@@ -123,9 +128,15 @@ type Parts = {
 const loadParts = (db: Db, rows: MessageRow[]): Effect.Effect<Parts> =>
   Effect.gen(function* () {
     const ids = JSON.stringify(rows.map((row) => row.id));
+    const now = yield* Clock.currentTimeMillis;
     const labelRows = yield* db.all<{ message_id: string; key: string; value: string }>(
       `SELECT l.message_id, l.key, ${labelValueSql("l")} AS value FROM labels l
        WHERE l.message_id IN (SELECT value FROM json_each(?)) ORDER BY l.key`,
+      now,
+      ids,
+    );
+    const fileRows = yield* db.all<{ id: string; message_id: string; name: string; content_type: string; size: number }>(
+      "SELECT id, message_id, name, content_type, size FROM files WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY created_at",
       ids,
     );
     const reactionRows = yield* db.all<{ message_id: string; emoji: string; actor: string }>(
@@ -142,6 +153,8 @@ const loadParts = (db: Db, rows: MessageRow[]): Effect.Effect<Parts> =>
       ...mentionRows.map((m) => m.actor),
     ];
     return {
+      files: byMessage(fileRows, (f) => ({ id: f.id, name: f.name, contentType: f.content_type, size: f.size })),
+      risk: yield* riskOf(db, rows),
       labels: byMessage(labelRows, (l) => [l.key, l.value] as const),
       reactions: byMessage(reactionRows, (r) => r),
       mentions: byMessage(mentionRows, (m) => m.actor),
@@ -154,6 +167,8 @@ function messageOut(row: MessageRow, parts: Parts): Message {
   const ref = (id: string): ActorRef => parts.actors.get(id) ?? { id, handle: id };
   const handles = new Map([...parts.actors].map(([id, a]) => [id, a.handle]));
   const by = parts.authors.get(row.author) ?? { id: row.author, handle: row.author, principal: row.author };
+  const provenance = provenanceOf(by, row.revision);
+  const risk = parts.risk.get(row.id);
   return {
     id: row.id,
     channel: row.channel,
@@ -167,7 +182,8 @@ function messageOut(row: MessageRow, parts: Parts): Message {
     reactions: groupReactions(parts.reactions.get(row.id) ?? [], (id) => ref(id).handle),
     mentions: (parts.mentions.get(row.id) ?? []).map(ref),
     blocks: deleted ? [] : (JSON.parse(row.blocks) as unknown[]),
-    files: [],
+    // A file is attached by the message's author, in the same write.
+    files: deleted ? [] : (parts.files.get(row.id) ?? []).map((f) => ({ ...f, provenance })),
     ...(row.no_sync ? { noSync: true } : {}),
     revision: row.revision,
     deleted,
@@ -175,7 +191,8 @@ function messageOut(row: MessageRow, parts: Parts): Message {
     cursor: encodeCursor(row.posted_seq),
     createdAt: new Date(row.created_at).toISOString(),
     ...(row.edited_at ? { editedAt: new Date(row.edited_at).toISOString() } : {}),
-    provenance: provenanceOf(by, row.revision),
+    provenance,
+    ...(risk ? { risk } : {}),
   };
 }
 

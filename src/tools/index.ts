@@ -1,47 +1,153 @@
 /** The board's tools, and the handlers behind them. */
-import { Effect } from "effect";
+import { Effect, FileSystem } from "effect";
 import { Toolkit } from "effect/ai";
 import { Db } from "../db.ts";
-import { toFailure } from "../errors.ts";
+import { toFailure, type BoardError } from "../errors.ts";
+import { RiskScoring, scoreQueued } from "../risk/scoring.ts";
 import * as Access from "./access.ts";
 import * as Actors from "./actors.ts";
+import * as Approvals from "./approvals.ts";
+import * as Change from "./change.ts";
 import * as Channels from "./channels.ts";
+import * as Events from "./events.ts";
+import * as Files from "./files.ts";
+import * as Follows from "./follows.ts";
+import * as Inbox from "./inbox.ts";
+import * as InboxChange from "./inbox-change.ts";
+import * as Overview from "./overview.ts";
 import * as Read from "./read.ts";
+import * as Risk from "./risk.ts";
+import * as TaskOwner from "./task-owner.ts";
+import * as TaskQueue from "./task-queue.ts";
+import * as Tasks from "./tasks.ts";
+import * as TaskWork from "./task-work.ts";
 import * as Write from "./write.ts";
 
 export const BoardTools = Toolkit.make(
   Write.Post,
   Write.Reply,
   Read.Read,
+  Change.Edit,
+  Change.Remove,
+  Change.Label,
+  Change.React,
+  Events.Events,
+  Events.Wait,
+  Overview.Overview,
   Actors.WhoAmI,
   Actors.Actors,
   Actors.SetHandle,
   Channels.ListChannels,
   Channels.CreateChannel,
+  Channels.RemoveChannel,
   Access.List,
   Access.Check,
   Access.Grant,
   Access.Revoke,
   Access.SetPrivate,
+  Files.Upload,
+  Files.Download,
+  Tasks.Create,
+  Tasks.CreateMany,
+  Tasks.Promote,
+  TaskQueue.List,
+  TaskQueue.Claim,
+  TaskWork.Renew,
+  TaskWork.Release,
+  TaskWork.Complete,
+  TaskWork.Fail,
+  TaskWork.Block,
+  TaskOwner.Unblock,
+  TaskOwner.Reopen,
+  TaskOwner.Cancel,
+  TaskOwner.Assign,
+  TaskOwner.Needs,
+  Approvals.Approve,
+  Approvals.RevokeApproval,
+  Approvals.Configure,
+  Approvals.Status,
+  Risk.Status,
+  Risk.Configure,
+  Inbox.List,
+  Inbox.Wait,
+  InboxChange.Mark,
+  InboxChange.Snooze,
+  InboxChange.Unsnooze,
+  InboxChange.Remove,
+  InboxChange.Add,
+  Follows.Follow,
+  Follows.Unfollow,
+  Follows.List,
 );
 
+/**
+ * The handlers, with what they need captured when the layer is built: the MCP
+ * server is request-scoped, and a handler can require nothing it doesn't
+ * declare. A write that may queue risk scoring is `scored`: after its
+ * transaction commits, the revisions it queued go to the scorer.
+ */
 export const BoardToolsLive = BoardTools.toLayer(
   Effect.gen(function* () {
     const db = yield* Db;
+    const fs = yield* FileSystem.FileSystem;
+    const scorer = yield* RiskScoring;
+    const run = <A, R>(effect: Effect.Effect<A, BoardError, R>) => toFailure(effect);
+    const scored = <A, R>(effect: Effect.Effect<A, BoardError, R>) => run(Effect.tap(effect, () => scoreQueued(db, scorer)));
     return {
-      post: (input) => toFailure(Write.post(db, input)),
-      reply: (input) => toFailure(Write.reply(db, input)),
-      read: (input) => toFailure(Read.read(db, input)),
-      whoami: (input) => toFailure(Actors.whoami(db, input)),
-      actors: () => toFailure(Actors.actors(db)),
-      "handle.set": (input) => toFailure(Actors.setHandleTool(db, input)),
-      "channels.list": (input) => toFailure(Channels.listChannels(db, input)),
-      "channels.create": (input) => toFailure(Channels.createChannel(db, input)),
-      "access.list": (input) => toFailure(Access.list(db, input)),
-      "access.check": (input) => toFailure(Access.check(db, input)),
-      "access.grant": (input) => toFailure(Access.grant(db, input)),
-      "access.revoke": (input) => toFailure(Access.revoke(db, input)),
-      "access.setPrivate": (input) => toFailure(Access.setPrivate(db, input)),
+      post: (input) => scored(Write.post(db, input)),
+      reply: (input) => scored(Write.reply(db, input)),
+      read: (input) => run(Read.read(db, input)),
+      edit: (input) => scored(Change.edit(db, input)),
+      remove: (input) => run(Change.remove(db, input)),
+      label: (input) => run(Change.label(db, input)),
+      react: (input) => run(Change.react(db, input)),
+      events: (input) => run(Events.events(db, input)),
+      wait: (input) => run(Events.wait(db, input)),
+      overview: (input) => run(Overview.overview(db, input)),
+      whoami: (input) => run(Actors.whoami(db, input)),
+      actors: () => run(Actors.actors(db)),
+      "handle.set": (input) => run(Actors.setHandleTool(db, input)),
+      "channels.list": (input) => run(Channels.listChannels(db, input)),
+      "channels.create": (input) => run(Channels.createChannel(db, input)),
+      "channels.remove": (input) => run(Channels.removeChannel(db, fs, input)),
+      "access.list": (input) => run(Access.list(db, input)),
+      "access.check": (input) => run(Access.check(db, input)),
+      "access.grant": (input) => run(Access.grant(db, input)),
+      "access.revoke": (input) => run(Access.revoke(db, input)),
+      "access.setPrivate": (input) => run(Access.setPrivate(db, input)),
+      "files.upload": (input) => run(Files.upload(db, fs, input)),
+      "files.download": (input) => run(Files.download(db, fs, input)),
+      "tasks.create": (input) => scored(Tasks.create(db, input)),
+      "tasks.createMany": (input) => scored(Tasks.createMany(db, input)),
+      "tasks.promote": (input) => scored(Tasks.promote(db, input)),
+      "tasks.list": (input) => run(TaskQueue.list(db, input)),
+      "tasks.claim": (input) => run(TaskQueue.claim(db, input)),
+      "tasks.renew": (input) => run(TaskWork.renew(db, input)),
+      "tasks.release": (input) => run(TaskWork.release(db, input)),
+      "tasks.complete": (input) => run(TaskWork.complete(db, input)),
+      "tasks.fail": (input) => run(TaskWork.fail(db, input)),
+      "tasks.block": (input) => run(TaskWork.block(db, input)),
+      "tasks.unblock": (input) => run(TaskOwner.unblock(db, input)),
+      "tasks.reopen": (input) => run(TaskOwner.reopen(db, input)),
+      "tasks.cancel": (input) => run(TaskOwner.cancel(db, input)),
+      "tasks.assign": (input) => run(TaskOwner.assign(db, input)),
+      "tasks.needs": (input) => run(TaskOwner.needs(db, input)),
+      "tasks.approve": (input) => run(Approvals.approve(db, input)),
+      "tasks.revokeApproval": (input) => run(Approvals.revokeApproval(db, input)),
+      "approvals.configure": (input) => run(Approvals.configure(db, input)),
+      "approvals.status": (input) => run(Approvals.status(db, input)),
+      "risk.status": (input) => run(Risk.status(db, scorer.linked, input)),
+      "risk.configure": (input) => run(Risk.configure(db, scorer.linked, input)),
+      "inbox.list": (input) => run(Inbox.list(db, input)),
+      "inbox.wait": (input) => run(Inbox.wait(db, input)),
+      "inbox.mark": (input) => run(InboxChange.mark(db, input)),
+      "inbox.snooze": (input) => run(InboxChange.snooze(db, input)),
+      "inbox.unsnooze": (input) => run(InboxChange.unsnooze(db, input)),
+      "inbox.remove": (input) => run(InboxChange.remove(db, input)),
+      "inbox.add": (input) => run(InboxChange.add(db, input)),
+      "inbox.follow": (input) => run(Follows.follow(db, input)),
+      "inbox.unfollow": (input) => run(Follows.unfollow(db, input)),
+      "inbox.follows": (input) => run(Follows.follows(db, input)),
     };
   }),
 );

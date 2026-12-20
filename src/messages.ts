@@ -3,18 +3,23 @@
  * event that records them. Everything here runs inside the write's
  * transaction (acting.ts `transactAs`).
  *
- * Later phases hook in where legacy/src/messages.ts did: files attach after
- * the insert, sync records an inbound message's origin, the risk queue and
- * GitHub trust decide whether the message wakes agents, and inbox delivery
- * runs last.
+ * Files attach after the insert, the risk queue and GitHub trust (phase 5)
+ * decide whether the message wakes agents, and inbox delivery runs last.
+ * Sync (phase 5) records an inbound message's origin here, and phase 6 emits
+ * `message.posted` after the commit.
  */
 import { Effect } from "effect";
 import { hiddenChannels, loadAccess, requireAccess, visibleActorClause } from "./access.ts";
 import type { Db } from "./db.ts";
 import { boardError, pure, type BoardError } from "./errors.ts";
+import { attachFiles } from "./files.ts";
+import { isExternalActor } from "./hydrate.ts";
 import type { Actor } from "./identity.ts";
+import { deliverMessage } from "./inbox/deliver.ts";
 import { appendEvent, encodeCursor } from "./log.ts";
 import { resolveMentions } from "./mentions.ts";
+import { deferWake, queueRisk } from "./risk/queue.ts";
+import { trustOfMessage } from "./trust.ts";
 import { validateBlocks, validateLabelKey, validateLabelValue, validateText } from "./validate.ts";
 
 export type PostInput = {
@@ -24,15 +29,18 @@ export type PostInput = {
   text: string;
   labels?: Readonly<Record<string, string>> | undefined;
   blocks?: readonly unknown[] | undefined;
+  files?: readonly string[] | undefined;
   idempotencyKey?: string | undefined;
   /** Keep off every synced platform; on a root, the whole thread. */
   noSync?: boolean | undefined;
   /** False for text from another platform, whose @names aren't board handles. */
   resolveMentions?: boolean | undefined;
+  /** The message is about to become a task's root, so it's scored (risk) like one. */
+  task?: boolean | undefined;
 };
 
-/** What a post or reply takes beyond where it goes. */
-export type WriteInput = Pick<PostInput, "text" | "labels" | "blocks" | "noSync" | "idempotencyKey">;
+/** What a post, reply or task's root takes beyond where it goes. */
+export type WriteInput = Pick<PostInput, "text" | "labels" | "blocks" | "files" | "noSync" | "idempotencyKey" | "task">;
 export type Place = Pick<PostInput, "channel" | "re" | "replyTo">;
 
 export type Written = { id: string; warnings: string[]; created: boolean; cursor: string };
@@ -92,8 +100,25 @@ const validated = (input: PostInput) =>
   pure(() => ({
     labels: Object.entries(input.labels ?? {}).map(([key, value]) => [validateLabelKey(key), validateLabelValue(key, value)] as const),
     blocks: validateBlocks(input.blocks),
-    text: validateText(input.text),
+    text: validateText(input.text, { allowEmpty: (input.files?.length ?? 0) > 0 }),
   }));
+
+/**
+ * Decide, once and here, whether the new message wakes agents, and deliver it
+ * to the inboxes it reaches. Untrusted GitHub content (phase 5) never reaches
+ * a profile's inbox; where risk is enforced, a scorable message waits for its
+ * score to reach them.
+ */
+const wake = (db: Db, actor: Actor, input: PostInput, id: string, seq: number, mentioned: string[], now: number) =>
+  Effect.gen(function* () {
+    const quarantine = isExternalActor(actor.id) && (yield* trustOfMessage(db, id))?.trust !== "trusted";
+    const risk = yield* queueRisk(db, id, now, { task: input.task === true });
+    const held = risk.queued && risk.enforced && !quarantine;
+    if (held) yield* deferWake(db, id);
+    const thread = input.re ?? id;
+    const delivery = { id, thread, channel: input.channel, author: actor.id, seq, mentioned, quarantine: quarantine || held };
+    yield* deliverMessage(db, delivery, now);
+  });
 
 /** Insert a root or reply with its labels and mentions, and log `message.posted`. */
 export const insertMessage = (db: Db, actor: Actor, input: PostInput, now: number): Effect.Effect<Written, BoardError> =>
@@ -120,6 +145,7 @@ export const insertMessage = (db: Db, actor: Actor, input: PostInput, now: numbe
       input.noSync ? 1 : 0,
       now,
     );
+    if (input.files?.length) yield* attachFiles(db, actor, id, input.files);
     for (const [key, value] of labels) yield* db.run("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, key, value);
     for (const mentioned of mentions.mentioned) {
       yield* db.run("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", id, mentioned);
@@ -141,5 +167,6 @@ export const insertMessage = (db: Db, actor: Actor, input: PostInput, now: numbe
       now,
     );
     yield* db.run("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
+    yield* wake(db, actor, input, id, seq, mentions.mentioned, now);
     return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
   });

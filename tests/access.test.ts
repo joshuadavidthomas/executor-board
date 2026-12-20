@@ -8,15 +8,22 @@ import { Effect } from "effect";
 import { can, canManageScope, loadAccess } from "../src/access.ts";
 import { makeDb } from "../src/db.ts";
 import { BOARD_ACTOR } from "../src/identity.ts";
-import { call, codeOf, makeBoard, type Board } from "./harness.ts";
+import { call, callAsPage, codeOf, makeBoard, type Board } from "./harness.ts";
 
 const ME = { asUser: true } as const;
+
+const PAGE_ONLY = new Set(["access.grant", "access.revoke", "access.setPrivate"]);
+
+/** The page writes as its member and takes no `as` or `asUser`. */
+const withoutWriter = ({ as: _as, asUser: _asUser, ...rest }: Record<string, unknown>) => rest;
 
 /** Members ada (the first, so the board's admin), bob and cy, each with their handle. */
 const members = (board: Board) =>
   Effect.gen(function* () {
     for (const who of ["ada", "bob", "cy"]) yield* call(board, "handle.set", { handle: who, ...ME }, who);
-    const as = (who: string) => (name: string, args: Record<string, unknown>) => call(board, name, args, who);
+    // Changing access is page-only: those calls go as the member on the board's page.
+    const as = (who: string) => (name: string, args: Record<string, unknown>) =>
+      PAGE_ONLY.has(name) ? callAsPage(board, name, withoutWriter(args), who) : call(board, name, args, who);
     return { ada: as("ada"), bob: as("bob"), cy: as("cy") };
   });
 
@@ -183,8 +190,11 @@ it.effect("access.check and access.list report task permissions, grants and prof
     expect(granted.grants).toEqual(expect.arrayContaining([expect.objectContaining({ handle: "bob", permission: "task.claim", grantedBy: "ada" })]));
     const asProfile = yield* bob("access.check", { channel: "work", as: "agent" });
     expect([asProfile.can.includes("task.claim"), asProfile.can.includes("task.create")]).toEqual([true, false]);
-    // A grant made as a profile is recorded as its member's.
-    yield* ada("access.grant", { to: "cy", scope: "work", can: ["read"], as: "helper" });
+    // Agents can't change access, as a profile or as the member.
+    expect(codeOf(yield* call(board, "access.grant", { to: "cy", scope: "work", can: ["read"], as: "helper" }, "ada"))).toBe("page_only");
+    expect(codeOf(yield* call(board, "access.revoke", { from: "bob", scope: "work", asUser: true }, "ada"))).toBe("page_only");
+    expect(codeOf(yield* call(board, "access.setPrivate", { scope: "work", private: true, asUser: true }, "ada"))).toBe("page_only");
+    yield* ada("access.grant", { to: "cy", scope: "work", can: ["read"] });
     const list = yield* ada("access.list", { scope: "work" });
     expect(list.grants.find((g: { handle: string; permission: string }) => g.handle === "cy")).toMatchObject({ grantedBy: "ada" });
     expect(list.canManage).toContain("/");

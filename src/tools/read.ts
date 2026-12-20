@@ -11,6 +11,8 @@ import { decodeCursor, encodeCursor, headSeq } from "../log.ts";
 import { channelSelector, labelFilterSql, type Clause } from "../selectors.ts";
 import * as S from "../shapes.ts";
 import { described } from "../shapes.ts";
+import { ReadResult } from "../shapes/tasks.ts";
+import { taskForThread } from "../tasks/out.ts";
 import { UNTRUSTED } from "./text.ts";
 
 const opt = Schema.optionalKey;
@@ -28,19 +30,19 @@ export const Read = Tool.make("read", {
     limit: opt(described(Schema.Finite, "Threads per page, 1-100, default 25")),
     as: ReadAsField,
   }),
-  success: S.ReadResult,
+  success: ReadResult,
   failure: BoardFailure,
 }).annotate(Tool.Readonly, true);
 
 type ReadInput = Tool.Parameters<typeof Read>;
 
 /** Per-message filters, as SQL over alias `m`. A thread matches when any message in it does. */
-const messageFilter = (db: Db, actor: Actor, input: ReadInput) =>
+const messageFilter = (db: Db, actor: Actor, input: ReadInput, now: number) =>
   Effect.gen(function* () {
     const clauses: string[] = [];
-    const bindings: string[] = [];
+    const bindings: (string | number)[] = [];
     for (const raw of input.label ?? []) {
-      const f = yield* pure(() => labelFilterSql(raw, ["m.id"]));
+      const f = yield* pure(() => labelFilterSql(raw, ["m.id"], now));
       clauses.push(f.sql);
       bindings.push(...f.bindings);
     }
@@ -68,14 +70,14 @@ const readThread = (db: Db, actor: Actor, access: Access, id: string, after: num
   });
 
 /** Newest-active roots in a channel or subtree that the caller can read and the filters match. */
-const rootIds = (db: Db, actor: Actor, access: Access, input: ReadInput, after: number | null) =>
+const rootIds = (db: Db, actor: Actor, access: Access, input: ReadInput, after: number | null, now: number) =>
   Effect.gen(function* () {
     const channel = yield* pure(() => channelSelector("r.channel", input.target));
     if (input.target && !input.target.endsWith("/") && input.target !== "/") {
       yield* requireAccess(db, actor, channel.bindings[0]!, "read", access);
     }
     const readable = readableClause("r.channel", yield* hiddenChannels(db, access));
-    const filter = yield* messageFilter(db, actor, input);
+    const filter = yield* messageFilter(db, actor, input, now);
     const limit = Math.min(Math.max(Math.trunc(input.limit ?? 25), 1), 100);
     const rows = yield* db.all<{ id: string }>(
       `SELECT r.id FROM messages r
@@ -100,23 +102,25 @@ const summary = (db: Db, actor: Actor, root: Message) =>
     return { root, replyCount: n, ...(latestReply ? { latestReply } : {}) };
   });
 
-const readChannel = (db: Db, actor: Actor, access: Access, input: ReadInput, after: number | null) =>
+const readChannel = (db: Db, actor: Actor, access: Access, input: ReadInput, after: number | null, now: number) =>
   Effect.gen(function* () {
-    const roots = yield* rootIds(db, actor, access, input, after);
+    const roots = yield* rootIds(db, actor, access, input, after, now);
     const rows = yield* messageRows(db, "id IN (SELECT value FROM json_each(?))", JSON.stringify(roots));
     const byId = new Map((yield* hydrate(db, rows, actor.id)).map((m) => [m.id, m]));
     return yield* Effect.forEach(roots, (id) => summary(db, actor, byId.get(id)!));
   });
 
 export const read = (db: Db, input: ReadInput) =>
-  readAs(db, input, (actor) =>
+  readAs(db, input, (actor, now) =>
     Effect.gen(function* () {
       const cursor = encodeCursor(yield* headSeq(db));
       const access = yield* loadAccess(db, actor);
       const after = input.after ? yield* decodeCursor(db, input.after, (c) => can(access, c, "read")) : null;
       if (input.target?.startsWith("msg_")) {
-        return { kind: "thread", messages: yield* readThread(db, actor, access, input.target, after), cursor };
+        const messages = yield* readThread(db, actor, access, input.target, after);
+        const task = yield* taskForThread(db, messages[0]!.id, actor, access);
+        return { kind: "thread", messages, ...(task ? { task } : {}), cursor };
       }
-      return { kind: "channel", threads: yield* readChannel(db, actor, access, input, after), cursor };
+      return { kind: "channel", threads: yield* readChannel(db, actor, access, input, after, now), cursor };
     }),
   );

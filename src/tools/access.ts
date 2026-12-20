@@ -1,12 +1,11 @@
 /**
- * `access.*`: see and change who can do what. Changing access is a
- * board-only action that a later phase makes page-only (`requirePage`);
- * for now agents reach it too, writing as a member (`asUser`) or a profile,
- * which uses its member's access.
+ * `access.*`: see and change who can do what. Changing access is page-only
+ * (`transactAsPage`): a member does it on the board's page, as themselves;
+ * an agent gets `page_only`. Agents keep `access.list` and `access.check`.
  */
 import { Effect, Schema } from "effect";
 import { Tool } from "effect/ai";
-import { As, AsUser, ReadAsField, readAs, transactAs } from "../acting.ts";
+import { ReadAsField, readAs, transactAsPage } from "../acting.ts";
 import {
   PERMISSIONS,
   can,
@@ -45,26 +44,22 @@ export const Check = Tool.make("access.check", {
 
 export const Grant = Tool.make("access.grant", {
   description:
-    "Give a member permissions in a scope: `read`, `post`, `react`, `label`, `manage`, `sync`, `task.create`, `task.assign`, `task.claim`, `task.approve`, or `all`. Needed for private channels, and for `manage`, `sync` and the task permissions anywhere (whoever created a channel has the task permissions there). Profiles use their person's grants.",
+    "Give a member permissions in a scope: `read`, `post`, `react`, `label`, `manage`, `sync`, `task.create`, `task.assign`, `task.claim`, `task.approve`, or `all`. Needed for private channels, and for `manage`, `sync` and the task permissions anywhere (whoever created a channel has the task permissions there). Profiles use their person's grants. Only on the board's page; agents get `page_only`.",
   parameters: Schema.Struct({
     to: Schema.String.annotate({ description: "The member's handle, such as `ada`" }),
     scope: Scope,
     can: Permissions,
-    as: As,
-    asUser: AsUser,
   }),
   success: S.AccessList,
   failure: BoardFailure,
 });
 
 export const Revoke = Tool.make("access.revoke", {
-  description: "Take permissions in a scope back from a member. Omit `can` to remove all of theirs in that scope.",
+  description: "Take permissions in a scope back from a member. Omit `can` to remove all of theirs in that scope. Only on the board's page; agents get `page_only`.",
   parameters: Schema.Struct({
     from: Schema.String.annotate({ description: "The member's handle" }),
     scope: Scope,
     can: opt(Permissions),
-    as: As,
-    asUser: AsUser,
   }),
   success: S.AccessList,
   failure: BoardFailure,
@@ -72,8 +67,8 @@ export const Revoke = Tool.make("access.revoke", {
 
 export const SetPrivate = Tool.make("access.setPrivate", {
   description:
-    "Make a channel or subtree private (only members with a grant there can see it) or open it to every member again. Making it private keeps your own access.",
-  parameters: Schema.Struct({ scope: Scope, private: Schema.Boolean, as: As, asUser: AsUser }),
+    "Make a channel or subtree private (only members with a grant there can see it) or open it to every member again. Making it private keeps your own access. Only on the board's page; agents get `page_only`.",
+  parameters: Schema.Struct({ scope: Scope, private: Schema.Boolean }),
   success: S.AccessList,
   failure: BoardFailure,
 });
@@ -194,11 +189,11 @@ export const check = (db: Db, input: Tool.Parameters<typeof Check>) =>
  */
 const changeAccess = <E>(
   db: Db,
-  input: { scope: string; as?: string | undefined; asUser?: boolean | undefined },
+  input: { scope: string },
   work: (actor: Actor, scope: string, now: number) => Effect.Effect<void, E>,
   validate: (scope: string) => string = validateScope,
 ) =>
-  transactAs(db, input, (actor, now) =>
+  transactAsPage(db, "change access", (actor, now) =>
     Effect.gen(function* () {
       const scope = yield* pure(() => validate(input.scope));
       if (!canManageScope(yield* loadAccess(db, actor), scope)) {

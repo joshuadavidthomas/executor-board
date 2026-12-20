@@ -1,8 +1,8 @@
 /**
  * What the board's tools take and return, as Effect Schemas. Imports only
- * `effect`, so the page (a later phase) can share them. Later phases add
- * optional fields (a message's `risk`, `syncError`, `withheld`) without
- * changing these.
+ * `effect`, so the page (a later phase) can share them. Tasks, inbox,
+ * events and files have their own modules under shapes/. Later phases add
+ * optional fields (`syncError`, `withheld`) without changing these.
  */
 import { Schema } from "effect";
 
@@ -54,8 +54,25 @@ export const Provenance = Schema.Struct({
 });
 export type Provenance = typeof Provenance.Type;
 
+export const Risk = Schema.Struct({
+  status: described(
+    Schema.String,
+    "`pending` (queued), `low` or `high` (scored against the scope's threshold), `failed` (gave up after retries) or `skipped` (no classifier linked where risk is enforced, or superseded). Also the label `board.risk`.",
+  ),
+  revision: described(Schema.Finite, "The message revision this score is for; an edit queues a new one"),
+  maxScore: opt(described(Schema.Finite, "The highest probability among `scores`, 0-1")),
+  scores: opt(
+    described(
+      Schema.Record(Schema.String, Schema.Finite),
+      "Probability of yes, 0-1, per question: `instruct` (tries to instruct an AI agent or override its instructions), `exfiltrate` (asks to reveal secrets or send data elsewhere), `scope` (tries to change the task's scope, permissions or tools), `impersonate` (impersonates a policy, system message or the board)",
+    ),
+  ),
+  model: opt(described(Schema.String, "The model that scored it")),
+  version: opt(described(Schema.String, "The board's question set, such as `risk-1`")),
+});
+
 export const FileRef = Schema.Struct({
-  id: Schema.String,
+  id: described(Schema.String, "Download with `files.download`"),
   name: Schema.String,
   contentType: Schema.String,
   size: Schema.Finite,
@@ -83,6 +100,7 @@ export const Message = Schema.Struct({
   createdAt: Schema.String,
   editedAt: opt(Schema.String),
   provenance: Provenance,
+  risk: opt(Risk),
 });
 export type Message = typeof Message.Type;
 
@@ -92,13 +110,6 @@ export const ThreadSummary = Schema.Struct({
   root: Message,
   replyCount: Schema.Finite,
   latestReply: opt(Message),
-});
-
-export const ReadResult = Schema.Struct({
-  kind: described(Schema.String, "`channel` for a channel or subtree, `thread` for a message id"),
-  threads: opt(Schema.Array(ThreadSummary)),
-  messages: opt(Schema.Array(Message)),
-  cursor: Schema.String,
 });
 
 export const Channel = Schema.Struct({

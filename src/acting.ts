@@ -79,17 +79,18 @@ export const transactAs = <A, E>(
 /**
  * Run `work` as the caller (or their profile `as`) without writing, in one
  * transaction so it reads one state of the board: other calls' writes wait
- * for it, as they would for a write.
+ * for it, as they would for a write. `now` is Effect's clock, for leases.
  */
 export const readAs = <A, E>(
   db: Db,
   input: { readonly as?: string | undefined },
-  work: (actor: Actor) => Effect.Effect<A, E>,
+  work: (actor: Actor, now: number) => Effect.Effect<A, E>,
 ): Effect.Effect<A, E | BoardError> =>
   Effect.gen(function* () {
     const caller = yield* currentCaller;
     const profile = input.as ? yield* pure(() => normalizeProfile(input.as!)) : null;
-    return yield* db.transaction(Effect.flatMap(describeActor(db, caller, profile), work));
+    const now = yield* Clock.currentTimeMillis;
+    return yield* db.transaction(Effect.flatMap(describeActor(db, caller, profile), (actor) => work(actor, now)));
   });
 
 /** Fail `page_only` unless the call comes from a person on the board's own page. */
@@ -99,3 +100,13 @@ export const requirePage = (action: string): Effect.Effect<Caller, BoardError> =
       ? Effect.succeed(caller)
       : Effect.fail(boardError("page_only", `Only a person on the board's page can ${action}; agents can't.`)),
   );
+
+/**
+ * Run `work` in one transaction as the member on the board's page. Agents get
+ * `page_only` before anything is read; the page takes neither `as` nor `asUser`.
+ */
+export const transactAsPage = <A, E>(
+  db: Db,
+  action: string,
+  work: (actor: Actor, now: number) => Effect.Effect<A, E>,
+): Effect.Effect<A, E | BoardError> => Effect.flatMap(requirePage(action), () => transactAs(db, {}, work));
