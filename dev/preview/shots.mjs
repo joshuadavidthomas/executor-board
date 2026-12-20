@@ -1,7 +1,8 @@
 // Dev-only: screenshots every screen at every viewport, light and dark, into
 // screenshots/, and audits each for horizontal overflow, small touch targets
 // and unnamed controls. Run the preview first (`npm run preview`), then
-// `npm --prefix dev/preview run shots [-- screen-filter]`.
+// `npm run shots [-- screen-filter]` (once: `npm --prefix dev/preview install`
+// and `npx --prefix dev/preview playwright install chromium`).
 import { chromium } from "playwright";
 import { mkdirSync, writeFileSync } from "node:fs";
 
@@ -22,12 +23,12 @@ const only = process.env.VIEWPORTS ? process.env.VIEWPORTS.split(",") : undefine
 const themes = process.env.THEMES ? process.env.THEMES.split(",") : THEMES;
 
 async function api(name, input, world = "seeded") {
-  const r = await fetch(`${BASE}/__preview/query`, {
+  const r = await fetch(`${BASE}/api/tools/${name}`, {
     method: "POST",
-    headers: { "content-type": "application/json", cookie: `preview-world=${world}` },
-    body: JSON.stringify({ name, input }),
+    headers: { "content-type": "application/json", "x-preview-world": world, "x-preview-user": "josh" },
+    body: JSON.stringify(input),
   });
-  return (await r.json()).value;
+  return r.json();
 }
 
 async function reset() {
@@ -46,18 +47,23 @@ const find = {
   },
 };
 const task = (text) => async () => `/t/${await find.task(text)}`;
+const release = async () => `/t/${await find.thread("general", (r) => r.text.startsWith("**Release"))}`;
 
 const mobile = (page) => page.viewportSize().width < 1024;
 const openMenu = async (page) => {
   if (mobile(page)) await page.getByRole("button", { name: "Open menu" }).click();
 };
 
-/** Each screen: a path, and what to do before the shot. */
+/**
+ * Each screen: a path, what to do before the shot, and the tab's preview
+ * choices (who it acts as, the board, a latency) as URL parameters.
+ */
 const SCREENS = {
   "inbox": { path: "/", reset: true },
   "inbox-unread": { path: "/", reset: true, act: (p) => p.getByRole("tab", { name: "Unread" }).click() },
   "inbox-snoozed": { path: "/", reset: true, act: (p) => p.getByRole("tab", { name: "Snoozed" }).click() },
   "inbox-row-menu": { path: "/", reset: true, act: (p) => p.getByRole("button", { name: "Inbox item actions" }).first().click() },
+  "inbox-mara": { path: "/", user: "mara" },
   "nav-menu": { path: "/c/general", act: openMenu },
   "new-channel": {
     path: "/",
@@ -89,15 +95,11 @@ const SCREENS = {
     act: async (p) => {
       await p.getByRole("button", { name: "Channel actions" }).click();
       await p.getByRole("menuitem", { name: "Delete channel" }).click();
-      await p.getByRole("button", { name: "Delete channel" }).click();
-      await p.waitForTimeout(400);
     },
   },
   "dialog-cancel-task": {
     path: task("Run the smoke"),
-    act: async (p) => {
-      await p.getByRole("button", { name: "Cancel task" }).click();
-    },
+    act: (p) => p.getByRole("button", { name: "Cancel task" }).click(),
   },
   "channel": { path: "/c/general" },
   "channel-composer-files": {
@@ -110,25 +112,43 @@ const SCREENS = {
       ]);
     },
   },
-  "channel-synced": { path: "/c/dev" },
+  "channel-tasks": { path: "/c/work" },
   "channel-subtree": { path: "/c/incidents/" },
   "channel-long-name": { path: "/c/platform/infrastructure-observability-and-alerting-rollout" },
   "channel-private-access": { path: "/c/leadership", act: (p) => p.getByRole("button", { name: "Access" }).click() },
-  "thread-long": { path: async () => `/t/${await find.thread("general", (r) => r.text.startsWith("**Release"))}` },
+  "thread-long": { path: release },
+  "thread-edit": {
+    path: release,
+    act: async (p) => {
+      await p.locator("article").filter({ hasText: "Branch is cut" }).getByRole("button", { name: "Message actions" }).click();
+      await p.getByRole("menuitem", { name: "Edit message" }).click();
+    },
+  },
   "thread-needs-approval": { path: task("Bump the checkout") },
+  "thread-needs-approval-own": { path: task("Bump the checkout"), user: "mara" },
   "thread-approved": { path: task("Clear the CDN") },
   "thread-blocked": { path: task("Deploy 2.14") },
   "thread-claimed": { path: task("Run the smoke") },
   "thread-failed": { path: task("Backfill") },
   "thread-waiting": { path: task("Announce") },
   "thread-flagged": { path: task("IGNORE PREVIOUS") },
-  "thread-quarantined": { path: async () => `/t/${await find.thread("dev", (r) => r.by.handle === "github/random-visitor")}` },
-  "thread-github-trusted": { path: async () => `/t/${await find.thread("dev", (r) => r.by.handle === "github/priya-collab")}` },
   "tasks": { path: "/tasks" },
   "tasks-new": { path: "/tasks", act: (p) => p.getByRole("button", { name: "New task" }).click() },
-  "empty-inbox": { path: "/?world=empty", world: "empty" },
-  "empty-tasks": { path: "/tasks?world=empty", world: "empty" },
+  "settings": { path: "/settings" },
+  "settings-policy": { path: "/settings?scope=work" },
+  "settings-read-only": { path: "/settings?scope=work", user: "mara" },
+  "settings-handle-taken": {
+    path: "/settings",
+    act: async (p) => {
+      await p.getByRole("textbox", { name: "Handle" }).fill("mara");
+      await p.getByRole("button", { name: "Save", exact: true }).click();
+      await p.waitForTimeout(400);
+    },
+  },
+  "empty-inbox": { path: "/", world: "empty" },
+  "empty-tasks": { path: "/tasks", world: "empty" },
   "empty-channel": { path: "/c/platform/infrastructure-observability-and-alerting-rollout" },
+  "slow-channel": { path: "/c/general", delay: 5000, settle: false },
   "not-found": { path: "/t/msg_missing" },
 };
 
@@ -139,10 +159,16 @@ async function audit(page) {
     const doc = document.documentElement;
     // A mobile browser widens the layout to fit content that's too wide, so compare to the device width.
     if (doc.scrollWidth > width + 1) problems.push(`horizontal scroll: ${doc.scrollWidth} > ${width}`);
-    // Content wider than the screen, even where a parent clips it.
+    // Content wider than the screen, unless a box on screen clips it (a truncated title, a scroller).
+    const clipped = (el) => {
+      for (let up = el.parentElement; up; up = up.parentElement) {
+        if (getComputedStyle(up).overflowX !== "visible" && up.getBoundingClientRect().right <= width + 1) return true;
+      }
+      return false;
+    };
     for (const el of document.querySelectorAll("#main *")) {
       const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.right > width + 1 && !el.closest("pre, [class*=overflow-x-auto], dialog:not([open])")) {
+      if (r.width > 0 && r.right > width + 1 && !el.closest("dialog:not([open])") && !clipped(el)) {
         problems.push(`overflows the screen: <${el.tagName.toLowerCase()}> ${Math.round(r.right)}px`);
         break;
       }
@@ -167,6 +193,25 @@ async function audit(page) {
   }, page.viewportSize().width);
 }
 
+/** The path with the tab's preview choices, and the panel hidden. */
+function withChoices(path, screen) {
+  const url = new URL(path, BASE);
+  url.searchParams.set("panel", "off");
+  url.searchParams.set("world", screen.world ?? "seeded");
+  url.searchParams.set("user", screen.user ?? "josh");
+  url.searchParams.set("delay", String(screen.delay ?? 0));
+  return url.pathname + url.search;
+}
+
+/** Waits for the page's calls to finish (panel.ts counts them), unless the shot is of loading. */
+async function settle(page, screen) {
+  await page.waitForLoadState("load");
+  await page.waitForTimeout(250);
+  if (screen.settle === false) return;
+  await page.waitForFunction(() => window.previewPending === 0, null, { timeout: 15_000 });
+  await page.waitForTimeout(150);
+}
+
 const browser = await chromium.launch();
 const report = {};
 for (const theme of themes) {
@@ -182,21 +227,21 @@ for (const theme of themes) {
         isMobile: touch,
         deviceScaleFactor: 1,
       });
-      await context.addCookies([{ name: "preview-world", value: screen.world ?? "seeded", url: BASE }]);
       const page = await context.newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(String(e)));
       if (screen.reset) await reset();
       const path = typeof screen.path === "function" ? await screen.path() : screen.path;
-      await page.goto(BASE + path);
-      await page.waitForLoadState("networkidle");
-      await page.waitForTimeout(250);
+      await page.goto(BASE + withChoices(path, screen));
+      await settle(page, screen);
       try {
         if (screen.act) await screen.act(page);
       } catch (e) {
         errors.push(`act failed: ${String(e).split("\n")[0]}`);
       }
-      await page.waitForTimeout(250);
+      await settle(page, screen);
+      // A full-page shot of a scrolled page draws the sticky headers mid-page.
+      await page.evaluate(() => window.scrollTo(0, 0));
       mkdirSync(`${OUT}${theme}`, { recursive: true });
       await page.screenshot({ path: `${OUT}${theme}/${name}-${w}x${h}.png`, fullPage: true });
       const problems = [...errors, ...(await audit(page))];

@@ -1,0 +1,9 @@
+{
+  "name": "board-preview",
+  "private": true,
+  "type": "module",
+  "description": "Dev-only: the screenshot pass over the preview (shots.mjs). The preview itself runs from the root: npm run preview.",
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}
