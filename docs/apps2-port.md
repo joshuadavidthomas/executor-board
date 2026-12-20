@@ -58,7 +58,7 @@ Decisions:
 - **One error type, `BoardError`** (`src/errors.ts`), a `Schema.TaggedError` with `code` and `message`. Because it's an Error, pure helpers such as validation still `throw` it, unchanged. Effect code writes `return yield* boardError(code, message)`, or calls a throwing helper through `pure(() => …)` to get a typed failure. At each tool's edge, `toFailure` turns a failed or thrown BoardError into the struct `{ _tag: "BoardError", code, message }`. An Error would reach an agent as its bare message, so the struct is what lets agents branch on `code`. The message no longer starts with the code, because the code is its own field. Phase 3 maps codes to HTTP statuses for the page.
 - **Reads run in a transaction too** (`readAs`). Statements are async now, so a multi-statement read outside a transaction could see another call's write land in the middle. The cost is that a read holds other calls for as long as it runs.
 - **Legacy `board.ts` is split** into `validate.ts`, `selectors.ts`, `log.ts`, `mentions.ts` and `hydrate.ts`. Mention resolution now collects the targets, looks them up, then rewrites the text, because `String.replace` can't wait on SQL.
-- **Hydration loads** labels, reactions, mentions, actors, provenance, files and risk. GitHub origin and trust and sync errors return with phase 5, one batch query each. `labelValueSql` binds `now` for the lapsed-lease case.
+- **Hydration loads** labels, reactions, mentions, actors, provenance, files and risk. GitHub origin, trust and sync errors (phase 5) are one batch query each (`src/sync/origins.ts`). `labelValueSql` binds `now` for the lapsed-lease case.
 
 ## Identity
 
@@ -85,7 +85,7 @@ There's a fresh `migrations/0001_board.sql`, because the new app's database star
 - 0004's "first member administers" backfill is dropped (there's nothing to backfill).
 - 0008's test-data cleanup is dropped.
 
-Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_approvals`, each folding the legacy migrations for its tables. Sync and trust come with phase 5. Until the port is first deployed, these files can still be squashed or edited.
+Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_approvals`, each folding the legacy migrations for its tables. Phase 5 adds `0007_sync`, folding legacy 0006, 0007 and 0010. Until the port is first deployed, these files can still be squashed or edited.
 
 ## What phase 1 ports
 
@@ -133,9 +133,9 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - Approving is page-only and allowed for one's own task unless the scope sets `requireOtherApprover` (above). Access changes, risk and approval configuration, and channel removal are page-only.
 - The `risk.rescore`, `risk.score` and `risk.sweep` tools wait for phase 4, with the classifier. The `risk_held` message no longer points at `risk.rescore`.
 - When a risk hold lifts, the board delivers the waiting inbox items as before, but emits no `message.posted` until phase 6.
-- `tasks.promote` exists but fails `not_synced` until sync returns in phase 5.
-- `channels.remove` has no `channel_synced` refusal and no sync tables to clear until phase 5.
-- Events name GitHub origins only after phase 5; until then every event's provenance is a board actor.
+- `tasks.promote` failed `not_synced` until sync returned in phase 5.
+- `channels.remove` had no `channel_synced` refusal until phase 5.
+- Events named GitHub origins again from phase 5.
 - The board actor (`board`) has no `actors` row. Legacy inserted one, which listed it in `actors`; events name it by id.
 - `post` and `reply` take `files` again. Phase 1 had dropped the field.
 
@@ -170,7 +170,7 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - **A channel's thread list says "Needs approval"** on an open task waiting for one, beside its state. It said only "ready".
 - **Opening a thread marks it read only when the inbox has an unread item for it.** It sent `inbox.mark` regardless, which answered 422 when there was nothing to mark.
 - The task panel's self-approval notice names the scope's `requireOtherApprover` instead of a fixed rule.
-- Sync status, repository links and GitHub trust screens are gone until phase 5.
+- Sync status, repository links and GitHub trust were gone until phase 5, which brings them back in Settings and on messages.
 
 ## What phase 4 ports
 
@@ -216,29 +216,70 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - **Link the classifier account** (an organization admin, on the app's Accounts page in Executor): `classifier`, *Cloudflare Workers AI*, with the Cloudflare account ID and an API token that has **Workers AI: Read** and **Workers AI: Edit** on that account. Until then nothing is scored, and enforced scopes hold their tasks.
 - **Optionally, `RISK_SWEEP` = `on`** (someone who manages the app, on its Settings page in Executor). It's off by default, so the app needs no setup for it.
 
+## What phase 5 ports
+
+- **GitHub sync** (`src/sync/`), from legacy `github.ts` and `sync.ts`:
+  - `github.ts`: the `github` account and the REST calls.
+  - `repos.ts`, `copies.ts`, `labels.ts`, `inbound.ts`, `deliveries.ts`: applying a delivery (issues, pull requests, comments, reviews and review comments become threads and replies, with labels, links and origins).
+  - `outbound.ts`: the outbox, sending replies, and mirroring edits and deletes.
+  - `hooks.ts`: repository webhooks at GitHub.
+  - `vouch.ts`: reading `VOUCHED.td`.
+  - `workflow.ts`, `webhook.ts`, `sweep.ts`, `origins.ts`, `settings.ts`.
+- **Trust** (`src/trust.ts`), from legacy `trust.ts`: each GitHub author's trust under the repository's policy, and `requireTrustedRoot` for `tasks.promote`.
+- **Migration** `0007_sync`: `sync_repos` (now with the repository hook's id, the account that registered it and its error), `sync_copies`, `sync_outbox` (with `started_at`), `github_hooks`, `vouch_lists` and `vouch_entries`, folding legacy 0006, 0007 and 0010.
+- **Tools** (`src/tools/sync.ts`): `sync.list` and `sync.where` (read-only, for agents too), `sync.link` and `sync.unlink` (the page only).
+- **What phases 2 and 3 took out, back:**
+  - `channels.remove`'s `channel_synced` refusal, which names the repositories and `sync.unlink`; the purge clears `sync_copies` and `sync_outbox` too.
+  - Messages' GitHub origin and trust in their provenance, `syncError`, and `withheld` (a denounced author's text, hidden from agent profiles).
+  - Events naming a GitHub origin, and trust when the author caused the event.
+  - `read` by a GitHub link (`invalid_link`, `not_synced`), and `tasks.promote` for trusted GitHub roots.
+  - On the page: a GitHub sync section in Settings (each link's channels, replies, trust, webhook and Vouch list, with change and unlink, and a form to link one), "Synced with" in the channel header, "via github" with the link to the original, the trust chips and notes, a withheld message's note, and a reply's sync error. The preview seeds a synced pull request with a review, an untrusted issue with a failed reply, and a denounced author's issue.
+- **Scheduled job** `github-sweep`, hourly at :15: rereads Vouch lists, registers repository webhooks that are missing or failed, restarts sends stuck for 30 minutes, and sends what's queued.
+- **Tests:** 119 cases in 23 files (`npm test`), up from 91. All run against a fake GitHub (`tests/github.ts`) that signs deliveries with the hook's secret and posts them to the account's address. New:
+  - `sync-inbound` (4): threads, replies, labels and links from deliveries; review edits holding a task and deletes cancelling it; actor ids in filters; `from`, reading by link, provenance; a deleted thread staying deleted.
+  - `sync-outbound` (5): what's queued, the echo, five attempts on the durable clock and then `syncError`, dropped and already-copied replies, edits and deletes mirrored, a copied reply's provenance, and the sweep restarting a stale send.
+  - `sync-link` (7): link and unlink only from the page; who sees and changes links; registering a repository's webhook and adopting one GitHub already has; deliveries (a repeated id gets 204, a bad signature 401, an unknown address 404, `ping` ignored, an unlinked repository ignored); no account and the account's unlink; the account's link registering missing hooks; the sweep retrying a failed one.
+  - `trust` (9): legacy `test-h-trust` 41 to 51, without the `message.posted` checks.
+  - `sync-board` (3): scoring of inbound content and a trust hold a low score can't lift, untrusted roots and approvals, trusted roots as tasks, and removing a synced channel.
+- **Checks:** `tsc --noEmit` is clean and `npm run build` succeeds. The preview's report is clean for the new screens (`channel-github`, `thread-github-pr`, `thread-github-untrusted`, `thread-github-denounced`, `dialog-unlink-repo`, `settings-github-change`, `settings-github-empty`) at all seven widths, light and dark.
+
+### Decisions
+
+- **Whose account: the app's.** An admin links one GitHub account for the board, as with the classifier. Deliveries, sends and sweeps have no caller, and a repository's hook and comments should belong to one identity, not to whoever linked the repository. The slot is `Provider.many`; with several, the oldest is used. The account is a fine-grained personal access token (`Provider.apiKey`), checked against `GET /user` when it's linked.
+- **With none linked**, the board works as before. `sync.list` says `githubLinked: false` and still lists links, `sync.link` fails `github_not_linked`, and the page shows a notice in the GitHub section. Links made before the account was unlinked stay: their deliveries stop (Executor forgets the address), and a reply in their threads fails after its five attempts with "No GitHub account is linked to the board".
+- **The webhook: `Webhooks.make`, per account** (`src/sync/webhook.ts`), not a public route. Executor gives each linked GitHub account an address, `/webhooks/github/<subscription>`, runs `handle` only while that account is linked, and checks the signature first (`hmacSha256` on `x-hub-signature-256`). `x-github-delivery` is the delivery id, so a redelivery gets 204 and isn't applied twice. A delivery is applied in one transaction, then scoring starts for what it queued; `ping` and events the board doesn't sync are taken and ignored.
+- **The signing secret is the app's**, `GITHUB_HOOK_SECRET`, a generated setting: Executor makes it, and nobody has to copy it anywhere. Every repository hook the board registers uses it.
+- **Linking registers the webhooks.** The account's `register` hook records its address and registers hooks for up to 20 linked repositories that lack one; its `unregister` deletes the hooks it registered and marks those repositories' webhooks with why. `sync.link` saves the link, then starts a `SyncRepo` workflow that registers the repository's hook (on GitHub's 422 for an existing hook at the same address, it adopts and updates that one) and reads the Vouch list; `sync.unlink` deletes the row and starts `DropHook`. The hourly sweep retries any hook that's missing or failed. So `sync.link` returns before GitHub answers, and the page shows the webhook and Vouch list as they land.
+- **Replies go out through a workflow per reply.** A reply in a synced thread whose link sends replies writes an outbox row in its transaction; after the write, `SendReply` claims fresh rows and posts each with no transaction open, recording the result in another. Failures retry after 30 s, 1, 2 and 4 minutes, as legacy did; after the fifth the row is `failed`, the message shows `syncError`, and a `message.sync_failed` event is recorded. A run is keyed by message and when its send started (not by time alone: the test clock is frozen).
+- **Edits and deletes are mirrored best effort** by `MirrorChange`, keyed by message, change and revision, and started only when the message has a GitHub copy, so most writes cost no wake. A failure is logged, not retried.
+- **Vouch lists** are reread when a link is saved, when a push touches the list, and by the hourly sweep (each list at most every 55 minutes, so every sweep rereads it). Legacy's `sync.retry` is gone.
+- **Page-only:** `sync.link` (which also sets the trust policy) and `sync.unlink`, as `transactAsPage` tools, since a link decides what reaches agents and what's posted publicly. `sync.list` and `sync.where` stay readable by agents.
+
+### Behavior changes
+
+- `sync.link`, `sync.unlink` and trust policies change only from the page.
+- `sync.link` registers the repository's webhook itself, in the background; legacy left that to a person. It reads the Vouch list in the background too, on every save rather than only for a new link or policy, so its result shows the list as it was, and `sync.list` shows the new read once it lands.
+- `sync.retry` is gone. A failed reply stays failed; the sweep rereads lists and retries hooks.
+- A reply is sent after its write returns, not within it.
+- A delivery to the address of an account since unlinked gets 404, because Executor forgets the address.
+
+### What a person sets up on Cloud
+
+- **Link the GitHub account** (an organization admin, on the app's Accounts page in Executor): `github`, with a fine-grained personal access token for the repositories to sync, with **Issues: Read and write**, **Pull requests: Read and write**, **Webhooks: Read and write** and **Contents: Read** (for `VOUCHED.td`). Comments the board sends appear as that token's user. Until then, nothing syncs.
+- **Nothing else.** `GITHUB_HOOK_SECRET` is generated, and the repository webhooks are registered by the board. Then a member with `sync` in the channel links each repository from Settings.
+
 ## Deferred legacy checks
 
-The legacy suites below stay in `legacy/tests/` for these sections; the rest of each is ported. `test-c`, `test-e`, `test-f`, `access-test` and `gaps-test` are fully ported and deleted.
+The legacy suites below stay in `legacy/tests/` for these sections; the rest of each is ported. Everything else is ported and deleted, phase 5's included (`sync-spec-test`, `test-a`, `b`, `d`, `g`, `j`, `k` and `l`, and legacy's `github.ts`, `sync.ts`, `trust.ts`, `board.ts`, `schema.ts` and `requirements.ts`). `legacy/` keeps only what phase 6 needs: `message.posted` in `src/messages.ts`, the events tool and the two suites.
 
-- **Phase 5 (GitHub sync and trust):**
-  - `test-a-leaks` 5 (sync links).
-  - `test-b-tasks-sync` 13, 15, 17 and 18.
-  - `test-d-gaps` 30's synced `from`, 31 (`syncError`) and 34's GitHub links (`invalid_link`, reading by link).
-  - `test-g-provenance` 36 to 38, and 39's GitHub roots.
-  - `test-h-trust`, all of it.
-  - `test-i-risk`: inbound GitHub issues and comments, and that a low score never lifts a trust hold.
-  - `test-j-approvals` 66 (untrusted roots aren't approvable).
-  - `test-k-channel-remove`: `channel_synced`, the sync tables, and a synced issue's tombstone.
-  - `test-l-moderation` 83 (deleting synced content, and sync not restoring it).
-  - `sync-spec-test`.
 - **Phase 6 (events):**
-  - Every check that a `message.posted` was or wasn't emitted (`test-i-risk` 56 and 57, `test-h-trust`).
+  - Every check that a `message.posted` was or wasn't emitted (`test-i-risk` 56 and 57, `test-h-trust`, including GitHub content's).
   - `test-l-moderation` 84's check that `channels.remove` declares no Executor approval. It's moot: the board declares none.
 
 ## Open questions and risks
 
 - **Moving the live board's data.** Ids change from `executor:<account>` to `user:<id>`, and handles were chosen by hand. An import would need a map from each identity account to its Executor user. It isn't planned.
-- **Transactions block everyone.** A slow write holds every other call to the app. Keep transactions short, and do HTTP work after commit or in workflows, as Clef now is (phase 4) and GitHub must be (phase 5).
+- **Transactions block everyone.** A slow write holds every other call to the app. Keep transactions short, and do HTTP work after commit or in workflows, as Clef (phase 4) and GitHub (phase 5) are. A delivery is the exception: its transaction does only SQL, but a large pull request's payload is many statements.
 - **Round trips.** Each statement is an RPC call. `read` still runs a few statements per thread, as legacy did. Batch them if it shows.
 - **Polling cost.** A 50 s `wait` makes about 30 short reads, each a transaction that holds other calls while it runs. Many waiting agents add up. Phase 6's events may replace some of them.
 - **The file system on Cloud is untested.** Uploads, downloads and removal ran only on `apps/testing`'s in-memory file system. Check them at the first deploy, including how large one file may be and what removing a missing one does.
@@ -249,7 +290,14 @@ The legacy suites below stay in `legacy/tests/` for these sections; the rest of 
   - that the linked account's `credential.fields` carries `accountId`, and `http` sends the token as the bearer;
   - that the jobs run on their slots, and that `RISK_SWEEP` on mounts the sweep after the restart;
   - that the page refreshes when a workflow writes a label (writes to the app's tables tell open pages by themselves, per `apps`' `Changes`).
-- **Wakes.** The lease sweep is 60 wakes an hour, the risk sweep (when on) 60 more, the hourly jobs 2, and each scored revision at least 1, plus one per retry pause, against Executor Cloud's 600 an hour. A busy board could pass it; past it, wakes are spaced a minute apart, which delays scores but loses nothing.
+- **Wakes.** The lease sweep is 60 wakes an hour, the risk sweep (when on) 60 more, the hourly jobs 3, and each scored revision at least 1, plus one per retry pause, against Executor Cloud's 600 an hour. GitHub adds one wake per sent reply plus one per retry pause, one per mirrored edit or delete of a copied message, and one per link saved, link removed or push touching a Vouch list. A busy synced repository's deliveries are requests, not wakes, but each scored inbound message is a wake. A busy board could pass it; past it, wakes are spaced a minute apart, which delays scores but loses nothing.
+- **GitHub on Cloud is untested.** Nothing has talked to GitHub: every test uses the fake. Check at the first deploy, with a test repository:
+  - that linking the account calls `register` with an address GitHub can reach, and that a repository's hook is registered with it and the generated secret;
+  - that Executor checks GitHub's signature and the delivery id as `apps/testing` does, and that a delivery's transaction fits the 10 s limit for a large pull request;
+  - that the token's permissions cover registering hooks (a fine-grained token on an organization's repository may need the organization's approval);
+  - what a redelivery from GitHub's own page gets, and that unlinking the account deletes its hooks.
+- **One account's address per hook.** A repository's hook points at the address of the account that registered it. If several GitHub accounts are linked, hooks may point at different ones; unlinking one breaks its hooks until the sweep registers them under another, within the hour.
+- **Unsent replies are dropped on unlink.** Unlinking a repository drops its queued replies, as legacy did, and a reply that failed five times is only retried by writing it again.
 - **Roles for other members go stale** until those members call again. This only matters for access checks made on their behalf, such as inbox delivery.
 - **The page on Cloud is untested.** Check at the first deploy:
   - that the CLI builds and serves `ui/dist/`, and the route answers under the app's address with the call header and `kind: "request"`;
