@@ -136,13 +136,13 @@ function inline(text: string, key: string): ReactNode[] {
     } else if (token.startsWith("[")) {
       const [, label, href] = /^\[(.+)\]\((.+)\)$/.exec(token)!;
       out.push(
-        <a key={k} href={href} target="_blank" rel="noreferrer" className={LINK}>
+        <a key={k} data-inline-target href={href} target="_blank" rel="noreferrer" className={LINK}>
           {label}
         </a>,
       );
     } else if (token.startsWith("http")) {
       out.push(
-        <a key={k} href={token} target="_blank" rel="noreferrer" className={`break-all ${LINK}`}>
+        <a key={k} data-inline-target href={token} target="_blank" rel="noreferrer" className={`break-all ${LINK}`}>
           {token}
         </a>,
       );

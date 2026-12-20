@@ -243,7 +243,9 @@ for (const theme of themes) {
       // A full-page shot of a scrolled page draws the sticky headers mid-page.
       await page.evaluate(() => window.scrollTo(0, 0));
       mkdirSync(`${OUT}${theme}`, { recursive: true });
-      await page.screenshot({ path: `${OUT}${theme}/${name}-${w}x${h}.png`, fullPage: true });
+      const shot = () => page.screenshot({ path: `${OUT}${theme}/${name}-${w}x${h}.png`, fullPage: true });
+      // A busy machine can stall one shot; a second try is enough.
+      await shot().catch(shot);
       const problems = [...errors, ...(await audit(page))];
       if (problems.length) report[`${theme} ${name} ${w}x${h}`] = [...new Set(problems)];
       await context.close();

@@ -125,7 +125,7 @@ function GrantRow({ grant: r, channel }: { grant: Grant; channel: string }) {
           <span>{roleOf(r.perms)}</span>
           {inherited && (
             <span className="min-w-0 truncate" title="Granted on a wider scope; change it there">
-              from <span className="font-mono">{r.scope === "/" ? "the whole board" : r.scope}</span>
+              from {r.scope === "/" ? "the whole board" : <span className="font-mono">{r.scope}</span>}
             </span>
           )}
         </p>
