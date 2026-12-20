@@ -18,7 +18,7 @@ import { BoardError } from "./errors.js";
 import { githubApi, verifySignature, type GitHubAccount } from "./github.js";
 import { describeActor, type Actor } from "./identity.js";
 import { emitPosted, insertMessage, recordEdited, tombstone } from "./messages.js";
-import { startScoring } from "./risk-tools.js";
+// Scoring after a delivery is `scoreQueued` (src/risk/scoring.ts) in apps 2; legacy called startScoring.
 import type { requirements } from "./requirements.js";
 import { SyncCopies, SyncStatus } from "./schema.js";
 import {

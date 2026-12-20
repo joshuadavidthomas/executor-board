@@ -1,5 +1,4 @@
 import { boolean, event, object, string } from "apps";
-import { classifier } from "./classifier.js";
 import { github } from "./github.js";
 import { identity } from "./identity.js";
 
@@ -32,9 +31,9 @@ const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcv
 export const requirements = {
   icons: [{ src: ICON, mimeType: "image/svg+xml" }],
   user: { accounts: { identity } },
-  // The team's GitHub account for sync, and its Cloudflare account for the
-  // risk classifier (risk.ts). Both optional (`.many()`): with none linked,
-  // sync is off, and nothing is scored.
-  app: { accounts: { github: github.many(), classifier: classifier.many() } },
+  // The team's GitHub account for sync. Optional (`.many()`): with none
+  // linked, sync is off. (The classifier's Cloudflare account is
+  // src/risk/account.ts in apps 2.)
+  app: { accounts: { github: github.many() } },
   events: { "message.posted": messagePosted },
 };
