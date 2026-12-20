@@ -92,6 +92,8 @@ export const Message = object({
   syncError: string({ description: "Why this message couldn't be sent to a synced platform" }).optional(),
   revision: number(),
   deleted: boolean(),
+  // Set when someone other than its author deleted it: a member who manages the channel, or a GitHub user.
+  deletedBy: ActorRef.optional(),
   withheld: boolean({
     description:
       "True when its text and blocks are withheld from you: GitHub content by an author the repository's vouch list denounces, read as a profile. Members reading as themselves see it.",

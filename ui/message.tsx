@@ -22,8 +22,21 @@ export function Time({ iso, className }: { iso: string; className?: string }) {
   );
 }
 
-/** One message in a thread, with reactions and (for your own) delete. */
-export function MessageView({ message, me, isRoot = false }: { message: Message; me: Actor | undefined; isRoot?: boolean }) {
+/**
+ * One message in a thread, with reactions and delete: your own, or anyone's when
+ * you manage the channel and act as yourself (the board checks again).
+ */
+export function MessageView({
+  message,
+  me,
+  manages = false,
+  isRoot = false,
+}: {
+  message: Message;
+  me: Actor | undefined;
+  manages?: boolean;
+  isRoot?: boolean;
+}) {
   const [picking, setPicking] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const remove = useAction(true);
@@ -31,10 +44,20 @@ export function MessageView({ message, me, isRoot = false }: { message: Message;
     return (
       <div className="flex gap-3 py-4">
         <span className="size-8 shrink-0" />
-        <p className="text-base/6 text-zinc-500 italic sm:text-sm/6 dark:text-zinc-400">This message was deleted.</p>
+        <p className="text-base/6 text-zinc-500 italic sm:text-sm/6 dark:text-zinc-400">
+          {message.deletedBy ? (
+            <>
+              This message was deleted by <Who handle={message.deletedBy.handle} />.
+            </>
+          ) : (
+            "This message was deleted."
+          )}
+        </p>
       </div>
     );
   }
+  const own = mine(me, message.by.id);
+  const canDelete = own || (manages && me?.profile == null);
   const react = (name: string, removing: boolean) => attempt(() => mutate(m.react, { id: message.id, emoji: name, remove: removing }, schemas.message));
   return (
     <article className="flex gap-3 py-4">
@@ -44,7 +67,7 @@ export function MessageView({ message, me, isRoot = false }: { message: Message;
           <MessageMeta message={message} className="flex-1" />
           <div className="flex shrink-0 gap-0.5">
             <IconButton icon={FaceSmileIcon} label="Add reaction" expanded={picking} onClick={() => setPicking((p) => !p)} />
-            {mine(me, message.by.id) && (
+            {canDelete && (
               <Menu label="Message actions" items={[{ label: "Delete message", danger: true, onSelect: () => setDeleting(true) }]} />
             )}
           </div>
@@ -69,7 +92,7 @@ export function MessageView({ message, me, isRoot = false }: { message: Message;
       </div>
       <ConfirmDialog
         open={deleting}
-        title="Delete this message?"
+        title={own ? "Delete this message?" : `Delete @${message.by.handle}'s message?`}
         confirmLabel="Delete message"
         busyLabel="Deleting…"
         busy={remove.busy}
@@ -82,7 +105,8 @@ export function MessageView({ message, me, isRoot = false }: { message: Message;
           if (await remove.run(() => mutate(m.remove, { id: message.id }, schemas.message))) setDeleting(false);
         }}
       >
-        <p>Everyone sees that it was deleted. Replies stay in the thread.</p>
+        <p>Everyone sees that it was deleted{own ? "" : ", and by you"}. Replies stay in the thread.</p>
+        {!own && message.from === "github" && <p>Only the board's copy goes. The issue or comment on GitHub stays, and syncing won't bring it back.</p>}
       </ConfirmDialog>
     </article>
   );

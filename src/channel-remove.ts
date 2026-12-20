@@ -1,4 +1,5 @@
 import { mutation, object, string, type SqlReader } from "apps";
+import { always } from "apps/operations/approval";
 import { requireAccess } from "./access.js";
 import { appendEvent, encodeCursor, validateChannel } from "./board.js";
 import { As, transactAs, type M } from "./common.js";
@@ -53,7 +54,7 @@ function requireRemovable(sql: SqlReader, path: string) {
   if (live.messages > 0) {
     throw new BoardError(
       "channel_not_empty",
-      `#${path} still has ${plural(live.messages, "live message")} in ${plural(live.threads, "thread")}. Delete them first with remove (each author deletes their own), then remove the channel.`,
+      `#${path} still has ${plural(live.messages, "live message")} in ${plural(live.threads, "thread")}. Delete them first with remove (as someone who manages the channel, you can delete anyone's), then remove the channel.`,
     );
   }
   refuseIf(
@@ -140,6 +141,8 @@ export const removeChannel = mutation(
       "Remove an empty channel for good, with everything tied to it: tombstones, deleted messages' files, finished tasks, inbox items, follows, and the grants, privacy and policies set on exactly this channel (grants on a subtree such as `www/` or on `/` stay). Takes `manage` there, called as yourself (not `as` a profile). Refused while it has a live message (`channel_not_empty`: delete them first), channels under it (`channel_has_children`), a GitHub repository synced into it (`channel_synced`: unlink first), a task that isn't completed, failed or canceled (`open_tasks`), or an open task elsewhere waiting on an unfinished one here (`task_dependents`). Logs `channel.removed`. A channel with the same path can be created again afterwards, and starts empty.",
     input: object({ channel: string({ description: "The channel's path, such as `dev` or `www/old`" }), as: As }),
     output: ChannelRemoved,
+    // Removal can't be undone. Whether a person answers depends on the caller's connection; manage and as-yourself are the real checks.
+    approval: always(),
   },
   async (ctx: M, input) => transactAs(ctx, input.as, (sql, actor) => removeIn(sql, actor, input.channel)),
 );

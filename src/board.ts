@@ -336,6 +336,7 @@ type MessageRow = {
   created_at: number;
   edited_at: number | null;
   deleted_at: number | null;
+  deleted_by: string | null;
 };
 
 export type ActorRef = Infer<typeof S.ActorRef>;
@@ -378,7 +379,7 @@ function githubWhere(copy: Parameters<typeof provenanceOf>[2]): Pick<Provenance,
 }
 
 const MESSAGE_COLUMNS =
-  "id, channel, re, reply_to, author, text, blocks, no_sync, revision, posted_seq, created_at, edited_at, deleted_at";
+  "id, channel, re, reply_to, author, text, blocks, no_sync, revision, posted_seq, created_at, edited_at, deleted_at, deleted_by";
 
 export function getMessageRow(sql: SqlReader, id: string): MessageRow {
   const row = sql
@@ -473,7 +474,7 @@ export function hydrate(sql: SqlReader, rows: MessageRow[], viewer: Viewer): Mes
 
   const { actors, authors } = loadActors(
     sql,
-    new Set([...rows.map((row) => row.author), ...reactionRows.map((r) => r.actor), ...mentionRows.map((m) => m.actor)]),
+    new Set([...rows.map((row) => row.author), ...rows.flatMap((row) => (row.deleted_by ? [row.deleted_by] : [])), ...reactionRows.map((r) => r.actor), ...mentionRows.map((m) => m.actor)]),
   );
   const ref = (id: string): ActorRef => actors.get(id) ?? { id, handle: id };
   const handles = new Map([...actors].map(([id, a]) => [id, a.handle]));
@@ -502,6 +503,7 @@ export function hydrate(sql: SqlReader, rows: MessageRow[], viewer: Viewer): Mes
       ...(syncErrors.has(row.id) ? { syncError: syncErrors.get(row.id)! } : {}),
       revision: row.revision,
       deleted,
+      ...(deleted && row.deleted_by && row.deleted_by !== row.author ? { deletedBy: ref(row.deleted_by) } : {}),
       ...(withheld ? { withheld: true } : {}),
       cursor: encodeCursor(row.posted_seq),
       createdAt: new Date(row.created_at).toISOString(),

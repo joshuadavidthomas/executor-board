@@ -283,6 +283,9 @@ function threadFor(sql: SqlReader, repo: string, item: Item, isPull: boolean, po
   const author = githubActor(sql, item.user);
   const labels = itemLabels(repo, item, isPull);
   if (existing) {
+    // A deleted thread stays deleted: GitHub activity on it isn't mirrored again, so
+    // a manager's delete of synced content sticks (and a deleted issue stays gone).
+    if (getMessageRow(sql, existing).deleted_at !== null) return null;
     applyLabels(sql, existing, labels.set, labels.replace, [], by ? githubActor(sql, by) : author);
     return existing;
   }

@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { Link } from "@tanstack/react-router";
-import { attempt, live, m, mutate, peekRoot, schemas, useLive, type Actor } from "./api.js";
+import { attempt, live, m, mutate, peekRoot, schemas, useLive, type Actor, type Message } from "./api.js";
 import { TouchTarget } from "./buttons.js";
 import { Composer } from "./composer.js";
 import { FollowButton } from "./follow.js";
@@ -64,11 +64,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
       <Column>
         <ErrorLine error={error} />
         {data?.task && <TaskPanel task={data.task} me={me} className="my-2" />}
-        <div className="divide-y divide-zinc-950/5 dark:divide-white/5">
-          {messages.map((message, i) => (
-            <MessageView key={message.id} message={message} me={me} isRoot={i === 0} />
-          ))}
-        </div>
+        <ThreadMessages channel={root.channel} messages={messages} me={me} />
         {pending && <Loading rows={1} />}
         <Composer
           className="mt-4"
@@ -79,5 +75,18 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
         />
       </Column>
     </>
+  );
+}
+
+/** The thread's messages. Members who manage its channel can delete anyone's. */
+function ThreadMessages({ channel, messages, me }: { channel: string; messages: readonly Message[]; me: Actor | undefined }) {
+  const check = useLive(live.check(channel));
+  const manages = check.data?.can.includes("manage") ?? false;
+  return (
+    <div className="divide-y divide-zinc-950/5 dark:divide-white/5">
+      {messages.map((message, i) => (
+        <MessageView key={message.id} message={message} me={me} manages={manages} isRoot={i === 0} />
+      ))}
+    </div>
   );
 }

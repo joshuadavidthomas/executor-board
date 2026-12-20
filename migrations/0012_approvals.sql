@@ -36,3 +36,8 @@ CREATE TABLE approval_policies (
   updated_by TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+-- Who deleted a message, when it wasn't its author: a member with `manage` in
+-- its channel, acting as themselves, or a GitHub user deleting synced content.
+-- NULL on older tombstones.
+ALTER TABLE messages ADD COLUMN deleted_by TEXT;

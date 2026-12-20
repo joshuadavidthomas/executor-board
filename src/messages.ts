@@ -229,7 +229,12 @@ export function recordEdited(sql: SqlReader, row: ChangedRow, actor: Actor) {
  * Attachments stay stored. Deleting a task's root cancels the task.
  */
 export function tombstone(sql: SqlReader, row: ChangedRow, actor: Actor) {
-  sql.exec("UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ? WHERE id = ?", Date.now(), row.id);
+  sql.exec(
+    "UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ?, deleted_by = ? WHERE id = ?",
+    Date.now(),
+    actor.id,
+    row.id,
+  );
   for (const table of ["labels", "reactions", "mentions"]) sql.exec(`DELETE FROM ${table} WHERE message_id = ?`, row.id);
   dropRisk(sql, row.id);
   appendEvent(sql, {

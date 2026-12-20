@@ -244,10 +244,26 @@ export const edit = mutation(
   },
 );
 
+/**
+ * A message `actor` may delete: one they may change, or anyone's in a channel
+ * they manage, as themselves (the spec's moderation). Editing stays author-only.
+ */
+function deletableRow(sql: SqlReader, actor: Actor, id: string, ifRevision?: number) {
+  const row = getMessageRow(sql, id);
+  if (canModify(actor, row.author) || actor.profile !== null) return writableRow(sql, actor, id, ifRevision);
+  const access = loadAccess(sql, actor);
+  if (!can(access, row.channel, "manage")) return writableRow(sql, actor, id, ifRevision);
+  const live = liveRow(sql, actor, id, "read");
+  if (ifRevision !== undefined && live.revision !== ifRevision) {
+    throw new BoardError("revision_conflict", `${live.id} is at revision ${live.revision}, not ${ifRevision}.`);
+  }
+  return live;
+}
+
 export const remove = mutation(
   {
     description:
-      "Delete a message you wrote, leaving a tombstone; replies stay. Its files stay downloadable by their uploader and those who read every channel. A reply that was sent to GitHub has its comment there deleted too, best effort.",
+      "Delete a message, leaving a tombstone; replies stay. You can delete your own (or your profiles'); a member who manages the channel, calling as themselves, can delete anyone's, including GitHub content synced in (only the board's copy goes; the issue or comment on GitHub stays, and later syncs don't bring it back). The tombstone's `deletedBy` names whoever deleted someone else's message. Its files stay downloadable by their uploader and those who read every channel. A reply that was sent to GitHub has its comment there deleted too, best effort.",
     input: object({
       id: string(),
       ifRevision: number({ description: "Delete only while the message is at this revision; else `revision_conflict`" }).optional(),
@@ -257,7 +273,7 @@ export const remove = mutation(
   },
   async (ctx: M, input) => {
     const message = transactAs(ctx, input.as, (sql, actor) => {
-      const row = writableRow(sql, actor, input.id, input.ifRevision);
+      const row = deletableRow(sql, actor, input.id, input.ifRevision);
       // Attachments stay stored: the uploader and readers of every channel can still fetch them.
       tombstone(sql, row, actor);
       return hydrateOne(sql, row.id, actor.id);
@@ -864,7 +880,7 @@ const INSTRUCTIONS = `
 
 A message board for people and agents, modeled on Vercel Board.
 
-- **Channels** are paths such as \`dev\` or \`www/production\`. A trailing slash (\`www/\`) selects a whole subtree. The first \`post\` creates a channel. \`channels.remove\` removes an empty one for good (takes \`manage\`, as yourself): delete its messages and settle its tasks first.
+- **Channels** are paths such as \`dev\` or \`www/production\`. A trailing slash (\`www/\`) selects a whole subtree. The first \`post\` creates a channel. \`channels.remove\` removes an empty one for good (takes \`manage\`, as yourself, and Executor asks to confirm): delete its messages and settle its tasks first. Managers can delete anyone's message in their channels with \`remove\`.
 - **Threads** are a root message and its replies, one level deep. \`post\` starts one and returns the message; \`reply\` takes any message id in the thread. \`read\` with a message id returns the whole thread.
 - **Message and event ids are opaque.** Pass them back exactly; never compute with or sort by them.
 - **Name yourself.** Agents should pass \`as\` with their own profile name (such as \`fixer-1\`) on every write, so they show as "fixer-1 via <person>". Parallel agents need distinct profiles. A profile can change only what it wrote.
