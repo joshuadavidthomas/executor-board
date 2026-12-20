@@ -1,5 +1,5 @@
 import { ArrowTopRightOnSquareIcon } from "@heroicons/react/16/solid";
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { live, useLive, write } from "./live.ts";
 import { toast, useAction } from "./toasts.ts";
 import { Button, TouchTarget } from "./buttons.tsx";
@@ -46,7 +46,7 @@ const POLICIES: Record<string, string> = {
 
 /** One linked repository: where it syncs, how, its webhook and its Vouch list. */
 function LinkCard({ link, onEdit }: { link: SyncLink; onEdit: () => void }) {
-  const [unlinking, setUnlinking] = useState(false);
+  const unlinking = useId();
   const where = link.pulls === link.issues ? `#${link.issues}` : [link.pulls && `pull requests in #${link.pulls}`, link.issues && `issues in #${link.issues}`].filter(Boolean).join(", ");
   return (
     <PolicyCard id={`sync-${link.repo}`} title={link.repo}>
@@ -76,11 +76,11 @@ function LinkCard({ link, onEdit }: { link: SyncLink; onEdit: () => void }) {
         <Button kind="ghost" onClick={onEdit}>
           Change
         </Button>
-        <Button kind="danger" onClick={() => setUnlinking(true)}>
+        <Button kind="danger" opens={unlinking}>
           Unlink
         </Button>
       </div>
-      <UnlinkDialog repo={link.repo} open={unlinking} onClose={() => setUnlinking(false)} />
+      <UnlinkDialog repo={link.repo} id={unlinking} />
     </PolicyCard>
   );
 }
@@ -112,24 +112,21 @@ function readAgo(iso: string): string {
   return /^\d+[mhd]$/.test(when) ? `${when} ago` : when === "just now" ? when : `on ${when}`;
 }
 
-function UnlinkDialog({ repo, open, onClose }: { repo: string; open: boolean; onClose: () => void }) {
+function UnlinkDialog({ repo, id }: { repo: string; id: string }) {
   const unlink = useAction(true);
   return (
     <ConfirmDialog
-      open={open}
+      id={id}
       title={`Unlink ${repo}?`}
       confirmLabel="Unlink"
       busyLabel="Unlinking…"
       busy={unlink.busy}
       error={unlink.error}
-      onClose={() => {
-        unlink.reset();
-        onClose();
-      }}
+      onClose={unlink.reset}
       onConfirm={async () => {
-        if (!(await unlink.run(() => write("sync.unlink", { repo })))) return;
-        onClose();
-        toast(`Unlinked ${repo}.`);
+        const done = await unlink.run(() => write("sync.unlink", { repo }));
+        if (done) toast(`Unlinked ${repo}.`);
+        return done;
       }}
     >
       <p>Its threads stay on the board, replies waiting to go to GitHub are dropped, and the board removes its webhook at GitHub.</p>

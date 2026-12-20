@@ -27,11 +27,14 @@ export function Button({
   busy,
   type = "button",
   title,
+  opens,
   className,
   ...aria
 }: {
   children: ReactNode;
   onClick?: () => void;
+  /** The id of a dialog this button opens, as an invoker command. */
+  opens?: string | undefined;
   kind?: ButtonKind;
   disabled?: boolean | undefined;
   /** Pending: disabled, and announced as busy. */
@@ -48,6 +51,7 @@ export function Button({
       type={type}
       title={title}
       onClick={onClick}
+      {...(opens ? { command: "show-modal" as const, commandfor: opens } : {})}
       disabled={disabled || busy}
       aria-busy={busy || undefined}
       {...aria}

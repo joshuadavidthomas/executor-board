@@ -1,12 +1,12 @@
 import { ArrowPathIcon, LockClosedIcon } from "@heroicons/react/16/solid";
 import { useNavigate, useRouter } from "@tanstack/react-router";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { dropChannelReads, forgetChannels, live, useLive, write } from "./live.ts";
 import { attempt, toast, useAction } from "./toasts.ts";
 import { AccessPanel } from "./access.tsx";
 import { Button } from "./buttons.tsx";
 import { Composer } from "./composer.tsx";
-import { ConfirmDialog } from "./dialog.tsx";
+import { ConfirmForm, Modal } from "./dialog.tsx";
 import { FollowButton } from "./follow.tsx";
 import { Column, Empty, ErrorLine, Meta, Notice, PageHeader } from "./layout.tsx";
 import { Menu } from "./menu.tsx";
@@ -84,7 +84,7 @@ function ChannelHeader({
   const follows = useLive(live.follows());
   const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
   const repos = (useLive(live.sync()).data?.links ?? []).filter((l) => l.pulls === channel || l.issues === channel).map((l) => l.repo);
-  const [deleting, setDeleting] = useState(false);
+  const deleting = useId();
   const navigate = useNavigate();
   const scope = channel.endsWith("/") ? " in this subtree" : "";
   return (
@@ -122,11 +122,11 @@ function ChannelHeader({
               items={[
                 { label: "Task policies", onSelect: () => void navigate({ to: "/settings", search: { scope: channel } }) },
                 { label: "GitHub sync", onSelect: () => void navigate({ to: "/settings", search: { scope: channel }, hash: "github-title" }) },
-                { label: "Delete channel", danger: true, onSelect: () => setDeleting(true) },
+                { label: "Delete channel", danger: true, opens: deleting },
               ]}
             />
           )}
-          {manages && <DeleteChannelDialog channel={channel} open={deleting} onClose={() => setDeleting(false)} />}
+          {manages && <DeleteChannelDialog channel={channel} id={deleting} />}
         </>
       }
     />
@@ -140,10 +140,20 @@ const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
  * with it (channels under it, threads, tasks, files) before you confirm, and
  * what protects it, which turns the button off until it's settled.
  */
-function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open: boolean; onClose: () => void }) {
+function DeleteChannelDialog({ channel, id }: { channel: string; id: string }) {
   const remove = useAction(true);
+  const titleId = useId();
+  return (
+    <Modal id={id} label={titleId} busy={remove.busy} onClose={remove.reset}>
+      <DeleteChannelForm channel={channel} titleId={titleId} remove={remove} />
+    </Modal>
+  );
+}
+
+/** Mounted while the dialog is open, so what goes with the channel is read then. */
+function DeleteChannelForm({ channel, titleId, remove }: { channel: string; titleId: string; remove: ReturnType<typeof useAction> }) {
   const router = useRouter();
-  const plan = useLive(live.removal(channel), open);
+  const plan = useLive(live.removal(channel));
   const p = plan.data;
   const blocked = (p?.protected.length ?? 0) > 0;
   const goes = p
@@ -155,25 +165,21 @@ function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open
       ].filter((line): line is string => typeof line === "string")
     : [];
   return (
-    <ConfirmDialog
-      open={open}
+    <ConfirmForm
+      titleId={titleId}
       title={`Delete #${channel}?`}
       confirmLabel={goes.length ? "Delete all of it" : "Delete channel"}
       busyLabel="Deleting…"
       busy={remove.busy}
       disabled={!p || blocked}
       error={remove.error ?? plan.error}
-      onClose={() => {
-        remove.reset();
-        onClose();
-      }}
       onConfirm={async () => {
         const done = await remove.run(() => write("channels.remove", { channel }));
         if (!done) return;
         forgetChannels(done.channels);
-        onClose();
         toast(done.channels.length > 1 ? `Deleted #${done.path} and ${count(done.channels.length - 1, "channel")} under it.` : `Deleted #${done.path}.`);
         void router.navigate({ to: "/" }).then(() => dropChannelReads(done.channels));
+        return done;
       }}
     >
       {!p ? (
@@ -204,6 +210,6 @@ function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open
           <p>Its follows and access settings go with it. This can't be undone.</p>
         </>
       )}
-    </ConfirmDialog>
+    </ConfirmForm>
   );
 }

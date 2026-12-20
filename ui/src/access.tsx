@@ -1,5 +1,5 @@
 import { XMarkIcon } from "@heroicons/react/16/solid";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { live, useLive, write } from "./live.ts";
 import { useAction } from "./toasts.ts";
 import { Button, TouchTarget } from "./buttons.tsx";
@@ -80,25 +80,20 @@ export function AccessPanel({ channel, className }: { channel: string; className
 }
 
 function PrivacyToggle({ channel, isPrivate }: { channel: string; isPrivate: boolean }) {
-  const [confirming, setConfirming] = useState(false);
+  const dialog = useId();
   const toggle = useAction(true);
   return (
     <>
-      <Button onClick={() => setConfirming(true)}>{isPrivate ? "Open to everyone" : "Make private"}</Button>
+      <Button opens={dialog}>{isPrivate ? "Open to everyone" : "Make private"}</Button>
       <ConfirmDialog
-        open={confirming}
+        id={dialog}
         title={isPrivate ? `Open #${channel} to everyone?` : `Make #${channel} private?`}
         confirmLabel={isPrivate ? "Open to everyone" : "Make private"}
         kind="primary"
         busy={toggle.busy}
         error={toggle.error}
-        onClose={() => {
-          toggle.reset();
-          setConfirming(false);
-        }}
-        onConfirm={async () => {
-          if (await toggle.run(() => write("access.setPrivate", { scope: channel, private: !isPrivate }))) setConfirming(false);
-        }}
+        onClose={toggle.reset}
+        onConfirm={() => toggle.run(() => write("access.setPrivate", { scope: channel, private: !isPrivate }))}
       >
         <p>
           {isPrivate
@@ -111,7 +106,7 @@ function PrivacyToggle({ channel, isPrivate }: { channel: string; isPrivate: boo
 }
 
 function GrantRow({ grant: r, channel }: { grant: Grant; channel: string }) {
-  const [confirming, setConfirming] = useState(false);
+  const dialog = useId();
   const revoke = useAction(true);
   const inherited = r.scope !== channel;
   return (
@@ -136,26 +131,22 @@ function GrantRow({ grant: r, channel }: { grant: Grant; channel: string }) {
           aria-label={`Remove ${r.handle}`}
           title="Remove"
           className="relative grid size-7 shrink-0 place-items-center rounded-md hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500 dark:hover:bg-white/10 [&_svg]:fill-zinc-500 hover:[&_svg]:fill-zinc-950 dark:hover:[&_svg]:fill-white"
-          onClick={() => setConfirming(true)}
+          command="show-modal"
+          commandfor={dialog}
         >
           <TouchTarget />
           <XMarkIcon className="size-4" />
         </button>
       )}
       <ConfirmDialog
-        open={confirming}
+        id={dialog}
         title={`Remove ${r.handle} from #${channel}?`}
         confirmLabel="Remove"
         busyLabel="Removing…"
         busy={revoke.busy}
         error={revoke.error}
-        onClose={() => {
-          revoke.reset();
-          setConfirming(false);
-        }}
-        onConfirm={async () => {
-          if (await revoke.run(() => write("access.revoke", { from: r.handle, scope: channel }))) setConfirming(false);
-        }}
+        onClose={revoke.reset}
+        onConfirm={() => revoke.run(() => write("access.revoke", { from: r.handle, scope: channel }))}
       >
         <p>
           They lose what this grant gave them here ({roleOf(r.perms).toLowerCase()}), and so do their agents. An agent working on a task here stops at its

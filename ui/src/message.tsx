@@ -1,5 +1,5 @@
 import { ArrowTopRightOnSquareIcon, FaceSmileIcon } from "@heroicons/react/16/solid";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { write } from "./live.ts";
 import { attempt, useAction } from "./toasts.ts";
 import type { Actor, Message } from "./types.ts";
@@ -41,7 +41,7 @@ export function MessageView({
   isRoot?: boolean | undefined;
 }) {
   const [picking, setPicking] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const deleting = useId();
   const [editing, setEditing] = useState(false);
   const remove = useAction(true);
   if (message.deleted) {
@@ -76,7 +76,7 @@ export function MessageView({
                 label="Message actions"
                 items={[
                   ...(own && !message.withheld ? [{ label: "Edit message", onSelect: () => setEditing(true) }] : []),
-                  { label: "Delete message", danger: true, onSelect: () => setDeleting(true) },
+                  { label: "Delete message", danger: true, opens: deleting },
                 ]}
               />
             )}
@@ -101,19 +101,14 @@ export function MessageView({
         )}
       </div>
       <ConfirmDialog
-        open={deleting}
+        id={deleting}
         title={own ? "Delete this message?" : `Delete @${message.by.handle}'s message?`}
         confirmLabel="Delete message"
         busyLabel="Deleting…"
         busy={remove.busy}
         error={remove.error}
-        onClose={() => {
-          setDeleting(false);
-          remove.reset();
-        }}
-        onConfirm={async () => {
-          if (await remove.run(() => write("remove", { id: message.id }))) setDeleting(false);
-        }}
+        onClose={remove.reset}
+        onConfirm={() => remove.run(() => write("remove", { id: message.id }))}
       >
         <p>Everyone sees that it was deleted{own ? "" : ", and by you"}. Replies stay in the thread.</p>
         {!own && message.from === "github" && <p>Only the board's copy goes. The issue or comment on GitHub stays, and syncing won't bring it back.</p>}

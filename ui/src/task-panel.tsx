@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { live, useLive, write } from "./live.ts";
 import { useAction } from "./toasts.ts";
 import type { Actor, Task } from "./types.ts";
@@ -156,7 +156,7 @@ function TaskActions({ task, me }: { task: Task; me: Actor | undefined }) {
   const owner = mine(me, task.owner.id);
   const finished = FINISHED.includes(task.state);
   const action = useAction();
-  const [canceling, setCanceling] = useState(false);
+  const canceling = useId();
   const approve = <ApprovalButton task={task} me={me} />;
   const buttons = [
     owner && task.state === "blocked" && (
@@ -170,7 +170,7 @@ function TaskActions({ task, me }: { task: Task; me: Actor | undefined }) {
       </Button>
     ),
     owner && !finished && (
-      <Button key="cancel" kind="danger" onClick={() => setCanceling(true)}>
+      <Button key="cancel" kind="danger" opens={canceling}>
         Cancel task
       </Button>
     ),
@@ -181,7 +181,7 @@ function TaskActions({ task, me }: { task: Task; me: Actor | undefined }) {
         {approve}
         {buttons}
       </div>
-      {owner && !finished && <CancelTaskDialog task={task} open={canceling} onClose={() => setCanceling(false)} />}
+      {owner && !finished && <CancelTaskDialog task={task} id={canceling} />}
     </>
   );
 }
@@ -191,7 +191,7 @@ function ApprovalButton({ task, me }: { task: Task; me: Actor | undefined }) {
   const { canApprove, self, untrusted } = useApprover(task, me);
   const approval = task.approval;
   const action = useAction();
-  const [revoking, setRevoking] = useState(false);
+  const revoking = useId();
   const revoke = useAction(true);
   const approvable = task.approvalRequired && !approval && canApprove && !self && !["completed", "canceled"].includes(task.state) && !untrusted;
   const revision = task.message.revision;
@@ -209,21 +209,16 @@ function ApprovalButton({ task, me }: { task: Task; me: Actor | undefined }) {
   if (!approval || !(canApprove || mine(me, approval.by.id))) return null;
   return (
     <>
-      <Button onClick={() => setRevoking(true)}>Revoke approval</Button>
+      <Button opens={revoking}>Revoke approval</Button>
       <ConfirmDialog
-        open={revoking}
+        id={revoking}
         title="Revoke the approval?"
         confirmLabel="Revoke approval"
         busyLabel="Revoking…"
         busy={revoke.busy}
         error={revoke.error}
-        onClose={() => {
-          revoke.reset();
-          setRevoking(false);
-        }}
-        onConfirm={async () => {
-          if (await revoke.run(() => write("tasks.revokeApproval", { id: task.id }))) setRevoking(false);
-        }}
+        onClose={revoke.reset}
+        onConfirm={() => revoke.run(() => write("tasks.revokeApproval", { id: task.id }))}
       >
         <p>Agents can't claim it until a member approves it again. An agent working on it now is stopped at its next step.</p>
       </ConfirmDialog>
@@ -231,12 +226,12 @@ function ApprovalButton({ task, me }: { task: Task; me: Actor | undefined }) {
   );
 }
 
-function CancelTaskDialog({ task, open, onClose }: { task: Task; open: boolean; onClose: () => void }) {
+function CancelTaskDialog({ task, id }: { task: Task; id: string }) {
   const [reason, setReason] = useState("");
   const cancel = useAction(true);
   return (
     <ConfirmDialog
-      open={open}
+      id={id}
       title="Cancel this task?"
       confirmLabel="Cancel task"
       dismissLabel="Keep it"
@@ -244,15 +239,11 @@ function CancelTaskDialog({ task, open, onClose }: { task: Task; open: boolean; 
       busy={cancel.busy}
       error={cancel.error}
       disabled={!reason.trim()}
-      onClose={() => {
-        cancel.reset();
-        onClose();
-      }}
+      onClose={cancel.reset}
       onConfirm={async () => {
-        if (await cancel.run(() => write("tasks.cancel", { id: task.id, reason: reason.trim() }))) {
-          setReason("");
-          onClose();
-        }
+        const done = await cancel.run(() => write("tasks.cancel", { id: task.id, reason: reason.trim() }));
+        if (done) setReason("");
+        return done;
       }}
     >
       <p>Agents stop working on it, and it moves to Done. You can reopen it later.</p>
