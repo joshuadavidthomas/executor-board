@@ -55,15 +55,18 @@ check("thread.synced is by the board, a system actor", synced?.provenance?.actor
 check("its message keeps the GitHub provenance", synced.message.provenance.origin === "github", synced.message.provenance);
 
 console.log("39. tasks");
-const external = await run(T.create, ada, { id: root.id });
-check("a task from a GitHub root isn't execution eligible", external.executionEligible === false && external.blockedBy?.includes("external-origin"), external);
-check("and needs approval", external.approvalRequired === true && external.provenance.origin === "github", external);
-check("its state is unchanged (phase 2 only reports)", external.state === "ready", external.state);
+// octo isn't a collaborator, so its issue is quarantined (phase 3) and can't become a task as it is.
+check("an untrusted GitHub root can't become a task", String(await run(T.create, ada, { id: root.id })).includes("external_root"));
+const trustedIssue = { ...issue, number: 8, html_url: "https://github.com/acme/web/issues/8", author_association: "MEMBER" };
+const [trustedRoot] = deliver("issues", { action: "opened", issue: trustedIssue });
+const external = await run(T.create, ada, { id: trustedRoot.id });
+check("a trusted GitHub root is execution eligible", external.executionEligible === true && external.blockedBy === undefined && external.provenance.trust === "trusted", external);
+check("and still needs approval", external.approvalRequired === true && external.provenance.origin === "github", external);
 const local = await run(T.create, ada, { channel: "general", text: "local work" });
 check("a board task is eligible, with no blockers", local.executionEligible === true && local.blockedBy === undefined && local.approvalRequired === false, local);
 check("its provenance is the root's", local.provenance.actorKind === "principal" && local.provenance.actorId === local.message.by.id, local.provenance);
 const listed = await run(T.list, ada, {});
-check("tasks.list reports the same", listed.find((t: any) => t.id === external.id)?.executionEligible === false);
+check("tasks.list reports the same", listed.find((t: any) => t.id === external.id)?.approvalRequired === true);
 
 console.log("40. files, events and inbox items");
 const b64 = Buffer.from("hello").toString("base64");

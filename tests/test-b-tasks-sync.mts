@@ -16,7 +16,8 @@ await run(Y.link, ada, { repo: "acme/web", channel: "dev", sendReplies: true });
 const repository = { full_name: "acme/web" };
 const octo = { id: 1, login: "OctoCat" };
 const deliver = (event: string, payload: any) => sql.transaction((s: any) => applyDelivery(s, event, { repository, ...payload }));
-const issue = { number: 7, title: "Bug", body: "broken", html_url: "https://github.com/acme/web/issues/7", user: octo, state: "open" };
+// octocat is a collaborator, so under the default `vouch` policy the issue is trusted and can become a task.
+const issue = { number: 7, title: "Bug", body: "broken", html_url: "https://github.com/acme/web/issues/7", user: octo, author_association: "COLLABORATOR", state: "open" };
 const [root] = deliver("issues", { action: "opened", issue });
 const labelsOf = (id: string) => Object.fromEntries((db.prepare("SELECT key, value FROM labels WHERE message_id = ?").all(id) as any[]).map((l) => [l.key, l.value]));
 

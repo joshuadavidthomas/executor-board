@@ -2,6 +2,7 @@ import type { SqlReader } from "apps";
 import { validateChannel } from "./board.js";
 import { BoardError } from "./errors.js";
 import type { Actor } from "./identity.js";
+import { requireTrustedRoot } from "./trust.js";
 
 /**
  * Per-channel access. Every member can read, post, react and label in a
@@ -105,14 +106,20 @@ export function canClaimIn(access: Access, channel: string): boolean {
   return can(access, channel, "read") && can(access, channel, "task.claim");
 }
 
-/** Throw `forbidden` unless the actor may claim, or keep working, tasks in the channel. */
-export function requireClaimRights(sql: SqlReader, actor: Actor, channel: string) {
-  if (!canClaimIn(loadAccess(sql, actor), channel)) {
+/**
+ * Throw unless the actor may claim, or keep working, this task: `forbidden`
+ * without read and task.claim in its channel, and `external_root` when its
+ * root is GitHub content that isn't trusted (trust.ts), which may have changed
+ * since the task was made. A claim from a channel filters by the same rule.
+ */
+export function requireClaimRights(sql: SqlReader, actor: Actor, task: { id: string; channel: string }) {
+  if (!canClaimIn(loadAccess(sql, actor), task.channel)) {
     throw new BoardError(
       "forbidden",
-      `You can't claim or work tasks in #${channel}; that takes read and task.claim. Ask someone who manages it for access.`,
+      `You can't claim or work tasks in #${task.channel}; that takes read and task.claim. Ask someone who manages it for access.`,
     );
   }
+  requireTrustedRoot(sql, task.id, "claim");
 }
 
 /** Throw `forbidden` unless the actor may do this in the channel. */

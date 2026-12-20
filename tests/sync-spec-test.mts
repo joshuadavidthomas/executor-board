@@ -12,10 +12,12 @@ db.exec("INSERT INTO sync_items VALUES ('msg_old', 'github', 'acme/old', 3, 0, 0
 migrate(db, (f) => f === "0007_sync_spec.sql");
 const out: any = {};
 out.migrated = { repos: db.prepare("SELECT repo, pulls_channel, issues_channel, send_replies FROM sync_repos").all(), copies: db.prepare("SELECT * FROM sync_copies").all() };
+// Then the rest, as a live board has them (0008 clears the rows checked above).
+migrate(db, (f) => f >= "0008");
 
 // A transaction here just runs its callback, without BEGIN/COMMIT.
 const sql = sqlOver(db, (sql, w) => w(sql));
-db.exec("INSERT INTO sync_repos VALUES ('github', 'acme/web', 'prs', 'issues', 1, 'x', 0)");
+db.exec("INSERT INTO sync_repos (provider, repo, pulls_channel, issues_channel, send_replies, created_by, created_at) VALUES ('github', 'acme/web', 'prs', 'issues', 1, 'x', 0)");
 db.exec("INSERT INTO actors (id, principal, profile, handle, handle_lower, display_name, created_at, updated_at) VALUES ('executor:ada', 'executor:ada', NULL, 'ada', 'ada', NULL, 0, 0)");
 db.exec("INSERT INTO actors (id, principal, profile, handle, handle_lower, display_name, created_at, updated_at) VALUES ('executor:octocat', 'executor:octocat', NULL, 'octocat', 'octocat', NULL, 0, 0)");
 const repository = { full_name: "Acme/Web" };

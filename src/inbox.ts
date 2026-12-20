@@ -1,9 +1,9 @@
 import { boolean, mutation, number, object, query, router, string, type SqlReader } from "apps";
-import { getMessageRow, hydrate, labelFilterSql, messageRows, validateChannel, type Message } from "./board.js";
+import { getMessageRow, hydrate, labelFilterSql, messageRows, validateChannel, type Message, type Viewer } from "./board.js";
 import { account, As, transactAs, LabelFilters, sleep, UNTRUSTED, type M, type Q } from "./common.js";
 import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "./access.js";
 import { BoardError } from "./errors.js";
-import { describeActor, type Actor } from "./identity.js";
+import { describeActor, isProfileId, type Actor } from "./identity.js";
 import * as S from "./schema.js";
 
 const MAX_WAIT_SECONDS = 240;
@@ -200,14 +200,20 @@ function headMessageSeq(sql: SqlReader): number {
  * Deliver a new message to every inbox it reaches. Runs inside the posting
  * transaction. The author follows the thread and reads its own item up to
  * this message; its own messages never arrive in its own inbox.
+ *
+ * A `quarantine`d message (GitHub content that wasn't trusted when it arrived,
+ * see trust.ts) reaches members' own inboxes but no profile's: it neither
+ * creates nor bumps a profile's item, so it can't end a profile's
+ * `inbox.wait`. A profile's inbox is one whose actor id is
+ * `<principal>+<profile>` (`isProfileId`), since agents act as profiles.
  */
 export function deliverMessage(
   sql: SqlReader,
-  message: { id: string; thread: string; channel: string; author: string; seq: number; mentioned: string[] },
+  message: { id: string; thread: string; channel: string; author: string; seq: number; mentioned: string[]; quarantine?: boolean },
 ) {
   const reasons = new Map<string, Set<string>>();
   const add = (actor: string, reason: string) => {
-    if (actor === message.author) return;
+    if (actor === message.author || (message.quarantine && isProfileId(actor))) return;
     reasons.set(actor, (reasons.get(actor) ?? new Set()).add(reason));
   };
   const f = followers(sql, message.thread, message.channel);
@@ -313,11 +319,12 @@ export function unreadItems(sql: SqlReader, actor: string): number {
   return listItems(sql, actor, [SHOWN_SQL, UNREAD_SQL], [now, now], 1000).length;
 }
 
-function itemsOut(sql: SqlReader, rows: ListedItem[]) {
+/** Items as `viewer`, whose inbox they are, may read them. */
+function itemsOut(sql: SqlReader, rows: ListedItem[], viewer: Viewer) {
   const now = Date.now();
   const ids = [...new Set(rows.flatMap((r) => [r.thread, ...(r.last_message ? [r.last_message] : []), r.item]))];
   const messages = new Map<string, Message>(
-    hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(ids))).map((m) => [m.id, m]),
+    hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", JSON.stringify(ids)), viewer).map((m) => [m.id, m]),
   );
   return rows.map((r) => {
     const state = itemState(r, now);
@@ -393,7 +400,7 @@ export const list = query(
     const rows = listItems(sql, me, where, bindings, limit);
     const last = rows.at(-1);
     return {
-      items: itemsOut(sql, rows),
+      items: itemsOut(sql, rows, me),
       cursor: encodeInboxCursor({ seq: inboxHead(sql, me), snoozeAt: now, snoozeItem: "" }),
       ...(rows.length === limit && last ? { before: `ib_${last.eff_sort}_${last.item}` } : {}),
     };
@@ -435,7 +442,7 @@ export const wait = query(
           cursor.seq = change.seq;
           const rows = listItems(sql, me, ["item = ?"], [change.item], 1);
           if (rows.length) {
-            return { change: change.change, item: itemsOut(sql, rows)[0]!, cursor: encodeInboxCursor(cursor), timedOut: false };
+            return { change: change.change, item: itemsOut(sql, rows, me)[0]!, cursor: encodeInboxCursor(cursor), timedOut: false };
           }
         }
         if (changes.length < 50) break;
@@ -454,7 +461,7 @@ export const wait = query(
         const r = returned[0]!;
         return {
           change: "unsnoozed",
-          item: itemsOut(sql, returned)[0]!,
+          item: itemsOut(sql, returned, me)[0]!,
           cursor: encodeInboxCursor({ seq: cursor.seq, snoozeAt: r.snoozed_until!, snoozeItem: r.item }),
           timedOut: false,
         };
@@ -488,7 +495,7 @@ function findItem(sql: SqlReader, actor: string, id: string): ItemRow {
 }
 
 function itemOut(sql: SqlReader, actor: string, item: string) {
-  const out = itemsOut(sql, listItems(sql, actor, ["item = ?"], [item], 1))[0];
+  const out = itemsOut(sql, listItems(sql, actor, ["item = ?"], [item], 1), actor)[0];
   if (!out) throw new BoardError("not_in_inbox", `${item} names no item in your inbox.`);
   return out;
 }
@@ -761,7 +768,7 @@ export const follows = query(
       "id IN (SELECT value FROM json_each(?))",
       JSON.stringify(rows.filter((r) => r.kind === "thread").map((t) => t.target)),
     ).filter((m) => can(access, m.channel, "read"));
-    const roots = new Map(hydrate(sql, rootRows).map((m) => [m.id, m]));
+    const roots = new Map(hydrate(sql, rootRows, me.id).map((m) => [m.id, m]));
     const threads = rows.filter((r) => r.kind === "thread" && roots.has(r.target));
     return {
       channels: rows

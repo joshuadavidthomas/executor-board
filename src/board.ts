@@ -2,7 +2,8 @@ import type { Infer, SqlReader, SqlRow } from "apps";
 import type * as S from "./schema.js";
 import { BoardError } from "./errors.js";
 import { leaseLapsedSql } from "./task-state.js";
-import type { Actor } from "./identity.js";
+import { isProfileId, type Actor } from "./identity.js";
+import { externalActorSql, isExternalActor, trustOf, type MessageTrust } from "./trust.js";
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -348,9 +349,6 @@ export type Provenance = Infer<typeof S.Provenance>;
 /** The board's own actor, BOARD_ACTOR in common.ts (which imports this file). */
 const SYSTEM_ACTOR_ID = "board";
 
-/** A GitHub user (`github:<id>`, made by sync.ts) or the GitHub principal. */
-export const isExternalActor = (id: string) => id === "github" || id.startsWith("github:");
-
 /**
  * A message's GitHub original, from `sync_copies`. The table has no direction:
  * a row is inbound when the message's author is a GitHub actor, since sync
@@ -362,10 +360,11 @@ export function provenanceOf(
   actor: { id: string; principal?: string | null; profile?: string | null },
   revision: number,
   copy?: InboundCopy | Pick<Provenance, "repository" | "externalId" | "url">,
+  trust?: MessageTrust,
 ): Provenance {
   const external = isExternalActor(actor.id);
   const actorKind = actor.id === SYSTEM_ACTOR_ID ? "system" : external ? "external" : actor.profile ? "profile" : "principal";
-  const origin = external ? { origin: "github", ...githubWhere(copy) } : { origin: "board" };
+  const origin = external ? { origin: "github", ...githubWhere(copy), ...(trust ?? {}) } : { origin: "board" };
   return { actorKind, ...origin, actorId: actor.id, ...(actor.principal ? { principal: actor.principal } : {}), revision };
 }
 
@@ -423,8 +422,18 @@ function groupReactions(rows: { emoji: string; actor: string }[], handle: (id: s
   return [...byEmoji].map(([emoji, by]) => ({ emoji, by: by.map(handle) }));
 }
 
-/** Load labels, reactions, mentions and authors for rows in a few statements. */
-export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
+/**
+ * Who a read is for, as an actor id. A profile (`isProfileId`: written with
+ * `as`, so an agent by the board's convention) reads denounced GitHub content
+ * withheld; a principal, or the board itself, reads everything.
+ */
+export type Viewer = string;
+
+/** Whether `viewer` reads this message's text and blocks withheld. */
+const withheldFor = (viewer: Viewer, trust: MessageTrust | undefined) => trust?.trust === "denounced" && isProfileId(viewer);
+
+/** Load labels, reactions, mentions and authors for rows in a few statements, as `viewer` may read them. */
+export function hydrate(sql: SqlReader, rows: MessageRow[], viewer: Viewer): Message[] {
   if (rows.length === 0) return [];
   const ids = JSON.stringify(rows.map((row) => row.id));
   const select = <R extends SqlRow>(query: string) => sql.exec<R>(query, ids).toArray();
@@ -455,9 +464,10 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
   const inbound = new Map(
     select<InboundCopy & { message_id: string }>(
       `SELECT c.message_id, c.repo, c.kind, c.external_id, c.url FROM sync_copies c JOIN messages m ON m.id = c.message_id
-       WHERE c.provider = 'github' AND (m.author = 'github' OR m.author LIKE 'github:%') AND c.message_id IN (SELECT value FROM json_each(?))`,
+       WHERE c.provider = 'github' AND ${externalActorSql("m.author")} AND c.message_id IN (SELECT value FROM json_each(?))`,
     ).map((c) => [c.message_id, c]),
   );
+  const trust = trustOf(sql, [...inbound.keys()]);
 
   const { actors, authors } = loadActors(
     sql,
@@ -469,7 +479,8 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
   return rows.map((row) => {
     const deleted = row.deleted_at !== null;
     const by = authors.get(row.author) ?? { id: row.author, handle: row.author, principal: row.author };
-    const provenance = provenanceOf(by, row.revision, inbound.get(row.id));
+    const provenance = provenanceOf(by, row.revision, inbound.get(row.id), trust.get(row.id));
+    const withheld = withheldFor(viewer, trust.get(row.id));
     return {
       id: row.id,
       channel: row.channel,
@@ -478,17 +489,18 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
       by,
       // Every message that came in through sync is by a GitHub user.
       ...(row.author.startsWith("github:") ? { from: "github" } : {}),
-      text: deleted ? "" : renderText(row.text, handles),
+      text: deleted || withheld ? "" : renderText(row.text, handles),
       labels: Object.fromEntries(labels.get(row.id) ?? []),
       reactions: groupReactions(reactions.get(row.id) ?? [], (id) => ref(id).handle),
       mentions: (mentionIds.get(row.id) ?? []).map(ref),
-      blocks: deleted ? [] : (JSON.parse(row.blocks) as Message["blocks"]),
+      blocks: deleted || withheld ? [] : (JSON.parse(row.blocks) as Message["blocks"]),
       // A file is attached by the message's author, in the same write.
       files: deleted ? [] : (files.get(row.id) ?? []).map((f) => ({ ...f, provenance })),
       ...(row.no_sync ? { noSync: true } : {}),
       ...(syncErrors.has(row.id) ? { syncError: syncErrors.get(row.id)! } : {}),
       revision: row.revision,
       deleted,
+      ...(withheld ? { withheld: true } : {}),
       cursor: encodeCursor(row.posted_seq),
       createdAt: new Date(row.created_at).toISOString(),
       ...(row.edited_at ? { editedAt: new Date(row.edited_at).toISOString() } : {}),
@@ -497,6 +509,6 @@ export function hydrate(sql: SqlReader, rows: MessageRow[]): Message[] {
   });
 }
 
-export function hydrateOne(sql: SqlReader, id: string): Message {
-  return hydrate(sql, [getMessageRow(sql, id)])[0]!;
+export function hydrateOne(sql: SqlReader, id: string, viewer: Viewer): Message {
+  return hydrate(sql, [getMessageRow(sql, id)], viewer)[0]!;
 }

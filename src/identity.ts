@@ -174,6 +174,20 @@ export function ensureActor(sql: Writer, account: IdentityAccount, as?: string):
   return actor;
 }
 
+/**
+ * Whether an actor id is a profile's, `<principal>+<profile>`, as calling with
+ * `as` makes it; anything else is a principal (`executor:<account>`, a
+ * member's own identity) or the board itself. Executor can't tell a person
+ * from an agent, so the board goes by convention: agents act as profiles. This
+ * one rule decides where untrusted GitHub content is kept from agents: it
+ * reaches no profile's inbox, doesn't end a profile's `wait`, and denounced
+ * content reads withheld for a profile. A member reading as themselves sees
+ * everything; an agent calling without `as` is treated as its member.
+ * GitHub users are listed as profiles of the `github` principal, but their ids
+ * (`github:<id>`) have no `+`, and they never read.
+ */
+export const isProfileId = (id: string) => id.includes("+");
+
 /** A profile changes only what it wrote; a principal also what its profiles wrote. */
 export function canModify(actor: Actor, authorId: string): boolean {
   if (authorId === actor.id) return true;

@@ -16,6 +16,7 @@ import {
   channelSelector,
   getMessageRow,
   hydrate,
+  hydrateOne,
   labelFilterSql,
   messageRows,
   validateChannel,
@@ -37,7 +38,8 @@ import {
 } from "./access.js";
 import { actorsForHandle, canModify, describeActor, normalizeProfile, type Actor } from "./identity.js";
 import { deliverTask } from "./inbox.js";
-import { emitPosted, findIdempotent, insertMessage, startThread } from "./messages.js";
+import { emitPosted, insertMessage, startThread, type WriteInput } from "./messages.js";
+import { requireTrustedRoot, trustedSql, trustOfMessage } from "./trust.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
 import {
@@ -232,7 +234,7 @@ function requireClaim(sql: SqlReader, action: ClaimAction, actor: Actor, task: T
   if (task.holder !== actor.id) {
     throw new BoardError("claim_not_held", `${task.id} is held by ${task.holder}, not ${actor.id}. Use the same \`as\` you claimed with.`);
   }
-  requireClaimRights(sql, actor, task.channel);
+  requireClaimRights(sql, actor, task);
 }
 
 function leaseMs(seconds: number | undefined): number {
@@ -356,13 +358,13 @@ function leaseOut(leaseUntil: number, now: number) {
   };
 }
 
-/** Tasks as `access` may see them: a prerequisite in a channel it can't read shows as `hidden`. */
-export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
+/** Tasks as `viewer` may see them: a prerequisite in a channel it can't read shows as `hidden`. */
+export function tasksOut(sql: SqlReader, tasks: TaskRow[], viewer: Actor, access = loadAccess(sql, viewer)) {
   if (tasks.length === 0) return [];
   const now = Date.now();
   const ids = JSON.stringify(tasks.map((t) => t.id));
   const messages = new Map<string, Message>(
-    hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", ids)).map((m) => [m.id, m]),
+    hydrate(sql, messageRows(sql, "id IN (SELECT value FROM json_each(?))", ids), viewer.id).map((m) => [m.id, m]),
   );
   const needs = new Map<string, { id: string; state: string }[]>();
   for (const n of sql
@@ -398,31 +400,37 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], access: Access) {
       createdAt: new Date(t.created_at).toISOString(),
       updatedAt: new Date(t.updated_at).toISOString(),
       message,
+      ...(message.labels[PROMOTED_FROM] ? { promotedFrom: message.labels[PROMOTED_FROM] } : {}),
       ...eligibility(message.provenance),
     };
   });
 }
 
 /**
- * Whether a task's root may be executed, from its provenance. Informational
- * for now: claims don't check it yet.
+ * Whether a task's root may be executed, from its provenance: board content
+ * and trusted GitHub content may; other GitHub content may not, and claims
+ * refuse it (`requireClaimRights`). `approvalRequired` marks every root from
+ * GitHub, trusted or not; nothing enforces it yet.
  */
 function eligibility(provenance: Provenance) {
-  const blockedBy = provenance.origin === "github" ? ["external-origin"] : [];
+  const untrusted = provenance.origin === "github" && provenance.trust !== "trusted";
   return {
     provenance,
-    executionEligible: blockedBy.length === 0,
-    ...(blockedBy.length ? { blockedBy } : {}),
+    executionEligible: !untrusted,
+    ...(untrusted ? { blockedBy: ["external-untrusted"] } : {}),
     approvalRequired: provenance.origin === "github",
   };
 }
 
-const taskOut = (sql: SqlReader, task: TaskRow, access: Access) => tasksOut(sql, [task], access)[0]!;
+/** The label, and block schema, linking a promoted task's root to the synced thread it came from. */
+const PROMOTED_FROM = "board.promoted_from";
+
+const taskOut = (sql: SqlReader, task: TaskRow, viewer: Actor) => tasksOut(sql, [task], viewer)[0]!;
 
 /** The task rooted at this thread, for `read`, or undefined. */
-export function taskForThread(sql: SqlReader, root: string, access: Access) {
+export function taskForThread(sql: SqlReader, root: string, viewer: Actor, access: Access) {
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, root).toArray()[0];
-  return task ? taskOut(sql, task, access) : undefined;
+  return task ? tasksOut(sql, [task], viewer, access)[0] : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -456,11 +464,59 @@ const TaskNoSync = boolean({ description: "Keep the task's thread off every sync
 const For = string({
   description: "Keep the task for one of your profiles, such as `deployer`; only that profile can claim it",
 }).optional();
+/** What a new task thread takes beyond its place, text and labels. */
+const NewTaskFields = { needs: Needs, for: For, noSync: TaskNoSync, idempotencyKey: string().optional(), as: As };
+
+type Made = { actor: Actor; posted: string | null; task: TaskRow };
+
+/**
+ * Start a new thread in `channel` and make it a task. A retry with the same
+ * idempotency key returns the task the key made, when `same` accepts it; a key
+ * that made something else fails. `link` runs on the new root before it
+ * becomes a task.
+ */
+function startTask(
+  sql: SqlReader,
+  actor: Actor,
+  channel: string,
+  write: WriteInput,
+  spec: { needs?: readonly string[] | undefined; for?: string | undefined },
+  same: (task: TaskRow) => boolean = () => true,
+  link?: (id: string) => void,
+): Made {
+  const written = startThread(sql, actor, channel, write);
+  if (!written.created) {
+    const existing = findTask(sql, written.id);
+    if (existing && same(existing)) return { actor, posted: null, task: existing };
+    throw new BoardError(
+      "idempotency_key_reused",
+      existing
+        ? `The idempotency key "${write.idempotencyKey}" already made the task ${written.id}, from another thread; use a new key.`
+        : `The idempotency key "${write.idempotencyKey}" already posted ${written.id}, which isn't a task; use a new key, or make it a task with \`id\`.`,
+    );
+  }
+  link?.(written.id);
+  return { actor, posted: written.id, task: createTaskRow(sql, actor, written.id, channel, spec.needs ?? [], spec.for) };
+}
+
+/**
+ * Make a task in one transaction as the caller, after recording lapsed
+ * leases; return it as its maker sees it, announcing a new root.
+ */
+function makeTask(ctx: M, as: string | undefined, work: (sql: SqlReader, actor: Actor) => Made) {
+  const made = transactAs(ctx, as, (sql, actor) => {
+    expireLeases(sql, Date.now());
+    return work(sql, actor);
+  });
+  const out = ctx.sql.transaction((sql) => taskOut(sql, made.task, made.actor));
+  if (made.posted) emitPosted(ctx, made.actor, out.message);
+  return out;
+}
 
 export const create = mutation(
   {
     description:
-      "Create a task agents can claim: a new thread in `channel` with `text`, or make the existing thread `id` a task. Takes `task.create` in the channel (whoever created a channel has it there), and `task.assign` for `for`.",
+      "Create a task agents can claim: a new thread in `channel` with `text`, or make the existing thread `id` a task. Takes `task.create` in the channel (whoever created a channel has it there), and `task.assign` for `for`. A thread synced from GitHub becomes a task only if its root is trusted (`provenance.trust`); otherwise this fails with `external_root`: use `tasks.promote`.",
     input: object({
       channel: string({ description: "Channel for a new task thread" }).optional(),
       text: string({ description: "The work, as instructions for whoever claims it (Markdown)" }).optional(),
@@ -470,18 +526,13 @@ export const create = mutation(
       labels: record(
         string({ description: "Route work: a worker can claim only tasks with given labels. Takes the `label` permission." }),
       ).optional(),
-      needs: Needs,
-      for: For,
       files: TaskFiles,
-      noSync: TaskNoSync,
-      idempotencyKey: string().optional(),
-      as: As,
+      ...NewTaskFields,
     }),
     output: S.Task,
   },
-  async (ctx: M, input) => {
-    const result = transactAs(ctx, input.as, (sql, actor) => {
-      expireLeases(sql, Date.now());
+  async (ctx: M, input) =>
+    makeTask(ctx, input.as, (sql, actor) => {
       if (input.id) {
         const extra = (["channel", "text", "labels", "files", "noSync", "idempotencyKey"] as const).filter((k) => input[k] !== undefined);
         if (extra.length) {
@@ -496,31 +547,59 @@ export const create = mutation(
         const rootRow = getMessageRow(sql, root);
         requireAccess(sql, actor, rootRow.channel, "post");
         if (rootRow.deleted_at !== null) throw new BoardError("message_deleted", `${root} was deleted.`);
+        requireTrustedRoot(sql, root, "convert");
         return { actor, posted: null, task: createTaskRow(sql, actor, root, rootRow.channel, input.needs ?? [], input.for) };
       }
       if (!input.channel || !input.text) {
         throw new BoardError("invalid_input", "Give `channel` and `text` for a new task, or `id` for an existing thread.");
       }
-      const channel = validateChannel(input.channel);
       const { text, labels, files, noSync, idempotencyKey } = input;
-      const written = startThread(sql, actor, channel, { text, labels, files, noSync, idempotencyKey });
-      if (!written.created) {
-        // A retry returns the task the key made; a key that made a plain post can't make a task.
-        const existing = findTask(sql, written.id);
-        if (existing) return { actor, posted: null, task: existing };
-        throw new BoardError(
-          "idempotency_key_reused",
-          `The idempotency key "${input.idempotencyKey}" already posted ${written.id}, which isn't a task; use a new key, or make it a task with \`id\`.`,
-        );
-      }
-      const task = createTaskRow(sql, actor, written.id, channel, input.needs ?? [], input.for);
-      return { actor, posted: written.id, task };
-    });
-    const out = ctx.sql.transaction((sql) => taskOut(sql, result.task, loadAccess(sql, result.actor)));
-    if (result.posted) emitPosted(ctx, result.actor, out.message);
-    return out;
-  },
+      return startTask(sql, actor, validateChannel(input.channel), { text, labels, files, noSync, idempotencyKey }, input);
+    }),
 );
+
+export const promote = mutation(
+  {
+    description:
+      "Write a task of your own from a thread synced in from GitHub, such as an issue by an author the repository doesn't trust, which can't become a task as it is (`external_root`). Read the thread, then write the work in `text`, in your words: the new task's root is yours, in `channel` (default: the thread's channel). It links back with a `board.promoted_from` block and the label `board.promoted_from=<thread id>`, and the original stays as it is. Refused for a thread whose root is denounced. Takes `read` where the thread is, `task.create` in the channel, and `task.assign` for `for`. With `idempotencyKey`, a retry returns the same task.",
+    input: object({
+      id: string({ description: "Any message id in a thread synced in from GitHub" }),
+      text: string({ description: "The work, in your words, as instructions for whoever claims it (Markdown)" }),
+      channel: string({ description: "Channel for the task; default the thread's channel" }).optional(),
+      labels: record(string({ description: "Route work, as in `tasks.create`. Takes the `label` permission." })).optional(),
+      ...NewTaskFields,
+    }),
+    output: S.Task,
+  },
+  async (ctx: M, input) =>
+    makeTask(ctx, input.as, (sql, actor) => {
+      const row = getMessageRow(sql, input.id);
+      const source = hydrateOne(sql, row.re ?? row.id, actor.id);
+      requireAccess(sql, actor, source.channel, "read");
+      const { trust, repository, url } = source.provenance;
+      if (trust === undefined) {
+        throw new BoardError("not_synced", `${source.id} was written on the board; make it a task with tasks.create and \`id\`.`);
+      }
+      if (trust === "denounced") {
+        throw new BoardError("denounced", `${source.id} is by an author ${repository ?? "the repository"}'s vouch list denounces; it can't be promoted.`);
+      }
+      const block = { schema: PROMOTED_FROM, version: 1, data: { id: source.id, ...(repository ? { repository } : {}), ...(url ? { url } : {}) } };
+      const { text, labels, noSync, idempotencyKey } = input;
+      return startTask(
+        sql,
+        actor,
+        validateChannel(input.channel ?? source.channel),
+        { text, labels, noSync, idempotencyKey, blocks: [block] },
+        input,
+        (task) => promotedFrom(sql, task.id) === source.id,
+        (id) => sql.exec("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, PROMOTED_FROM, source.id),
+      );
+    }),
+);
+
+/** The synced thread a promoted task's root links back to. */
+const promotedFrom = (sql: SqlReader, id: string) =>
+  sql.exec<{ value: string }>("SELECT value FROM labels WHERE message_id = ? AND key = ?", id, PROMOTED_FROM).toArray()[0]?.value;
 
 export const createMany = mutation(
   {
@@ -622,7 +701,7 @@ export const createMany = mutation(
       }
       return { actor, created: true, tasks };
     });
-    const out = ctx.sql.transaction((sql) => tasksOut(sql, result.tasks, loadAccess(sql, result.actor)));
+    const out = ctx.sql.transaction((sql) => tasksOut(sql, result.tasks, result.actor));
     if (result.created) for (const task of out) emitPosted(ctx, result.actor, task.message);
     return out;
   },
@@ -652,7 +731,8 @@ export const list = query(
     const channel = channelSelector("t.channel", input.channel);
     clauses.push(channel.sql);
     bindings.push(...channel.bindings);
-    const access = loadAccess(sql, describeActor(account(ctx)));
+    const viewer = describeActor(account(ctx));
+    const access = loadAccess(sql, viewer);
     const readable = readableClause("t.channel", hiddenChannels(sql, access));
     clauses.push(readable.sql);
     bindings.push(...readable.bindings);
@@ -690,7 +770,7 @@ export const list = query(
         limit,
       )
       .toArray();
-    return tasksOut(sql, rows, access);
+    return tasksOut(sql, rows, viewer, access);
   },
 );
 
@@ -745,13 +825,13 @@ function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
     holder: actor.id,
     leaseUntil: new Date(leaseUntil).toISOString(),
   });
-  return { task: taskOut(sql, next, loadAccess(sql, actor)), claim, leaseUntil: new Date(leaseUntil).toISOString() };
+  return { task: taskOut(sql, next, actor), claim, leaseUntil: new Date(leaseUntil).toISOString() };
 }
 
 export const claim = mutation(
   {
     description:
-      `Claim a task to work on: one task by \`id\`, or the oldest ready task in \`channel\` (or a subtree like \`work/\`) with every \`label\`. Takes \`read\` and \`task.claim\` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. Returns a \`claim\` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release. ${UNTRUSTED}`,
+      `Claim a task to work on: one task by \`id\`, or the oldest ready task in \`channel\` (or a subtree like \`work/\`) with every \`label\`. Takes \`read\` and \`task.claim\` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. A task whose root came from GitHub and isn't trusted (\`executionEligible: false\`) can't be claimed (\`external_root\`); a channel claim skips it. Returns a \`claim\` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release. ${UNTRUSTED}`,
     input: object({
       id: TaskId.optional(),
       channel: string({ description: "Claim the oldest ready task here instead of a specific `id`" }).optional(),
@@ -775,7 +855,7 @@ export const claim = mutation(
         expireLeases(sql, Date.now());
         const task = getTask(sql, input.id!);
         // Anyone who can claim in a task's channel can claim it by its id, whoever owns it.
-        requireClaimRights(sql, actor, task.channel);
+        requireClaimRights(sql, actor, task);
         if (task.assignee && task.assignee !== actor.id) {
           throw new BoardError("task_assigned", `${task.id} is kept for ${task.assignee}; only that profile can claim it.`);
         }
@@ -804,6 +884,7 @@ export const claim = mutation(
           .exec<TaskRow>(
             `SELECT ${TASK_COLUMNS} FROM tasks t
              WHERE t.state = 'ready' AND t.channel IN (SELECT value FROM json_each(?)) ${labelClauses.join(" ")}
+               AND ${trustedSql("t.id")}
                AND (t.assignee = ? OR (t.assignee IS NULL AND t.owner IN (SELECT value FROM json_each(?))))
              ORDER BY (t.assignee = ?) DESC, t.created_at LIMIT 1`,
             JSON.stringify(places.channels),
@@ -836,7 +917,7 @@ type Step = {
 /** Run `work` for `action`, already allowed, and return the task as the actor sees it. */
 function step(sql: SqlReader, actor: Actor, task: TaskRow, action: TaskAction, work: (step: Step) => TaskRow) {
   const next = work({ sql, actor, task, move: (patch, payload) => transition(sql, task, action, patch, actor, payload) });
-  return taskOut(sql, next, loadAccess(sql, actor));
+  return taskOut(sql, next, actor);
 }
 
 /** Run `work` for `action` on a task you hold, inside one transaction. */
@@ -1045,6 +1126,7 @@ export const taskTools = router(
   {
     create,
     createMany,
+    promote,
     list,
     claim,
     renew,

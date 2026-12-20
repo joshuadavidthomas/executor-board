@@ -20,6 +20,16 @@ import { describeActor, type Actor } from "./identity.js";
 import { emitPosted, insertMessage, recordEdited, tombstone } from "./messages.js";
 import type { requirements } from "./requirements.js";
 import { SyncCopies, SyncStatus } from "./schema.js";
+import {
+  dropVouchList,
+  dueVouchLists,
+  refreshVouchList,
+  touchesVouchList,
+  TRUST_POLICIES,
+  vouchStatus,
+  type Push,
+  type TrustPolicy,
+} from "./trust.js";
 
 // GitHub sync, as Vercel Board's sync spec describes it:
 // - A repository maps to one board channel, or its pull requests and issues
@@ -29,6 +39,10 @@ import { SyncCopies, SyncStatus } from "./schema.js";
 // - Nothing goes back to GitHub unless the link opts in with `sendReplies`,
 //   and then only replies written on the board. A board thread never opens
 //   an issue or a pull request.
+// - What comes in is outside input, trusted or not by the repository's
+//   `trustPolicy` and its Vouch list (trust.ts). Sync stores each author's
+//   login, `author_association` and whether it's a bot, so trust can be
+//   computed when content is read. A `push` that changes the list refreshes it.
 
 const REPO = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
 const MARKER = /<!-- board:(msg_[0-9a-f-]+) -->/;
@@ -40,6 +54,7 @@ type RepoRow = {
   pulls_channel: string | null;
   issues_channel: string | null;
   send_replies: number;
+  trust_policy: TrustPolicy;
   created_by: string;
   created_at: number;
 };
@@ -55,13 +70,18 @@ function repoRow(sql: SqlReader, repo: string): RepoRow | undefined {
   return sql.exec<RepoRow>("SELECT * FROM sync_repos WHERE provider = 'github' AND repo = ?", repo).toArray()[0];
 }
 
+/** Who wrote an inbound item, as GitHub describes them: trust is computed from this. */
+type Authored = { user: GitHubUser; author_association?: string | undefined };
+
 function recordCopy(
   sql: SqlReader,
-  copy: { messageId: string; repo: string; number: number; kind: CopyKind; externalId: number; url?: string | null },
+  copy: { messageId: string; repo: string; number: number; kind: CopyKind; externalId: number; url?: string | null; author?: Authored },
 ) {
+  const user = copy.author?.user;
   sql.exec(
-    `INSERT OR IGNORE INTO sync_copies (message_id, provider, repo, number, kind, external_id, url, created_at)
-     VALUES (?, 'github', ?, CAST(? AS INTEGER), ?, CAST(? AS INTEGER), ?, ?)`,
+    `INSERT OR IGNORE INTO sync_copies (message_id, provider, repo, number, kind, external_id, url, created_at,
+       author_login, author_association, author_bot)
+     VALUES (?, 'github', ?, CAST(? AS INTEGER), ?, CAST(? AS INTEGER), ?, ?, ?, ?, ?)`,
     copy.messageId,
     copy.repo,
     copy.number,
@@ -69,6 +89,9 @@ function recordCopy(
     copy.externalId,
     copy.url ?? null,
     Date.now(),
+    user?.login ?? null,
+    copy.author?.author_association?.toUpperCase() ?? null,
+    user && (user.type === "Bot" || user.login.toLowerCase().endsWith("[bot]")) ? 1 : 0,
   );
 }
 
@@ -148,7 +171,7 @@ function applyLabels(sql: SqlReader, id: string, set: Record<string, string>, re
   }
 }
 
-type GitHubUser = { id: number; login: string };
+type GitHubUser = { id: number; login: string; type?: string };
 type GitHubLabel = { name: string };
 type Item = {
   number: number;
@@ -156,6 +179,7 @@ type Item = {
   body: string | null;
   html_url: string;
   user: GitHubUser;
+  author_association?: string;
   state: string;
   labels?: (GitHubLabel | string)[];
   assignees?: GitHubUser[];
@@ -264,6 +288,7 @@ function threadFor(sql: SqlReader, repo: string, item: Item, isPull: boolean, po
   const channel = isPull ? route.pulls_channel : route.issues_channel;
   if (!channel) return null;
   sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, 'github', ?)", channel, Date.now());
+  const kind = isPull ? "pull" : "issue";
   const written = insertMessage(sql, author, {
     channel,
     re: null,
@@ -271,15 +296,15 @@ function threadFor(sql: SqlReader, repo: string, item: Item, isPull: boolean, po
     text: rootText(item, isPull),
     labels: labels.set,
     resolveMentions: false,
+    recordOrigin: (id) => recordCopy(sql, { messageId: id, repo, number: item.number, kind, externalId: item.number, url: item.html_url, author: item }),
   });
-  recordCopy(sql, { messageId: written.id, repo, number: item.number, kind: isPull ? "pull" : "issue", externalId: item.number, url: item.html_url });
   appendEvent(sql, {
     type: "thread.synced",
     actor: BOARD_ACTOR,
     channel,
     messageId: written.id,
     threadId: written.id,
-    payload: { provider: "github", repo, kind: isPull ? "pull" : "issue", number: item.number, url: item.html_url },
+    payload: { provider: "github", repo, kind, number: item.number, url: item.html_url },
   });
   posted.push({ actor: author, id: written.id });
   return written.id;
@@ -292,7 +317,7 @@ function replyFor(
   number: number,
   root: string,
   kind: CopyKind,
-  comment: { id: number; user: GitHubUser; html_url: string },
+  comment: Authored & { id: number; html_url: string },
   text: string,
   posted: Posted[],
 ) {
@@ -304,12 +329,12 @@ function replyFor(
     replyTo: null,
     text: text.slice(0, 10_000),
     resolveMentions: false,
+    recordOrigin: (id) => recordCopy(sql, { messageId: id, repo, number, kind, externalId: comment.id, url: comment.html_url, author: comment }),
   });
-  recordCopy(sql, { messageId: written.id, repo, number, kind, externalId: comment.id, url: comment.html_url });
   posted.push({ actor, id: written.id });
 }
 
-type Comment = { id: number; body: string | null; html_url: string; user: GitHubUser; path?: string; line?: number | null; state?: string };
+type Comment = Authored & { id: number; body: string | null; html_url: string; path?: string; line?: number | null; state?: string };
 
 export type Delivery = {
   action?: string;
@@ -434,6 +459,13 @@ export function applyDelivery(sql: SqlReader, event: string, payload: Delivery):
 }
 
 type AppHookContext = WebhookContext<typeof requirements, "app">;
+
+/** A push to a linked repository's default branch that changes its Vouch list rereads it. */
+async function onPush(ctx: DeliveryContext, push: Push) {
+  const repo = push.repository?.full_name.toLowerCase();
+  if (!repo || !repoRow(ctx.sql, repo) || !touchesVouchList(push)) return;
+  await refreshVouchList(ctx, githubAccount(ctx), repo);
+}
 const empty = object({});
 
 /**
@@ -453,10 +485,12 @@ export const githubWebhook = {
       - **Content type:** \`application/json\`.
       - **Secret:** the signing secret shown here.
       - **Events:** choose **Let me select individual events**, then **Issues**, **Issue comments**,
-        **Pull requests**, **Pull request reviews** and **Pull request review comments**.
+        **Pull requests**, **Pull request reviews**, **Pull request review comments** and **Pushes**.
+        Pushes let the board reread the repository's Vouch list (\`VOUCHED.td\`) as soon as it changes.
 
       Then map the repository to a channel with the board's \`sync.link\` tool, such as
-      \`sync.link({ repo: "acme/web", channel: "dev" })\`.
+      \`sync.link({ repo: "acme/web", channel: "dev" })\`. The board's GitHub token needs
+      **Contents: Read-only** on the repository to read its Vouch list.
     `,
     signingSecret: "executor",
   },
@@ -466,10 +500,14 @@ export const githubWebhook = {
       return new Response("bad signature", { status: 401 });
     }
     const event = request.headers.get("x-github-event") ?? "";
+    if (event === "push") {
+      await onPush(ctx, JSON.parse(new TextDecoder().decode(body)) as Push);
+      return new Response(null, { status: 204 });
+    }
     if (!HANDLERS.has(event)) return new Response(null, { status: 204 });
     const payload = JSON.parse(new TextDecoder().decode(body)) as Delivery;
     const posted = ctx.sql.transaction((sql) => applyDelivery(sql, event, payload));
-    for (const p of posted) emitPosted(ctx as unknown as M, p.actor, hydrateOne(ctx.sql, p.id));
+    for (const p of posted) emitPosted(ctx as unknown as M, p.actor, hydrateOne(ctx.sql, p.id, BOARD_ACTOR.id));
     return new Response(null, { status: 204 });
   },
 } satisfies Webhook<AppHookContext, typeof empty, typeof empty>;
@@ -508,7 +546,7 @@ export function queueOutbound(sql: SqlReader, messageId: string): boolean {
 function outboundBody(sql: SqlReader, messageId: string): string {
   const row = getMessageRow(sql, messageId);
   const author = sql.exec<{ handle: string }>("SELECT handle FROM actors WHERE id = ?", row.author).toArray()[0]?.handle ?? row.author;
-  const text = hydrateOne(sql, messageId).text.replace(/(^|[^\w@/])@github\/([a-z0-9][a-z0-9-]*)/gi, "$1@$2");
+  const text = hydrateOne(sql, messageId, BOARD_ACTOR.id).text.replace(/(^|[^\w@/])@github\/([a-z0-9][a-z0-9-]*)/gi, "$1@$2");
   return `**@${author}** on Board:\n\n${text}\n<!-- board:${messageId} -->`;
 }
 
@@ -622,12 +660,13 @@ export async function deliverOutbound(ctx: DeliveryContext, messageId: string): 
   }
 }
 
-/** Send what's due. The board runs this every minute. */
+/** Send what's due, and reread Vouch lists not read in the last hour. The board runs this every minute. */
 export const retry = mutation(
   {
-    description: "Send board replies waiting to go to GitHub now. The board also does this every minute.",
+    description:
+      "Send board replies waiting to go to GitHub now, and reread the Vouch list of each repository not checked in the last hour. The board also does this every minute.",
     input: object({}),
-    output: object({ due: array(string()) }),
+    output: object({ due: array(string()), vouchRefreshed: array(string()) }),
   },
   async (ctx: MutationContext<typeof requirements, "app">) => {
     const due = ctx.sql
@@ -638,7 +677,9 @@ export const retry = mutation(
       .toArray()
       .map((r) => r.message_id);
     for (const id of due) await deliverOutbound(ctx as unknown as DeliveryContext, id);
-    return { due };
+    const vouchRefreshed = dueVouchLists(ctx.sql, Date.now());
+    for (const repo of vouchRefreshed) await refreshVouchList(ctx, githubAccount(ctx), repo);
+    return { due, vouchRefreshed };
   },
 );
 
@@ -701,6 +742,8 @@ function status(sql: SqlReader, linked: boolean, access: Access, channel?: strin
         ...(r.pulls_channel ? { pulls: r.pulls_channel } : {}),
         ...(r.issues_channel ? { issues: r.issues_channel } : {}),
         sendReplies: r.send_replies === 1,
+        trustPolicy: r.trust_policy,
+        vouch: vouchStatus(sql, r.repo),
         createdAt: new Date(r.created_at).toISOString(),
       })),
   };
@@ -726,7 +769,7 @@ function dropQueued(sql: SqlReader, repo: string) {
 export const list = query(
   {
     description:
-      "Show which repositories sync with which channels, whether replies go back to GitHub, and whether the board has a GitHub account.",
+      "Show which repositories sync with which channels, whether replies go back to GitHub, each one's trust policy and Vouch list (where it was found, how many authors it vouches for and denounces, when it was read, and the last error), and whether the board has a GitHub account.",
     input: object({ channel: string({ description: "Only repositories that sync with this channel" }).optional() }),
     output: SyncStatus,
   },
@@ -737,13 +780,17 @@ export const list = query(
 export const link = mutation(
   {
     description:
-      "Sync a GitHub repository into the board: each pull request and issue becomes a thread, with comments, reviews and inline review comments as replies, and GitHub's state as labels on the root (`pr`/`issue`, `state`, `review`, `head`, `tag.<label>`, `assignee.<login>`). Give `channel` for both, or `pulls` and `issues` to split them. Nothing goes back to GitHub unless `sendReplies` is true, and then only replies written on the board; a board thread never opens an issue. Needs `sync` in each channel, and to relink a repository, `sync` where it syncs now too. Turning `sendReplies` off drops replies still waiting to go. Channel access doesn't extend to GitHub: anyone who can see the repository sees replies sent there.",
+      "Sync a GitHub repository into the board, or change how it syncs: each pull request and issue becomes a thread, with comments, reviews and inline review comments as replies, and GitHub's state as labels on the root (`pr`/`issue`, `state`, `review`, `head`, `tag.<label>`, `assignee.<login>`). Give `channel` for both, or `pulls` and `issues` to split them. Nothing goes back to GitHub unless `sendReplies` is true, and then only replies written on the board; a board thread never opens an issue. Needs `sync` in each channel, and to relink a repository, `sync` where it syncs now too. Turning `sendReplies` off drops replies still waiting to go. Channel access doesn't extend to GitHub: anyone who can see the repository sees replies sent there.",
     input: object({
       repo: string({ description: "`owner/name`, such as `acme/web`" }),
       channel: string({ description: "Channel for both pull requests and issues" }).optional(),
       pulls: string({ description: "Channel for pull requests, instead of `channel`" }).optional(),
       issues: string({ description: "Channel for issues, instead of `channel`" }).optional(),
       sendReplies: boolean({ description: "Post replies written on the board to GitHub as comments. Default false." }).optional(),
+      trustPolicy: string({
+        description:
+          "Which inbound content agents may act on. `vouch` (default for a new link): authors who are the repository's owners, members or collaborators, bots, and authors vouched in its `VOUCHED.td` (Vouch's format) are trusted; everyone else is quarantined. `open`: everyone is trusted. `quarantine`: no one is. Under every policy, authors the list denounces are denounced. Quarantined content wakes no agent and can't become a task (see `tasks.promote`). Omit to keep the current policy.",
+      }).optional(),
       as: As,
     }),
     output: SyncStatus,
@@ -752,6 +799,9 @@ export const link = mutation(
     const repo = normalizeRepo(input.repo);
     if (input.channel && (input.pulls || input.issues)) {
       throw new BoardError("invalid_input", "Give `channel`, or `pulls` and `issues`, not both.");
+    }
+    if (input.trustPolicy !== undefined && !(TRUST_POLICIES as readonly string[]).includes(input.trustPolicy)) {
+      throw new BoardError("invalid_input", `\`trustPolicy\` is one of ${TRUST_POLICIES.join(", ")}: "${input.trustPolicy}".`);
     }
     const pulls = input.channel ?? input.pulls;
     const issues = input.channel ?? input.issues;
@@ -770,28 +820,39 @@ export const link = mutation(
     }
     // The token must see the repository.
     await githubApi(ctx.fetch, gh, "GET", `/repos/${repo}`);
-    transactAs(ctx, input.as, (sql, me) => {
+    const reread = transactAs(ctx, input.as, (sql, me) => {
       // Grants or the link may have changed while GitHub answered.
       requireSync(sql);
       const now = Date.now();
+      const before = repoRow(sql, repo);
+      const trustPolicy = (input.trustPolicy as TrustPolicy | undefined) ?? before?.trust_policy ?? "vouch";
       if (!input.sendReplies) dropQueued(sql, repo);
       sql.exec(
-        `INSERT INTO sync_repos (provider, repo, pulls_channel, issues_channel, send_replies, created_by, created_at)
-         VALUES ('github', ?, ?, ?, ?, ?, ?)
+        `INSERT INTO sync_repos (provider, repo, pulls_channel, issues_channel, send_replies, trust_policy, created_by, created_at)
+         VALUES ('github', ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (provider, repo) DO UPDATE SET pulls_channel = excluded.pulls_channel,
-           issues_channel = excluded.issues_channel, send_replies = excluded.send_replies`,
+           issues_channel = excluded.issues_channel, send_replies = excluded.send_replies, trust_policy = excluded.trust_policy`,
         repo,
         pulls ? validateChannel(pulls) : null,
         issues ? validateChannel(issues) : null,
         input.sendReplies ? 1 : 0,
+        trustPolicy,
         me.principal,
         now,
       );
       for (const c of channels) {
         sql.exec("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", c, me.id, now);
-        appendEvent(sql, { type: "sync.linked", actor: me, channel: c, payload: { provider: "github", repo, sendReplies: Boolean(input.sendReplies) } });
+        appendEvent(sql, {
+          type: "sync.linked",
+          actor: me,
+          channel: c,
+          payload: { provider: "github", repo, sendReplies: Boolean(input.sendReplies), trustPolicy },
+        });
       }
+      return before?.trust_policy !== trustPolicy;
     });
+    // A new link, or a new policy, reads the repository's Vouch list now.
+    if (reread) await refreshVouchList(ctx, gh, repo);
     return status(ctx.sql, true, loadAccess(ctx.sql, actor));
   },
 );
@@ -812,6 +873,7 @@ export const unlink = mutation(
       }
       sql.exec("DELETE FROM sync_repos WHERE provider = 'github' AND repo = ?", repo);
       dropQueued(sql, repo);
+      dropVouchList(sql, repo);
       for (const c of new Set([row.pulls_channel, row.issues_channel].filter((c): c is string => Boolean(c)))) {
         appendEvent(sql, { type: "sync.unlinked", actor, channel: c, payload: { provider: "github", repo } });
       }

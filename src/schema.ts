@@ -39,6 +39,13 @@ export const Provenance = object({
   repository: string({ description: "For `github`: the repository it came from, `owner/name`" }).optional(),
   externalId: string({ description: "For `github`: its kind and id there, such as `issue:7` or `comment:99`" }).optional(),
   url: string({ description: "For `github`: the original's link" }).optional(),
+  trust: string({
+    description:
+      "For `github`: `trusted` (behaves like board content), `quarantined` (wakes no agent and can't become or be claimed as a task; see `tasks.promote`) or `denounced` (quarantined, and withheld from profiles). Computed when read, from the repository's trust policy and vouch list.",
+  }).optional(),
+  trustReason: string({
+    description: "For `github`: `collaborator`, `bot`, `vouched`, `unknown`, `denounced`, `policy-open` or `policy-quarantine`",
+  }).optional(),
   revision: number({ description: "The content's revision this describes" }),
 });
 
@@ -57,7 +64,7 @@ export const Message = object({
   replyTo: string().optional(),
   by: Author,
   from: string({ description: "`github` for a message that came in through sync; absent when written on the board" }).optional(),
-  text: string({ description: "Markdown; empty only on a message with files, or a deleted one" }),
+  text: string({ description: "Markdown; empty only on a message with files, a deleted one, or a withheld one" }),
   labels: record(string()),
   reactions: array(object({ emoji: string(), by: array(string()) })),
   mentions: array(ActorRef),
@@ -67,6 +74,10 @@ export const Message = object({
   syncError: string({ description: "Why this message couldn't be sent to a synced platform" }).optional(),
   revision: number(),
   deleted: boolean(),
+  withheld: boolean({
+    description:
+      "True when its text and blocks are withheld from you: GitHub content by an author the repository's vouch list denounces, read as a profile. Members reading as themselves see it.",
+  }).optional(),
   cursor: string(),
   createdAt: string(),
   editedAt: string().optional(),
@@ -104,8 +115,15 @@ export const Task = object({
   updatedAt: string(),
   message: Message,
   provenance: Provenance,
-  executionEligible: boolean({ description: "Whether the root's provenance lets the task be executed; independent of `state`" }),
-  blockedBy: array(string({ description: "Why it isn't eligible, such as `external-origin` for a root that came from GitHub" })).optional(),
+  executionEligible: boolean({
+    description: "Whether the root's provenance lets the task be executed; independent of `state`. An ineligible task can't be claimed.",
+  }),
+  blockedBy: array(
+    string({ description: "Why it isn't eligible: `external-untrusted` for a root from GitHub that isn't trusted" }),
+  ).optional(),
+  promotedFrom: string({
+    description: "For a task made with `tasks.promote`: the synced thread it was promoted from (also the label `board.promoted_from`)",
+  }).optional(),
   approvalRequired: boolean({ description: "Whether a member must approve it before it's executed" }),
 });
 
@@ -259,6 +277,19 @@ export const SyncLink = object({
   pulls: string({ description: "Channel pull requests sync with" }).optional(),
   issues: string({ description: "Channel issues sync with" }).optional(),
   sendReplies: boolean({ description: "Whether replies written on the board go back to GitHub" }),
+  trustPolicy: string({
+    description:
+      "Which inbound GitHub content is trusted: `vouch` (collaborators, bots and vouched authors), `open` (everyone) or `quarantine` (no one). Denounced authors never are.",
+  }),
+  /** The repository's Vouch list, as the board last read it. */
+  vouch: object({
+    path: string({ description: "Where the list was found, `VOUCHED.td` or `.github/VOUCHED.td`; absent when there's none" }).optional(),
+    vouched: number({ description: "Authors the list vouches for" }),
+    denounced: number({ description: "Authors the list denounces" }),
+    fetchedAt: string({ description: "When the list was last read successfully" }).optional(),
+    checkedAt: string({ description: "When the board last tried" }).optional(),
+    error: string({ description: "Why the last try failed; the last good list stays in use" }).optional(),
+  }),
   createdAt: string(),
 });
 

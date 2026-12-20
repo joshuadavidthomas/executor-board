@@ -16,6 +16,7 @@ import { deliverMessage } from "./inbox.js";
 import { attachFiles } from "./files.js";
 import { hiddenChannels, isPrivate, loadAccess, requireAccess, visibleActorClause } from "./access.js";
 import { onRootDeleted, onRootEdited } from "./tasks.js";
+import { isExternalActor, trustOfMessage } from "./trust.js";
 
 export type PostInput = {
   channel: string;
@@ -30,6 +31,11 @@ export type PostInput = {
   noSync?: boolean;
   /** False for text from another platform, whose @names aren't board handles. */
   resolveMentions?: boolean;
+  /**
+   * Sync records where an inbound message came from here, given its new id,
+   * before it's delivered: delivery judges its trust from that record.
+   */
+  recordOrigin?: (id: string) => void;
 };
 
 /**
@@ -128,6 +134,7 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
   for (const mentioned of mentions.mentioned) {
     sql.exec("INSERT OR IGNORE INTO mentions (message_id, actor) VALUES (?, ?)", id, mentioned);
   }
+  input.recordOrigin?.(id);
   const thread = input.re ?? id;
   const seq = appendEvent(sql, {
     type: "message.posted",
@@ -142,7 +149,16 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
     },
   });
   sql.exec("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
-  deliverMessage(sql, { id, thread, channel: input.channel, author: actor.id, seq, mentioned: mentions.mentioned });
+  deliverMessage(sql, {
+    id,
+    thread,
+    channel: input.channel,
+    author: actor.id,
+    seq,
+    mentioned: mentions.mentioned,
+    // Decided once, here: untrusted GitHub content never reaches a profile's inbox.
+    quarantine: isExternalActor(actor.id) && trustOfMessage(sql, id)?.trust !== "trusted",
+  });
   return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
 }
 
@@ -152,9 +168,18 @@ export function mentionScope(sql: SqlReader, actor: Actor) {
   return visibleActorClause(access, hiddenChannels(sql, access));
 }
 
+/**
+ * Announce a new message to `message.posted` subscribers. Executor delivers an
+ * event to every subscriber whose filters match, without asking the app, so
+ * not emitting is the only way to keep a message from someone:
+ * - Subscribers aren't checked against grants, so private channels don't emit.
+ * - GitHub content that isn't trusted (trust.ts) doesn't emit, so it wakes no
+ *   agent. Members still read it with `read` and `events`.
+ * Called right after the write, so this is decided at ingest, like inbox delivery.
+ */
 export function emitPosted(ctx: M, actor: Actor, message: Message) {
-  // Subscribers aren't checked against grants, so private channels don't emit.
   if (isPrivate(loadAccess(ctx.sql, "board"), message.channel)) return;
+  if (message.provenance.trust !== undefined && message.provenance.trust !== "trusted") return;
   const thread = message.re ?? message.id;
   ctx.events.emit(
     "message.posted",
