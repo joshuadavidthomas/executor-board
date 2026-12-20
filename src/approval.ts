@@ -146,7 +146,7 @@ const riskHeldMessage = (task: TaskRef, status: string | undefined, revision: nu
     ? `Task ${task.id}'s root hasn't been scored for prompt-injection risk yet (\`board.risk=pending\`) where risk is enforced, so it can't be claimed until it is. An approval doesn't skip scoring.`
     : status === "high"
       ? `Task ${task.id}'s root scored as a likely prompt injection (\`board.risk=high\`) where risk is enforced, so it can't be claimed until a member with task.approve approves revision ${revision} (\`tasks.approve\`).`
-      : `Task ${task.id}'s root couldn't be scored for prompt-injection risk (\`board.risk=${status}\`) where risk is enforced, so it can't be claimed until it's scored or a member with task.approve approves revision ${revision}.`;
+      : `Task ${task.id}'s root couldn't be scored for prompt-injection risk (\`board.risk=${status}\`) where risk is enforced, so it can't be claimed until it's scored (\`risk.rescore\`, by a member who manages the channel) or a member with task.approve approves revision ${revision}.`;
 
 /**
  * Fail unless the task itself may be claimed or worked now: `external_root`

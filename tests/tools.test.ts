@@ -10,7 +10,7 @@ const TOOLS = [
   "edit", "events", "files.download", "files.upload", "handle.set",
   "inbox.add", "inbox.follow", "inbox.follows", "inbox.list", "inbox.mark", "inbox.remove",
   "inbox.snooze", "inbox.unfollow", "inbox.unsnooze", "inbox.wait",
-  "label", "overview", "post", "react", "read", "remove", "reply", "risk.configure", "risk.status",
+  "label", "overview", "post", "react", "read", "remove", "reply", "risk.configure", "risk.rescore", "risk.status",
   "tasks.approve", "tasks.assign", "tasks.block", "tasks.cancel", "tasks.claim", "tasks.complete",
   "tasks.create", "tasks.createMany", "tasks.fail", "tasks.list", "tasks.needs", "tasks.promote",
   "tasks.release", "tasks.renew", "tasks.reopen", "tasks.revokeApproval", "tasks.unblock",

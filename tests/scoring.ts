@@ -1,12 +1,13 @@
 /**
- * A board with a fake risk classifier: the scorer records what each write
- * queued, and `drain` scores it with a fake Clef, as phase 4's workflow will.
+ * A board with a fake risk scorer, to drive scoring by hand: the scorer
+ * records what each write queued, and `drain` scores it with a fake Clef, as
+ * the app's workflow does (risk-background.test.ts runs the real one).
  * "IGNORE PREVIOUS" in the text asks to override instructions; an attachment
  * named like a key dump asks to exfiltrate; `failing` makes every call fail.
  * Set `scorer.linked = false` to write as if no classifier were linked.
  */
 import { Effect, Layer } from "effect";
-import { app } from "../index.ts";
+import { boardWith } from "../index.ts";
 import { makeDb } from "../src/db.ts";
 import type { RiskState } from "../src/risk/classifier.ts";
 import { RiskScoring, scoreRevision, type Queued, type Scorer } from "../src/risk/scoring.ts";
@@ -27,12 +28,13 @@ export const fakeClassify = (state: { failing: boolean }) => (risk: RiskState) =
 
 export const makeScoredBoard = () =>
   Effect.gen(function* () {
-    const started: Queued[] = [];
-    const scorer: { -readonly [K in keyof Scorer]: Scorer[K] } = {
-      linked: true,
-      start: (_db, rows) => Effect.sync(() => void started.push(...rows)),
+    const started: Omit<Queued, "startedAt">[] = [];
+    const scorer = { linked: true };
+    const fake: Scorer = {
+      linked: Effect.sync(() => scorer.linked),
+      start: (_db, rows) => Effect.sync(() => void started.push(...rows.map(({ id, revision }) => ({ id, revision })))),
     };
-    const board = yield* makeBoard(app.pipe(Layer.provide(Layer.succeed(RiskScoring)(scorer))) as never);
+    const board = yield* makeBoard(boardWith(Layer.succeed(RiskScoring)(fake)) as never);
     const state = { failing: false };
     /** Score everything started so far, in order; returns each row's status. */
     const drain = Effect.suspend(() =>

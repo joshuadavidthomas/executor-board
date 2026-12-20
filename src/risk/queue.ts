@@ -13,7 +13,7 @@ import type { Db } from "../db.ts";
 import { isExternalActor } from "../hydrate.ts";
 import { labelFor, policyFor, setRiskLabel, type RiskLabel, type RiskPolicy, type RiskStatus } from "./policy.ts";
 
-/** How long a sweeper (phase 4) leaves a new row to the scoring its write started. */
+/** How long the sweep (jobs.ts) leaves a row to the workflow scoring it: a new row is due this long after it is queued, and the sweep takes a row only this long past due. */
 export const WORKFLOW_GRACE_MS = 120_000;
 
 export type QueueRow = { id: string; channel: string; re: string | null; author: string; revision: number; deleted_at: number | null };

@@ -31,7 +31,7 @@ export async function makeWorld(seeded: boolean) {
     await catchUp();
     const init = { method: "POST", headers: { "content-type": "application/json", [CALL_HEADER]: REQUEST }, body };
     const response = await run(board.fetch(`/api/tools/${name}`, { as: user, init }));
-    // Score whatever the write queued, as phase 4's workflow will.
+    // Score whatever the write queued, as the app's workflow does on Executor.
     await run(drain);
     return response;
   }

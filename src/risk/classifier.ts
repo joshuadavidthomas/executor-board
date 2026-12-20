@@ -1,7 +1,6 @@
 /**
- * What the risk classifier is asked and answers. The call to Clef on Workers
- * AI (legacy classifier.ts) and the linked Cloudflare account are phase 4;
- * scoring.ts is the seam it plugs into.
+ * What the risk classifier is asked and answers. clef.ts asks Clef on Workers
+ * AI, through the Cloudflare account in account.ts.
  */
 
 /** The fixed questions, by id. The content is never mixed into them: it goes in `state`. */

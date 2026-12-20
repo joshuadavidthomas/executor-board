@@ -1,17 +1,21 @@
 /**
- * `risk.status` and `risk.configure` (page-only). Scoring itself, the sweep
- * and `risk.rescore` come with the classifier in phase 4 (risk/scoring.ts).
+ * `risk.status`, `risk.configure` (page-only) and `risk.rescore`. Scoring
+ * itself runs in the background (risk/workflow.ts, and the sweep in jobs.ts).
  */
 import { Effect, Schema } from "effect";
 import { Tool } from "effect/ai";
-import { ReadAsField, readAs } from "../acting.ts";
-import { validateScope } from "../access.ts";
+import { ReadAsField, readAs, transactAs } from "../acting.ts";
+import { requireAccess, validateScope } from "../access.ts";
 import type { Db } from "../db.ts";
 import { BoardFailure, boardError, pure } from "../errors.ts";
 import { appendEvent } from "../log.ts";
+import { getMessageRow, hydrateOne } from "../hydrate.ts";
 import { DEFAULT_THRESHOLD, relabel } from "../risk/policy.ts";
+import { queueRisk } from "../risk/queue.ts";
 import { riskStatus } from "../risk/status.ts";
+import * as S from "../shapes.ts";
 import { described } from "../shapes.ts";
+import { WriteAsFields } from "./task-fields.ts";
 import { configureScope, ScopeField, scopeChannel } from "./scope.ts";
 
 const opt = Schema.optionalKey;
@@ -58,6 +62,14 @@ export const Configure = Tool.make("risk.configure", {
   failure: BoardFailure,
 });
 
+export const Rescore = Tool.make("risk.rescore", {
+  description:
+    "Score a message's current revision for prompt-injection risk again, such as after it `failed`, or after a policy turned `enforce` off and its wake is still held. Takes `manage` in its channel. A private channel's message is scored only where `scorePrivate` is on. Fails `classifier_not_linked` while the board has no classifier.",
+  parameters: Schema.Struct({ id: described(Schema.String, "The message id"), ...WriteAsFields }),
+  success: S.Message,
+  failure: BoardFailure,
+});
+
 export const status = (db: Db, linked: boolean, input: Tool.Parameters<typeof Status>) =>
   readAs(db, input, (actor) => Effect.flatMap(pure(() => validateScope(input.scope ?? "/")), (scope) => riskStatus(db, scope, actor, linked)));
 
@@ -92,3 +104,22 @@ export const configure = (db: Db, linked: boolean, input: Tool.Parameters<typeof
       return yield* riskStatus(db, scope, actor, linked);
     }),
   );
+
+/** Queue the message's current revision again, as new; the caller starts its scoring after the transaction (`scoreQueued`). */
+export const rescore = (db: Db, linked: boolean, input: Tool.Parameters<typeof Rescore>) =>
+  Effect.gen(function* () {
+    if (!linked) {
+      return yield* boardError("classifier_not_linked", "The board has no classifier yet: an admin links a Cloudflare account to the app for everyone (its `classifier` account), on the app's page in Executor.");
+    }
+    return yield* transactAs(db, input, (actor, now) =>
+      Effect.gen(function* () {
+        const row = yield* getMessageRow(db, input.id);
+        yield* requireAccess(db, actor, row.channel, "manage");
+        if (row.deleted_at !== null) return yield* boardError("message_deleted", `${row.id} was deleted.`);
+        if (!(yield* queueRisk(db, row.id, now, { force: true })).queued) {
+          return yield* boardError("not_scorable", `#${row.channel} is private and its risk policy doesn't score private channels (\`scorePrivate\`).`);
+        }
+        return yield* hydrateOne(db, row.id, actor.id);
+      }),
+    );
+  });

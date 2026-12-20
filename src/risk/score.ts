@@ -66,7 +66,10 @@ const recordScore = (db: Db, due: DueRisk, policy: RiskPolicy, { model, scores }
     return labelFor("scored", max, policy.threshold);
   });
 
-/** A failed attempt: retry after 30s, 1m, 2m, 4m, then give up. */
+/** How long after its `attempts`th failure a revision is tried again: 30s, 1m, 2m, 4m. */
+export const retryDelayMs = (attempts: number) => 30_000 * 2 ** (attempts - 1);
+
+/** A failed attempt: retry after `retryDelayMs`, until MAX_RISK_ATTEMPTS, then give up. */
 const recordFailure = (db: Db, due: DueRisk, error: string, now: number) =>
   Effect.gen(function* () {
     const attempts = due.attempts + 1;
@@ -76,7 +79,7 @@ const recordFailure = (db: Db, due: DueRisk, error: string, now: number) =>
       status,
       attempts,
       error.slice(0, 300),
-      now + 30_000 * 2 ** (attempts - 1),
+      now + retryDelayMs(attempts),
       due.message_id,
       due.revision,
     );
@@ -157,7 +160,7 @@ export const recordOutcome = (db: Db, id: string, revision: number, outcome: Out
 export const claimFresh = (db: Db, linked: boolean, now: number, limit = 20) =>
   Effect.gen(function* () {
     const released: Released[] = [];
-    const start: { id: string; revision: number }[] = [];
+    const start: { id: string; revision: number; startedAt: number }[] = [];
     const fresh = yield* db.all<{ message_id: string; revision: number }>(
       "SELECT message_id, revision FROM message_risk WHERE status = 'pending' AND started_at IS NULL ORDER BY created_at LIMIT CAST(? AS INTEGER)",
       limit,
@@ -170,18 +173,18 @@ export const claimFresh = (db: Db, linked: boolean, now: number, limit = 20) =>
       yield* db.run("UPDATE message_risk SET started_at = ? WHERE message_id = ? AND revision = ?", now, r.message_id, r.revision);
       const message = yield* messageRow(db, r.message_id);
       if (message?.revision === r.revision) yield* setRiskLabel(db, r.message_id, "pending");
-      start.push({ id: r.message_id, revision: r.revision });
+      start.push({ id: r.message_id, revision: r.revision, startedAt: now });
     }
     return { start, released };
   });
 
-/** Rows a sweeper (phase 4) should try now: pending, due, with attempts left. */
-export const dueRows = (db: Db, now: number, limit = 10) =>
+/** Rows the sweep (jobs.ts) should try: pending, due by `before`, with attempts left. */
+export const dueRows = (db: Db, before: number, limit = 10) =>
   Effect.map(
     db.all<{ message_id: string; revision: number }>(
       `SELECT message_id, revision FROM message_risk WHERE status = 'pending' AND next_at <= ? AND attempts < ?
        ORDER BY next_at LIMIT CAST(? AS INTEGER)`,
-      now,
+      before,
       MAX_RISK_ATTEMPTS,
       limit,
     ),

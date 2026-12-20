@@ -27,6 +27,8 @@ const CONFLICT = new Set([
   "approval_not_required",
   "not_approved",
   "risk_held",
+  "classifier_not_linked",
+  "not_scorable",
   "not_a_task",
   "not_synced",
   "claim_lost",

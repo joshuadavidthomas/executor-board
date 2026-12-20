@@ -2,13 +2,13 @@
  * The seam between the board and its risk classifier.
  *
  * A write queues revisions in its transaction (queue.ts). After it commits,
- * `scoreQueued` hands them to the `RiskScoring` service. Phase 2 has no
- * classifier, so the default service says none is linked: shadow scopes drop
+ * `scoreQueued` hands them to the `RiskScoring` service. The app's service
+ * (workflow.ts) starts one `ScoreRisk` workflow per revision, which runs
+ * `scoreRevision` with Clef as `classify`; a scheduled sweep (jobs.ts) picks
+ * up what no workflow finished. With no classifier linked, shadow scopes drop
  * the rows and enforced scopes record them `skipped`, as legacy did with no
- * Cloudflare account linked. Phase 4 provides a service that starts a
- * workflow per revision, whose step is `scoreRevision` with Clef as `classify`,
- * and a sweeper over `dueRows`. Tests provide one that records what it was
- * handed and scores it with a fake `classify` when they choose.
+ * Cloudflare account linked. Phase 2's tests provide a service that records
+ * what it was handed and scores it with a fake `classify` when they choose.
  *
  * Nothing here asks the classifier inside a transaction: it reads in one,
  * asks with none open, and records in another.
@@ -18,17 +18,18 @@ import type { Db } from "../db.ts";
 import type { Classification, RiskState } from "./classifier.ts";
 import { claimFresh, dueRow, recordOutcome, riskState, type Outcome } from "./score.ts";
 
-export type Queued = { readonly id: string; readonly revision: number };
+/** A revision a write queued, and when its scoring started (which names its workflow run). */
+export type Queued = { readonly id: string; readonly revision: number; readonly startedAt: number };
 
 export interface Scorer {
   /** Whether a classifier is linked. Without one, a write's queued rows are settled as unlinked right after it. */
-  readonly linked: boolean;
+  readonly linked: Effect.Effect<boolean>;
   /** Start scoring revisions a write queued, after its transaction. */
   readonly start: (db: Db, rows: ReadonlyArray<Queued>) => Effect.Effect<void>;
 }
 
-/** No classifier linked: phase 2's scorer. */
-export const NO_CLASSIFIER: Scorer = { linked: false, start: () => Effect.void };
+/** No classifier at all: what a board gets without the app's service (workflow.ts). */
+export const NO_CLASSIFIER: Scorer = { linked: Effect.succeed(false), start: () => Effect.void };
 
 export const RiskScoring = Context.Reference<Scorer>("board/RiskScoring", { defaultValue: () => NO_CLASSIFIER });
 
@@ -70,11 +71,15 @@ export const scoreRevision = (db: Db, classify: Classify | undefined, id: string
 /**
  * After a write's transaction: hand the revisions it queued to the scorer
  * (`RiskScoring`, read when the tools are built). Never part of the write's
- * transaction; a start that fails leaves the row to the sweeper (phase 4).
+ * transaction, and whether a classifier is linked is asked between the two,
+ * since it's a call to Executor. A start that fails leaves the row to the
+ * sweep (jobs.ts).
  */
 export const scoreQueued = (db: Db, scorer: Scorer) =>
   Effect.gen(function* () {
+    if (!(yield* db.first("SELECT 1 FROM message_risk WHERE status = 'pending' AND started_at IS NULL LIMIT 1"))) return;
+    const linked = yield* scorer.linked;
     const now = yield* Clock.currentTimeMillis;
-    const { start } = yield* db.transaction(claimFresh(db, scorer.linked, now));
+    const { start } = yield* db.transaction(claimFresh(db, linked, now));
     if (start.length) yield* scorer.start(db, start);
   });

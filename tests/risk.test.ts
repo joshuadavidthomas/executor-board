@@ -1,7 +1,9 @@
-// The prompt-injection risk classifier, with a fake scorer standing in for
-// Clef (tests/scoring.ts). From legacy/tests test-i-risk, less what later
-// phases bring: the Clef request itself, the sweep and risk.rescore (phase 4),
-// GitHub content (phase 5) and `message.posted` emits (phase 6).
+// The prompt-injection risk classifier's rules, with a fake scorer that the
+// tests drive by hand (tests/scoring.ts), so the order of a write and its
+// score is fixed. From legacy/tests test-i-risk, less the Clef request, the
+// workflow's retries, risk.rescore and the sweep (risk-background.test.ts and
+// jobs.test.ts, on the real workflow), GitHub content (phase 5) and
+// `message.posted` emits (phase 6).
 import { expect, it } from "@effect/vitest";
 import { Effect, Fiber } from "effect";
 import { makeDb } from "../src/db.ts";
@@ -105,7 +107,7 @@ it.effect("a failed attempt backs off and stays pending; after five it's failed"
     expect(first.last_error).toContain("upstream overloaded");
     expect(first.next_at).toBeGreaterThan(now + 20_000);
     expect(yield* label(flaky.id)).toBe("pending");
-    // The sweep that retries is phase 4's; retry by hand here.
+    // The workflow retries on its own clock (risk-background.test.ts); retry by hand here.
     for (let i = 0; i < 6; i++) yield* scoreRevision(db, fakeClassify(state), flaky.id, 1);
     expect(yield* row(flaky.id)).toMatchObject({ status: "failed", attempts: 5 });
     expect(yield* label(flaky.id)).toBe("failed");
