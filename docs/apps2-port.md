@@ -3,13 +3,13 @@
 Board runs today on Executor's current app format (`apps@0.0.1-beta.155`). This branch ports it to apps 2 (`apps@2.0.0-next.4`, Effect 4.1.6) in phases:
 
 1. data and identity
-2. tools (this one)
-3. page
+2. tools
+3. page (this one)
 4. background work
 5. GitHub sync
 6. events
 
-What hasn't been ported yet stays in `legacy/`. Each phase moves what it ports out of there. Since phase 2, `legacy/` is reference only: it keeps the code and suites that phases 3 to 6 still port (sync, GitHub, trust, the classifier, the risk workflows, `message.posted`, the page), and no longer builds. `master` is the board as it runs today.
+What hasn't been ported yet stays in `legacy/`. Each phase moves what it ports out of there. Since phase 2, `legacy/` is reference only: it keeps the code and suites that phases 4 to 6 still port (sync, GitHub, trust, the classifier, the risk workflows, `message.posted`), and no longer builds. `master` is the board as it runs today.
 
 ## Transactions on Executor Cloud
 
@@ -139,6 +139,39 @@ Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_app
 - The board actor (`board`) has no `actors` row. Legacy inserted one, which listed it in `actors`; events name it by id.
 - `post` and `reply` take `files` again. Phase 1 had dropped the field.
 
+## What phase 3 ports
+
+- **The page** (`ui/`, moved from `legacy/ui/`): the inbox, the sidebar and channels, a channel with its threads and access panel, a thread with its task panel, the tasks board, and a new settings page. It keeps TanStack Router and Query, Heroicons, and the components and styles of the last UI pass.
+- **One route for the page** (`src/http/`): `POST /api/tools/<name>` runs a board tool for the signed-in member, through the same handlers MCP runs (`BoardTools`). The body is the tool's input; the answer is its encoded output, or `{ _tag: "BoardError", code, message }` with a status from `statusOf` (`src/http/status.ts`).
+- **The data layer** (`ui/src/`): `call.ts` posts to the route, typed from the toolkit with `import type` only, so no server code reaches the bundle. `live.ts` names each query the page reads; `changes.ts` follows Executor's change stream; `errors.ts` turns a code into a sentence.
+- **The preview** (`dev/preview/`, `npm run preview`): Vite serves the real page against the real app (`index.ts` under `apps/testing`, with the fake classifier), seeded with demo data. It answers the route and `/_executor/changes` as Executor does. A panel (or `?user=`, `?world=`, `?delay=`, `?panel=off`) picks who you act as, a seeded or empty board, and a latency, so two tabs can be two members. `npm run shots` screenshots 38 screens at 7 widths, light and dark, and audits each for overflow, small touch targets and unnamed controls. Screenshots are gitignored. `ui/` imports nothing from `dev/`.
+- **Tests:** `page-route` (4 cases): the route answers as MCP does; page-only tools work from the page and are refused (`page_only`, 403) over MCP, over the route with `kind: "tool"`, and with no call header; refusals carry code, message and status; `handle.set` from the page.
+- **Checks:** `tsc --noEmit` is clean; `npm test` is 80 cases in 16 files; `npm run build` writes `ui/dist/`.
+
+### Decisions
+
+- **The page calls the tools through one route, not `/mcp` and not an endpoint per tool.**
+  - *No duplicated logic.* The route dispatches by name to the 54 handlers agents use, so a rule lives in one place. An `HttpApi` endpoint per tool would restate each tool's schema and wiring.
+  - *Page-only rules hold.* They key off the call kind Executor writes (`x-executor-call`, `kind: "request"`), and Executor sends routes the same header as MCP. Only a signed-in browser reaches a route; anything else gets 401 from Executor. The tests check the route with each kind.
+  - *Typed errors.* A refusal comes back as its `code` and `message` with an HTTP status, which the page turns into a sentence. Over MCP it would be a tool result to unwrap.
+  - *No Origin problem.* Effect's MCP server refuses an `Origin` it doesn't know, and the app's address isn't known before its first deploy.
+  - *Live updates don't decide it.* Executor's change stream fires after any call that writes the app's tables, whether a route, a page's MCP call or an agent's (`apps` runtime, `authorWrite`), so either transport refreshes.
+  - The page doesn't use `client(Api)` from `apps/page`: it keeps TanStack Query and refreshes from the same change stream itself.
+- **Statuses** (`statusOf`): 401 for `not_signed_in`; 403 for refusals of who you are (`forbidden`, `page_only`, `not_author`, `self_approval`, `file_not_yours`, `denounced`, `task_not_owned`, `not_as_profile`); 404 for `*_not_found`, `not_in_inbox` and `unknown_tool`; 409 for the board's state (a stale revision, a taken handle, a channel that isn't empty, an approval or claim in the way, and every `task_*` refusal); 500 for `internal`; 422 for the rest, including input that doesn't fit the tool (`invalid_input`, with the schema's message). A handler's defect is logged and answers `internal`.
+- **Errors on the page.** Every failure shows a sentence: the page's own for a known code (`ui/src/errors.ts`), else the board's message, else one for the status, else a fallback. Nothing shows blank.
+- **Live updates.** The page opens `/_executor/changes`. A `change` marks every query stale; one that arrives mid-fetch waits and refreshes once more, so a burst costs one refresh and a read that started before the write can't leave the page behind. A reconnect refreshes too, and `deployed` reloads the page. This mirrors `apps/page`'s `Changes`.
+- **The page is built with our own Vite** (`ui/vite.config.ts`, Tailwind's Vite plugin) into `ui/dist/`. It imports React, TanStack and Heroicons, which aren't on Executor Cloud's page surface, so Executor wouldn't build it. A Vite page deploys from a shell: the `executor` CLI builds it and uploads `ui/dist/`.
+- **The page doesn't send `as`.** It acts as the member. A read with `as` from the page is still accepted, as before; page-only tools refuse `as` (phase 2).
+
+### Behavior changes
+
+- **Settings** (`/settings`): your handle (`handle.set`), and the approval and risk policies for a scope: the whole board, a channel or a subtree. Where you don't manage the scope, they show read-only. A channel's menu links to its policies.
+- **Editing your own message** from its menu, with the revision it was read at (`ifRevision`).
+- **A channel's thread list says "Needs approval"** on an open task waiting for one, beside its state. It said only "ready".
+- **Opening a thread marks it read only when the inbox has an unread item for it.** It sent `inbox.mark` regardless, which answered 422 when there was nothing to mark.
+- The task panel's self-approval notice names the scope's `requireOtherApprover` instead of a fixed rule.
+- Sync status, repository links and GitHub trust screens are gone until phase 5.
+
 ## Deferred legacy checks
 
 The legacy suites below stay in `legacy/tests/` for these sections; the rest of each is ported. `test-c`, `test-e`, `test-f`, `access-test` and `gaps-test` are fully ported and deleted.
@@ -170,6 +203,9 @@ The legacy suites below stay in `legacy/tests/` for these sections; the rest of 
 - **Enforced risk without a classifier holds tasks.** Until phase 4 links Clef, a scope with `enforce` on records every task `skipped`, and none can be claimed (`risk_held`). Legacy did the same with no account linked. Leave `enforce` off until then.
 - **Orphaned parts.** A part written but never recorded, or not removed after its rows went, stays in the file system until a sweep lists `/files/` (phase 4).
 - **Roles for other members go stale** until those members call again. This only matters for access checks made on their behalf, such as inbox delivery.
-- **The page's own calls.** Effect's MCP server refuses an `Origin` it doesn't know, and the app's address isn't known before its first deploy, so `allowedOrigins` (or an `HttpApi`) is phase 3. Phase 3 also decides whether the page may read with `as`.
+- **The page on Cloud is untested.** Check at the first deploy:
+  - that the CLI builds and serves `ui/dist/`, and the route answers under the app's address with the call header and `kind: "request"`;
+  - that the change stream refreshes the page after an agent's MCP write as well as a route's (the runtime says it does);
+  - that a refused call reaches the page with its status and body, not a page from Executor.
 - **`message.posted`.** Phase 6 emits it with `McpServer.event`, inside the write's transaction: `apps/testing` drops an event emitted in a transaction that rolls back.
 - **Tool names with dots** (`channels.create`) list and call fine under `apps/testing`. Confirm on Cloud at the first deploy.
