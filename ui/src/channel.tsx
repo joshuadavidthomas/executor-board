@@ -133,18 +133,36 @@ function ChannelHeader({
   );
 }
 
-/** Deleting a channel: the board refuses unless it's empty, and the dialog says why in words. */
+const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * Deleting a channel, like Django admin's delete: the dialog lists what goes
+ * with it (channels under it, threads, tasks, files) before you confirm, and
+ * what protects it, which turns the button off until it's settled.
+ */
 function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open: boolean; onClose: () => void }) {
   const remove = useAction(true);
   const router = useRouter();
+  const plan = useLive(live.removal(channel), open);
+  const p = plan.data;
+  const blocked = (p?.protected.length ?? 0) > 0;
+  const goes = p
+    ? [
+        p.children.length > 0 && `${count(p.children.length, "channel")} under it: ${p.children.map((c) => `#${c}`).join(", ")}`,
+        p.threads > 0 && `${count(p.threads, "thread")} with ${count(p.messages, "message")}`,
+        p.tasks > 0 && (p.openTasks > 0 ? `${count(p.tasks, "task")}, ${p.openTasks} still open (agents working them lose their claim)` : count(p.tasks, "finished task")),
+        p.files > 0 && count(p.files, "file"),
+      ].filter((line): line is string => typeof line === "string")
+    : [];
   return (
     <ConfirmDialog
       open={open}
       title={`Delete #${channel}?`}
-      confirmLabel="Delete channel"
+      confirmLabel={goes.length ? "Delete all of it" : "Delete channel"}
       busyLabel="Deleting…"
       busy={remove.busy}
-      error={remove.error}
+      disabled={!p || blocked}
+      error={remove.error ?? plan.error}
       onClose={() => {
         remove.reset();
         onClose();
@@ -153,14 +171,38 @@ function DeleteChannelDialog({ channel, open, onClose }: { channel: string; open
         const done = await remove.run(() => write("channels.remove", { channel }));
         if (!done) return;
         onClose();
-        toast(`Deleted #${done.path}.`);
+        toast(done.channels.length > 1 ? `Deleted #${done.path} and ${count(done.channels.length - 1, "channel")} under it.` : `Deleted #${done.path}.`);
         void router.navigate({ to: "/" });
       }}
     >
-      <p>
-        Only an empty channel can go: no messages left, no channels under it, no GitHub repository syncing into it, and no open tasks.
-      </p>
-      <p>Its finished tasks, follows and access settings go with it. This can't be undone.</p>
+      {!p ? (
+        <p>{plan.pending ? "Checking what goes with it…" : null}</p>
+      ) : blocked ? (
+        <>
+          <p>#{channel} can't be deleted yet:</p>
+          <ul className="space-y-2">
+            {p.protected.map((x) => (
+              <li key={x.code}>{x.message}</li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <>
+          {goes.length ? (
+            <>
+              <p>This deletes #{channel} and everything in it:</p>
+              <ul className="space-y-1 font-medium text-zinc-950 dark:text-white">
+                {goes.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p>#{channel} is empty.</p>
+          )}
+          <p>Its follows and access settings go with it. This can't be undone.</p>
+        </>
+      )}
     </ConfirmDialog>
   );
 }

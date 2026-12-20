@@ -82,49 +82,56 @@ const setup = Effect.gen(function* () {
 
 const remove = (calls: (name: string, args?: Record<string, unknown>) => Effect.Effect<any>, channel: string) => calls("channels.remove", { channel });
 
-/** Empty #smoke the way a member would: delete every message, settle what waits on it. */
-const emptySmoke = (s: Effect.Success<typeof setup>) =>
-  Effect.gen(function* () {
-    const live = yield* s.db.all<{ id: string; author: string }>(
-      "SELECT id, author FROM messages WHERE channel = 'smoke' AND deleted_at IS NULL ORDER BY re IS NULL, created_at DESC",
-    );
-    for (const m of live) yield* (m.author === "user:bob" ? s.bob : s.ada)("remove", { id: m.id });
-    yield* s.ada("tasks.needs", { id: s.t6.id, needs: [] });
-  });
+/** Settle what protects #smoke: t6 in #smoke-test waits on t2 here. Its messages and open tasks stay, and go with it. */
+const settleSmoke = (s: Effect.Success<typeof setup>) => s.ada("tasks.needs", { id: s.t6.id, needs: [] });
 
-it.effect("who may remove a channel, and what it refuses", () =>
+it.effect("who may remove a channel, what goes with it, and what protects it", () =>
   Effect.gen(function* () {
     const s = yield* setup;
-    const { ada, bob, page, count, db, up, t2, t6 } = s;
+    const { ada, bob, carol, page, count, t2, t6 } = s;
     expect(codeOf(yield* ada("channels.remove", { channel: "smoke", asUser: true }))).toBe("page_only");
     expect(codeOf(yield* remove(page.bob, "smoke"))).toBe("forbidden");
     expect(codeOf(yield* remove(page.bob, "nope"))).toBe("forbidden");
     expect(codeOf(yield* remove(page.ada, "nope"))).toBe("channel_not_found");
     expect(codeOf(yield* remove(page.ada, "Bad Path"))).toBe("invalid_channel");
+    expect(codeOf(yield* bob("channels.removal", { channel: "smoke" }))).toBe("forbidden");
+    expect(codeOf(yield* ada("channels.removal", { channel: "nope" }))).toBe("channel_not_found");
 
-    const kids = yield* remove(page.ada, "kids");
-    expect([kids.code, kids.message]).toEqual(["channel_has_children", expect.stringContaining("#kids/a")]);
-    const full = yield* remove(page.ada, "smoke");
+    // What goes: live messages and open tasks too, with a count of each.
     const live = yield* count("SELECT COUNT(*) AS n FROM messages WHERE channel = 'smoke' AND deleted_at IS NULL");
-    const threads = yield* count("SELECT COUNT(DISTINCT COALESCE(re, id)) AS n FROM messages WHERE channel = 'smoke' AND deleted_at IS NULL");
-    expect(full.code).toBe("channel_not_empty");
-    expect(full.message).toContain(`${live} live messages in ${threads} threads`);
-    expect(full.message).toContain("Delete them first");
+    const roots = yield* count("SELECT COUNT(*) AS n FROM messages WHERE channel = 'smoke' AND deleted_at IS NULL AND re IS NULL");
+    const tasks = yield* count("SELECT COUNT(*) AS n FROM tasks WHERE channel = 'smoke'");
+    const open = yield* count("SELECT COUNT(*) AS n FROM tasks WHERE channel = 'smoke' AND state NOT IN ('completed', 'failed', 'canceled')");
+    expect(live).toBeGreaterThan(0);
+    expect(open).toBeGreaterThan(0);
+    const plan = yield* ada("channels.removal", { channel: "smoke" });
+    expect(plan).toMatchObject({ path: "smoke", children: [], threads: roots, messages: live, tasks, openTasks: open, files: 1 });
 
-    const messages = yield* db.all<{ id: string; author: string }>(
-      "SELECT id, author FROM messages WHERE channel = 'smoke' AND deleted_at IS NULL ORDER BY re IS NULL, created_at DESC",
-    );
-    for (const m of messages) yield* (m.author === "user:bob" ? bob : ada)("remove", { id: m.id });
-    expect(yield* count("SELECT COUNT(*) AS n FROM messages WHERE channel = 'smoke' AND deleted_at IS NULL")).toBe(0);
-    expect(yield* count("SELECT COUNT(*) AS n FROM file_parts WHERE file_id = ?", up.id)).toBe(1);
-    expect(yield* count("SELECT COUNT(*) AS n FROM tasks WHERE channel = 'smoke' AND state NOT IN ('completed', 'failed', 'canceled')")).toBe(0);
-
-    const dependents = yield* remove(page.ada, "smoke");
-    expect([dependents.code, dependents.message]).toEqual(["task_dependents", expect.stringMatching(new RegExp(`${t6.id}.*tasks\\.needs`))]);
+    // What protects it: t6 in #smoke-test waits on unfinished t2 here.
+    expect(plan.protected).toEqual([{ code: "task_dependents", message: expect.stringMatching(new RegExp(`${t6.id}.*tasks\\.needs`)) }]);
+    const refused = yield* remove(page.ada, "smoke");
+    expect([refused.code, refused.message]).toEqual(["task_dependents", plan.protected[0].message]);
     yield* ada("tasks.needs", { id: t6.id, needs: [] });
-    yield* db.run("UPDATE tasks SET state = 'blocked' WHERE id = ?", t2.id);
-    const open = yield* remove(page.ada, "smoke");
-    expect([open.code, open.message]).toEqual(["open_tasks", expect.stringMatching(new RegExp(`${t2.id}.*tasks\\.cancel`))]);
+    expect((yield* ada("channels.removal", { channel: "smoke" })).protected).toEqual([]);
+    expect(yield* count("SELECT COUNT(*) AS n FROM tasks WHERE id = ? AND state NOT IN ('completed', 'failed', 'canceled')", t2.id)).toBe(1);
+
+    // Channels under it go too, when you manage each of them; one you don't protects it.
+    yield* ada("channels.create", { path: "kids/b" });
+    yield* ada("post", { channel: "kids/a", text: "in a child" });
+    yield* page.ada("access.grant", { to: "carol", scope: "kids", can: ["manage"] });
+    yield* page.ada("access.setPrivate", { scope: "kids/b", private: true });
+    const carols = yield* carol("channels.removal", { channel: "kids" });
+    expect(carols.children).toEqual(["kids/a", "kids/b"]);
+    expect(carols.protected).toEqual([{ code: "channel_has_children", message: expect.stringContaining("#kids/a and 1 private channel") }]);
+    expect(carols.protected[0].message).not.toContain("kids/b");
+    expect(codeOf(yield* remove(page.carol, "kids"))).toBe("channel_has_children");
+    const kids = yield* ada("channels.removal", { channel: "kids" });
+    expect(kids).toMatchObject({ children: ["kids/a", "kids/b"], threads: 1, messages: 1, protected: [] });
+    const gone = yield* remove(page.ada, "kids");
+    expect(gone).toMatchObject({ path: "kids", channels: ["kids", "kids/a", "kids/b"], removed: { threads: 1, messages: 1 } });
+    expect(yield* count("SELECT COUNT(*) AS n FROM channels WHERE path = 'kids' OR path LIKE 'kids/%'")).toBe(0);
+    const removedEvents = (yield* ada("events", { after: "cur_0", types: ["channel.removed"] })).events.map((e: any) => e.channel);
+    expect(removedEvents).toEqual(["kids/b", "kids/a", "kids"]);
   }).pipe(Effect.scoped),
 );
 
@@ -132,7 +139,7 @@ it.effect("removing it takes every row tied to it, and nothing of its neighbours
   Effect.gen(function* () {
     const s = yield* setup;
     const { ada, bob, carol, page, count, db, up, t3, t5 } = s;
-    yield* emptySmoke(s);
+    yield* settleSmoke(s);
     const sibling = (q: string) => count(q.replace("CH", "'smoke-test'"));
     const siblingQueries = [
       "SELECT COUNT(*) AS n FROM messages WHERE channel = CH",
@@ -200,7 +207,7 @@ it.effect("a member who manages one channel removes it; the path starts clean wh
   Effect.gen(function* () {
     const s = yield* setup;
     const { ada, bob, carol, page, count, plan } = s;
-    yield* emptySmoke(s);
+    yield* settleSmoke(s);
     yield* remove(page.ada, "smoke");
 
     yield* ada("channels.create", { path: "solo" });

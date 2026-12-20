@@ -6,7 +6,7 @@ import { makeBoard } from "./harness.ts";
 const TOOLS = [
   "access.check", "access.grant", "access.list", "access.revoke", "access.setPrivate",
   "actors", "approvals.configure", "approvals.status",
-  "channels.create", "channels.list", "channels.remove",
+  "channels.create", "channels.list", "channels.removal", "channels.remove",
   "edit", "events", "files.download", "files.upload", "handle.set",
   "inbox.add", "inbox.follow", "inbox.follows", "inbox.list", "inbox.mark", "inbox.remove",
   "inbox.snooze", "inbox.unfollow", "inbox.unsnooze", "inbox.wait",
@@ -19,7 +19,7 @@ const TOOLS = [
 ];
 
 const READ_ONLY = [
-  "access.check", "access.list", "actors", "approvals.status", "channels.list", "events", "files.download",
+  "access.check", "access.list", "actors", "approvals.status", "channels.list", "channels.removal", "events", "files.download",
   "inbox.follows", "inbox.list", "inbox.wait", "overview", "read", "risk.status", "sync.list", "sync.where", "tasks.list", "wait", "whoami",
 ];
 

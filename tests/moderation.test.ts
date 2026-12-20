@@ -1,7 +1,7 @@
 // Managers delete others' messages. From master's test-l-moderation;
 // GitHub content (section 83) is in sync-inbound.test.ts. channels.remove is
 // page-only now, and Executor approval annotations are no longer the board's
-// to declare, so 84 checks only that a manager can empty a channel and then remove it.
+// to declare, so 84 checks only that a manager removes a channel with others' messages in it.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { makeDb } from "../src/db.ts";
@@ -56,18 +56,17 @@ it.effect("editing stays the author's; deleting a task's root cancels the task",
   }).pipe(Effect.scoped),
 );
 
-it.effect("a manager empties a channel of others' messages, then removes it", () =>
+it.effect("a manager removes a channel with others' messages in it, having seen what goes", () =>
   Effect.gen(function* () {
     const { ada, bob, carol, page } = yield* setup;
     yield* ada("channels.create", { path: "trash" });
     yield* page.ada("access.grant", { to: "carol", scope: "trash", can: ["manage"] });
     const t1 = yield* bob("post", { channel: "trash", text: "one" });
-    const t2 = yield* ada("reply", { id: t1.message.id, text: "two" });
-    const blocked = yield* page.carol("channels.remove", { channel: "trash" });
-    expect(blocked.code).toBe("channel_not_empty");
-    expect(blocked.message).toContain("anyone's");
-    yield* carol("remove", { id: t2.message.id });
-    yield* carol("remove", { id: t1.message.id });
-    expect((yield* page.carol("channels.remove", { channel: "trash" })).path).toBe("trash");
+    yield* ada("reply", { id: t1.message.id, text: "two" });
+    expect(codeOf(yield* bob("channels.removal", { channel: "trash" }))).toBe("forbidden");
+    const plan = yield* carol("channels.removal", { channel: "trash" });
+    expect(plan).toMatchObject({ path: "trash", children: [], threads: 1, messages: 2, tasks: 0, protected: [] });
+    const done = yield* page.carol("channels.remove", { channel: "trash" });
+    expect(done).toMatchObject({ path: "trash", channels: ["trash"], removed: { threads: 1, messages: 2 } });
   }).pipe(Effect.scoped),
 );

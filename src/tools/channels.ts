@@ -1,16 +1,16 @@
-/** `channels.list`, `channels.create` and `channels.remove` (page-only). */
+/** `channels.list`, `channels.create`, `channels.removal` and `channels.remove` (page-only). */
 import { Effect, FileSystem, Schema } from "effect";
 import { Tool } from "effect/ai";
 import { As, AsUser, readAs, transactAs, transactAsPage } from "../acting.ts";
 import { can, isPrivate, loadAccess, requireAccess, type Access } from "../access.ts";
 import type { Db } from "../db.ts";
-import { purgeChannel, requireRemovable } from "../channel-remove.ts";
+import { planRemoval, purgeChannel, requireUnprotected } from "../channel-remove.ts";
 import { BoardFailure, boardError, pure } from "../errors.ts";
 import { removeParts } from "../files-io.ts";
 import { appendEvent, encodeCursor } from "../log.ts";
 import { channelSelector } from "../selectors.ts";
 import * as S from "../shapes.ts";
-import { ChannelRemoved } from "../shapes/files.ts";
+import { ChannelRemoval, ChannelRemoved } from "../shapes/files.ts";
 import { validateChannel } from "../validate.ts";
 import { makePrivate } from "./access.ts";
 
@@ -77,29 +77,64 @@ export const createChannel = (db: Db, input: Tool.Parameters<typeof CreateChanne
     }),
   );
 
+const ChannelInput = Schema.Struct({ channel: Schema.String.annotate({ description: "The channel's path, such as `dev` or `www/old`" }) });
+
+export const PlanRemoval = Tool.make("channels.removal", {
+  description:
+    "What removing a channel would take with it (every channel under it, its live threads and messages, its tasks open or finished, its files) and what protects it until settled (`protected`: a GitHub repository syncing into it, an open task elsewhere waiting on an unfinished one in it, a channel under it you don't manage). Takes `manage` there. Removing is `channels.remove`, on the board's page.",
+  parameters: ChannelInput,
+  success: ChannelRemoval,
+  failure: BoardFailure,
+}).annotate(Tool.Readonly, true);
+
+/** The channel's path, if it exists and the actor manages it; only managers learn whether it exists. */
+const managedChannel = (db: Db, access: Access, raw: string) =>
+  Effect.gen(function* () {
+    const path = yield* pure(() => validateChannel(raw));
+    if (!can(access, path, "manage")) {
+      return yield* boardError("forbidden", `You can't manage #${path}. Ask someone who manages it for access.`);
+    }
+    if (!(yield* db.first("SELECT 1 FROM channels WHERE path = ?", path))) {
+      return yield* boardError("channel_not_found", `No channel #${path}. channels.list shows the channels you can read.`);
+    }
+    return path;
+  });
+
+export const planChannelRemoval = (db: Db, input: Tool.Parameters<typeof PlanRemoval>) =>
+  readAs(db, {}, (actor) =>
+    Effect.gen(function* () {
+      const access = yield* loadAccess(db, actor);
+      return yield* planRemoval(db, access, yield* managedChannel(db, access, input.channel));
+    }),
+  );
+
 export const RemoveChannel = Tool.make("channels.remove", {
   description:
-    "Remove an empty channel for good, with everything tied to it: tombstones, deleted messages' files, finished tasks, inbox items, follows, and the grants, privacy and policies set on exactly this channel (grants on a subtree such as `www/` or on `/` stay). Takes `manage` there. Only on the board's page; agents get `page_only`. Refused while a GitHub repository syncs into it (`channel_synced`: unlink it first), it has a live message (`channel_not_empty`: delete them first), channels under it (`channel_has_children`), a task that isn't completed, failed or canceled (`open_tasks`), or an open task elsewhere waiting on an unfinished one here (`task_dependents`). Logs `channel.removed`. A channel with the same path can be created again afterwards, and starts empty.",
-  parameters: Schema.Struct({ channel: Schema.String.annotate({ description: "The channel's path, such as `dev` or `www/old`" }) }),
+    "Remove a channel for good, with everything in it and every channel under it: messages, tasks open or finished (claims and all), files, inbox items, follows, and the grants, privacy and policies set on exactly those channels (grants on a subtree such as `www/` or on `/` stay). Takes `manage` there and on each channel under it (`channel_has_children` otherwise). Only on the board's page, after a person has seen `channels.removal`; agents get `page_only`. Refused while a GitHub repository syncs into one of them (`channel_synced`: unlink it first) or an open task elsewhere waits on an unfinished one in them (`task_dependents`). Logs `channel.removed` for each channel. A channel with the same path can be created again afterwards, and starts empty.",
+  parameters: ChannelInput,
   success: ChannelRemoved,
   failure: BoardFailure,
 });
 
-/** Remove the channel's rows in one transaction, then its attachments' bytes. */
+/** Remove the channel and those under it, deepest first, in one transaction; then their attachments' bytes. */
 export const removeChannel = (db: Db, fs: FileSystem.FileSystem, input: Tool.Parameters<typeof RemoveChannel>) =>
   Effect.gen(function* () {
     const done = yield* transactAsPage(db, "remove channels", (actor, now) =>
       Effect.gen(function* () {
-        const path = yield* pure(() => validateChannel(input.channel));
-        // Checked before existence, so only managers learn whether a channel exists.
-        yield* requireAccess(db, actor, path, "manage");
-        if (!(yield* db.first("SELECT 1 FROM channels WHERE path = ?", path))) {
-          return yield* boardError("channel_not_found", `No channel #${path}. channels.list shows the channels you can read.`);
+        const access = yield* loadAccess(db, actor);
+        const path = yield* managedChannel(db, access, input.channel);
+        const plan = yield* planRemoval(db, access, path);
+        yield* requireUnprotected(plan);
+        const removed = { threads: 0, messages: 0, tasks: 0, files: 0 };
+        const parts: string[] = [];
+        let seq = 0;
+        for (const channel of [...plan.children].reverse().concat(path)) {
+          const one = yield* purgeChannel(db, channel);
+          for (const key of Object.keys(removed) as (keyof typeof removed)[]) removed[key] += one.removed[key];
+          parts.push(...one.parts);
+          seq = yield* appendEvent(db, { type: "channel.removed", actor, channel, payload: { path: channel, ...one.removed } }, now);
         }
-        yield* requireRemovable(db, path);
-        const { removed, parts } = yield* purgeChannel(db, path);
-        const seq = yield* appendEvent(db, { type: "channel.removed", actor, channel: path, payload: { path, ...removed } }, now);
-        return { out: { path, removed, cursor: encodeCursor(seq) }, parts };
+        return { out: { path, channels: [path, ...plan.children], removed, cursor: encodeCursor(seq) }, parts };
       }),
     );
     yield* removeParts(fs, done.parts);

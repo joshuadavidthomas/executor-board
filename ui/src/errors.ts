@@ -51,10 +51,8 @@ const MESSAGES: Record<string, string> = {
   denounced: "That author is denounced in the repository's Vouch list, so their content can't be used here.",
   invalid_until: "Pick a time in the future.",
   not_in_inbox: "That's no longer in your inbox.",
-  channel_not_empty: "This channel still has messages. Delete them first (as someone who manages it, you can delete anyone's), then delete the channel.",
   channel_synced: "A GitHub repository syncs into this channel. Unlink it first, or point it at another channel.",
-  open_tasks: "This channel has open tasks. Finish or cancel them first.",
-  channel_has_children: "This channel has channels under it. Delete those first.",
+  channel_has_children: "Some channels under this one are managed by someone else. They have to delete those, or give you manage there, first.",
   task_dependents: "Open tasks in other channels wait on unfinished tasks here. Change or cancel those first.",
   github_not_linked: "No GitHub account is linked to the board yet. An admin links the app's github account in Executor first.",
   invalid_repo: "Name the repository as owner/name, such as acme/web.",
@@ -92,5 +90,5 @@ export function describeError(error: unknown): string {
   return FALLBACK;
 }
 
-/** The code of a failed call, such as `channel_not_empty`. */
+/** The code of a failed call, such as `channel_synced`. */
 export const errorCode = (error: unknown) => (error instanceof BoardCallError ? error.code : undefined);

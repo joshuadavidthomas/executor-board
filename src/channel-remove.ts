@@ -1,12 +1,17 @@
 /**
  * Removing a channel. The spec has no channel deletion; this is the board's
- * own. Only an empty channel goes: every message deleted (tombstones are
- * fine), no channels under it, and no open task in it. Then everything tied
- * to the channel goes with it, in one transaction; its attachments' bytes are
- * removed from the file system after that commits. A channel a GitHub
- * repository syncs into stays until the repository is unlinked.
+ * own, and it works like Django admin's delete: a manager sees what goes with
+ * the channel (its messages, its tasks open or finished, its files, and every
+ * channel under it), confirms, and all of it goes in one transaction; the
+ * attachments' bytes are removed from the file system after that commits.
+ *
+ * What ties the channel to the rest of the board is protected instead, and
+ * refuses the removal until it's settled: a GitHub repository that syncs into
+ * it, an open task elsewhere waiting on an unfinished one in it, and a channel
+ * under it the remover doesn't manage.
  */
 import { Effect } from "effect";
+import { can, type Access } from "./access.ts";
 import type { Db } from "./db.ts";
 import { boardError, type BoardError } from "./errors.ts";
 import { partPathsOf } from "./files.ts";
@@ -17,69 +22,102 @@ const FINISHED_SQL = "('completed', 'failed', 'canceled')";
 const MESSAGES_IN = "(SELECT id FROM messages WHERE channel = ?)";
 /** SQL for the ids of every task in the channel bound to the next `?`. */
 const TASKS_IN = "(SELECT id FROM tasks WHERE channel = ?)";
+/** SQL for the channel bound to the next `?` and every channel under it (3 bindings: `subtree(path)`). */
+const SUBTREE = "(SELECT path FROM channels WHERE path = ? OR (path >= ? AND path < ?))";
+const subtree = (path: string) => [path, `${path}/`, `${path}0`];
 
 const list = (items: string[], max = 5) =>
-  items.length <= max ? items.join(", ") : `${items.slice(0, max).join(", ")} and ${items.length - max} more`;
+  items.length > max
+    ? `${items.slice(0, max).join(", ")} and ${items.length - max} more`
+    : items.length > 1
+      ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`
+      : (items[0] ?? "");
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-/** Fail with `code` when the query names anything, with the message `say` writes for them. */
-const refuseIf = (db: Db, code: string, say: (named: string) => string, query: string, ...bindings: string[]) =>
-  Effect.flatMap(db.all<{ name: string }>(query, ...bindings), (rows) =>
-    rows.length ? Effect.fail(boardError(code, say(list(rows.map((r) => r.name))))) : Effect.void,
-  );
+/** What keeps a channel from going until it's settled, and what to do about it. */
+export type Protected = { code: string; message: string };
 
-const requireEmpty = (db: Db, path: string) =>
-  Effect.gen(function* () {
-    const live = yield* db.one<{ messages: number; threads: number }>(
-      "SELECT COUNT(*) AS messages, COUNT(DISTINCT COALESCE(re, id)) AS threads FROM messages WHERE channel = ? AND deleted_at IS NULL",
-      path,
-    );
-    if (live.messages === 0) return;
-    return yield* boardError(
-      "channel_not_empty",
-      `#${path} still has ${plural(live.messages, "live message")} in ${plural(live.threads, "thread")}. Delete them first with remove (as someone who manages the channel, you can delete anyone's), then remove the channel.`,
-    );
-  });
+/** What removing a channel takes with it, and what protects it. */
+export type Removal = {
+  path: string;
+  /** Channels under it, which go too. */
+  children: string[];
+  /** Live threads and messages (tombstones go too, uncounted). */
+  threads: number;
+  messages: number;
+  /** Tasks of every state, and how many of those aren't finished. */
+  tasks: number;
+  openTasks: number;
+  files: number;
+  protected: Protected[];
+};
 
-/** Fail unless the channel may go: each refusal says what to do first. */
-export const requireRemovable = (db: Db, path: string): Effect.Effect<void, BoardError> =>
+const names = (db: Db, query: string, ...bindings: string[]) =>
+  Effect.map(db.all<{ name: string }>(query, ...bindings), (rows) => rows.map((r) => r.name));
+
+/** What goes with the channel and what protects it, as `access` sees it. */
+export const planRemoval = (db: Db, access: Access, path: string): Effect.Effect<Removal> =>
   Effect.gen(function* () {
-    yield* refuseIf(
+    const tree = subtree(path);
+    const children = yield* names(db, "SELECT path AS name FROM channels WHERE path >= ? AND path < ? ORDER BY path", `${path}/`, `${path}0`);
+    const count = (query: string) => Effect.map(db.one<{ n: number }>(query, ...tree), (r) => r.n);
+    const live = `channel IN ${SUBTREE} AND deleted_at IS NULL`;
+    const isProtected: Protected[] = [];
+
+    const unmanaged = children.filter((c) => !can(access, c, "manage"));
+    if (unmanaged.length) {
+      const seen = unmanaged.filter((c) => can(access, c, "read"));
+      const unseen = unmanaged.length - seen.length;
+      const named = [...seen.map((c) => `#${c}`), ...(unseen ? [plural(unseen, "private channel")] : [])];
+      isProtected.push({
+        code: "channel_has_children",
+        message: `#${path} has channels under it you don't manage: ${list(named)}. Someone who manages them has to remove them, or grant you manage there, first.`,
+      });
+    }
+    const synced = yield* names(
       db,
-      "channel_synced",
-      (named) => `GitHub syncs into #${path}: ${named}. Unlink it with sync.unlink, or link it to another channel, then remove #${path}.`,
-      "SELECT repo AS name FROM sync_repos WHERE pulls_channel = ? OR issues_channel = ? ORDER BY repo",
-      path,
-      path,
+      `SELECT DISTINCT repo || ' into #' || CASE WHEN pulls_channel IN ${SUBTREE} THEN pulls_channel ELSE issues_channel END AS name
+       FROM sync_repos WHERE pulls_channel IN ${SUBTREE} OR issues_channel IN ${SUBTREE} ORDER BY name`,
+      ...tree, ...tree, ...tree,
     );
-    yield* refuseIf(
-      db,
-      "channel_has_children",
-      (named) => `#${path} has channels under it: ${named}. Remove those first, then remove #${path}.`,
-      "SELECT '#' || path AS name FROM channels WHERE path >= ? AND path < ? ORDER BY path",
-      `${path}/`,
-      `${path}0`,
-    );
-    yield* requireEmpty(db, path);
-    yield* refuseIf(
-      db,
-      "open_tasks",
-      (named) => `#${path} has open tasks: ${named}. Cancel them with tasks.cancel first, then remove the channel.`,
-      `SELECT id || ' (' || state || ')' AS name FROM tasks WHERE channel = ? AND state NOT IN ${FINISHED_SQL} ORDER BY created_at`,
-      path,
-    );
+    if (synced.length) {
+      isProtected.push({
+        code: "channel_synced",
+        message: `GitHub syncs ${list(synced)}. Unlink it with sync.unlink (GitHub sync on the page), or link it to another channel, first.`,
+      });
+    }
     // A task elsewhere that still waits on one here would lose its prerequisite and never move.
-    yield* refuseIf(
+    const dependents = yield* names(
       db,
-      "task_dependents",
-      (named) => `Open tasks in other channels wait on unfinished tasks in #${path}: ${named}. Change their prerequisites with tasks.needs, or cancel them, first.`,
       `SELECT DISTINCT t.id || ' in #' || t.channel AS name FROM task_needs n JOIN tasks t ON t.id = n.task_id JOIN tasks p ON p.id = n.needs_id
-       WHERE p.channel = ? AND t.channel != ? AND p.state != 'completed' AND t.state NOT IN ${FINISHED_SQL} ORDER BY name`,
-      path,
-      path,
+       WHERE p.channel IN ${SUBTREE} AND t.channel NOT IN ${SUBTREE} AND p.state != 'completed' AND t.state NOT IN ${FINISHED_SQL} ORDER BY name`,
+      ...tree, ...tree,
     );
+    if (dependents.length) {
+      isProtected.push({
+        code: "task_dependents",
+        message: `Open tasks in other channels wait on unfinished tasks in #${path}: ${list(dependents)}. Change their prerequisites with tasks.needs, or cancel them, first.`,
+      });
+    }
+
+    return {
+      path,
+      children,
+      threads: yield* count(`SELECT COUNT(*) AS n FROM messages WHERE ${live} AND re IS NULL`),
+      messages: yield* count(`SELECT COUNT(*) AS n FROM messages WHERE ${live}`),
+      tasks: yield* count(`SELECT COUNT(*) AS n FROM tasks WHERE channel IN ${SUBTREE}`),
+      openTasks: yield* count(`SELECT COUNT(*) AS n FROM tasks WHERE channel IN ${SUBTREE} AND state NOT IN ${FINISHED_SQL}`),
+      files: yield* count(`SELECT COUNT(*) AS n FROM files WHERE message_id IN (SELECT id FROM messages WHERE channel IN ${SUBTREE})`),
+      protected: isProtected,
+    };
   });
+
+/** Fail with the first protection, if any: each says what to settle first. */
+export const requireUnprotected = (removal: Removal): Effect.Effect<void, BoardError> => {
+  const first = removal.protected[0];
+  return first ? Effect.fail(boardError(first.code, first.message)) : Effect.void;
+};
 
 const countRemoved = (db: Db, path: string) =>
   Effect.gen(function* () {
