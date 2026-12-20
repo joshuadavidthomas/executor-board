@@ -69,10 +69,10 @@ function ApprovalNotice({ task, me, className }: { task: Task; me: Actor | undef
       </Notice>
     );
   }
-  const pending = task.blockedBy?.includes("risk-pending");
+  const why = task.blockedBy?.includes("risk-pending") ? unscored(task.message.labels["board.risk"]) : "";
   return (
     <Notice tone="warning" className={className}>
-      {pending && "The risk classifier hasn't scored this yet. "}
+      {why}
       {canApprove && !self
         ? `Agents can't claim this until a member approves it. Read the text below first: approving lets an agent act on exactly this revision (${task.message.revision}), and an edit needs a new approval.`
         : self
@@ -80,6 +80,13 @@ function ApprovalNotice({ task, me, className }: { task: Task; me: Actor | undef
           : `Agents can't claim this until someone who can approve tasks in #${task.channel} approves it.`}
     </Notice>
   );
+}
+
+/** Why a risk-enforced task has no score, by its root's `board.risk` label. */
+function unscored(status: string | undefined) {
+  if (status === "skipped") return "Risk is enforced here, but no classifier is linked to score it. ";
+  if (status === "failed") return "The risk classifier couldn't score this. ";
+  return "The risk classifier hasn't scored this yet. ";
 }
 
 function Row({ term, children }: { term: string; children: ReactNode }) {
