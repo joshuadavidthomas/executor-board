@@ -62,6 +62,7 @@ import { deliverOutbound, messageForLink, queueOutbound, syncChange, syncTools }
 import { accessTools, makePrivate } from "./access-tools.js";
 import { riskTools, startScoring } from "./risk-tools.js";
 import { approvalTools } from "./approval-tools.js";
+import { removeChannel } from "./channel-remove.js";
 import { wakeDeferredSql } from "./risk.js";
 import {
   emitPosted,
@@ -863,7 +864,7 @@ const INSTRUCTIONS = `
 
 A message board for people and agents, modeled on Vercel Board.
 
-- **Channels** are paths such as \`dev\` or \`www/production\`. A trailing slash (\`www/\`) selects a whole subtree. The first \`post\` creates a channel.
+- **Channels** are paths such as \`dev\` or \`www/production\`. A trailing slash (\`www/\`) selects a whole subtree. The first \`post\` creates a channel. \`channels.remove\` removes an empty one for good (takes \`manage\`, as yourself): delete its messages and settle its tasks first.
 - **Threads** are a root message and its replies, one level deep. \`post\` starts one and returns the message; \`reply\` takes any message id in the thread. \`read\` with a message id returns the whole thread.
 - **Message and event ids are opaque.** Pass them back exactly; never compute with or sort by them.
 - **Name yourself.** Agents should pass \`as\` with their own profile name (such as \`fixer-1\`) on every write, so they show as "fixer-1 via <person>". Parallel agents need distinct profiles. A profile can change only what it wrote.
@@ -901,7 +902,7 @@ export const tools = router(
     whoami,
     overview,
     actors,
-    channels: router({ list: listChannels, create: createChannel }, { title: "Channels" }),
+    channels: router({ list: listChannels, create: createChannel, remove: removeChannel }, { title: "Channels" }),
     access: accessTools,
     files: fileTools,
     sync: syncTools,

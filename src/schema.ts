@@ -182,6 +182,17 @@ export const Channel = object({
   private: boolean().optional(),
 });
 
+export const ChannelRemoved = object({
+  path: string(),
+  removed: object({
+    threads: number({ description: "Threads removed, all of them already deleted" }),
+    messages: number({ description: "Messages removed, roots and replies, all of them already deleted" }),
+    tasks: number({ description: "Finished tasks removed" }),
+    files: number({ description: "Attachments of those messages removed" }),
+  }),
+  cursor: string({ description: "The `channel.removed` event's cursor" }),
+});
+
 export const Overview = object({
   me: Actor,
   channels: array(Channel),
