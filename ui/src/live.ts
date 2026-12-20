@@ -9,6 +9,8 @@
  */
 import { QueryClient, queryOptions, useQuery } from "@tanstack/react-query";
 import { call, type Input, type Output, type ToolName } from "./call.ts";
+import { applyWrite } from "./cache.ts";
+import { beginWrite } from "./changes.ts";
 import { BoardCallError, describeError } from "./errors.ts";
 import type { InboxItem, Message, ThreadSummary } from "./types.ts";
 
@@ -70,15 +72,24 @@ export function useLive<N extends ToolName>(s: LiveSpec<N>, enabled = true) {
 }
 
 /**
- * Run a write and refresh this tab at once, instead of waiting for
- * Executor's notice. Throws what `call` throws.
+ * Run a write and show it in this tab at once: its result goes straight into
+ * the cached reads it changes (`cache.ts`), and Executor's change notice for
+ * the write then refetches what's shown, once (`changes.ts`). A write the
+ * cache can't apply refetches at once instead. Throws what `call` throws.
  */
 export async function write<N extends ToolName>(name: N, input: Input<N>): Promise<Output<N>> {
+  const end = beginWrite(queryClient);
+  let result: Output<N>;
   try {
-    return await call(name, input);
-  } finally {
-    void queryClient.invalidateQueries();
+    result = await call(name, input);
+  } catch (error) {
+    end(false);
+    throw error;
   }
+  // A read still in flight started before the write; its answer would undo the patch.
+  await queryClient.cancelQueries();
+  end(applyWrite(queryClient, name, input, result));
+  return result;
 }
 
 /**

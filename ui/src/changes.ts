@@ -11,17 +11,57 @@ import type { QueryClient } from "@tanstack/react-query";
 
 const CHANGES_PATH = "/_executor/changes";
 
+/** How long a write patched into the cache waits for its change notice before refetching anyway. */
+const NOTICE_GRACE_MS = 3000;
+
+/** Ends a write: says whether its result was applied to the cache. */
+export type EndWrite = (applied: boolean) => void;
+
+let tracker: { begin: () => EndWrite } | undefined;
+
+/**
+ * Start one of this tab's writes. Change notices that arrive while it's in
+ * flight wait for it: its notice can come before its response, and a refetch
+ * then would race the patch its result makes. When it ends, a result applied
+ * to the cache (`cache.ts`) refetches once, at its notice (or after a moment
+ * if none comes); one that wasn't refetches at once.
+ */
+export function beginWrite(client: QueryClient): EndWrite {
+  return tracker?.begin() ?? (() => void client.invalidateQueries());
+}
+
 export function followChanges(client: QueryClient): () => void {
   if (typeof EventSource === "undefined") return () => {};
   let owed = false;
+  let writing = 0;
+  let heard = false;
+  let waiting: ReturnType<typeof setTimeout> | undefined;
   const flush = () => {
     if (!owed || client.isFetching() > 0) return;
     owed = false;
     void client.invalidateQueries();
   };
-  const changed = () => {
+  const settle = () => {
+    clearTimeout(waiting);
+    waiting = undefined;
     owed = true;
     flush();
+  };
+  const changed = () => {
+    if (writing > 0) heard = true;
+    else settle();
+  };
+  tracker = {
+    begin: () => {
+      writing++;
+      return (applied) => {
+        writing--;
+        const noticed = heard;
+        if (writing === 0) heard = false;
+        if (!applied || noticed) settle();
+        else waiting ??= setTimeout(settle, NOTICE_GRACE_MS);
+      };
+    },
   };
   const unsubscribe = client.getQueryCache().subscribe((event) => {
     if (event.type === "updated") flush();
@@ -36,6 +76,8 @@ export function followChanges(client: QueryClient): () => void {
   source.addEventListener("change", changed);
   source.addEventListener("deployed", () => location.reload());
   return () => {
+    clearTimeout(waiting);
+    tracker = undefined;
     source.close();
     unsubscribe();
   };
