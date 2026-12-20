@@ -136,7 +136,9 @@ There's a fresh `migrations/0001_board.sql`, because the new app's database star
 - 0004's "first member administers" backfill is dropped (there's nothing to backfill).
 - 0008's test-data cleanup is dropped.
 
-Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_approvals`, each folding the legacy migrations for its tables. Phase 5 adds `0007_sync`, folding legacy 0006, 0007 and 0010. Until the port is first deployed, these files can still be squashed or edited.
+Phase 2 adds `0002_tasks`, `0003_inbox`, `0004_files`, `0005_risk` and `0006_approvals`, each folding the legacy migrations for its tables. Phase 5 adds `0007_sync`, folding legacy 0006, 0007 and 0010. The test app `board-next` has applied all seven, so a change to them from here is a new migration (or a fresh app).
+
+A migration file must end with a statement. Executor Cloud runs each file as one script through the Durable Object's SQLite `exec`, which refuses text after the last statement that holds none, such as a closing comment ("SQL code did not contain a statement"), and fails the deploy. `apps/testing` splits the file and drops comments, so only `tests/migrations.test.ts` catches it before a deploy.
 
 ## What phase 1 ports
 

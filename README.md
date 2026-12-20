@@ -241,15 +241,19 @@ npm run build       # builds the page into ui/dist/
 
 ## Deploying
 
-The page imports packages Executor Cloud's own page build doesn't offer, so it's built with the app's Vite, and a Vite page deploys from a shell with the `executor` CLI (`npm i -g executor@beta`): the CLI builds `ui/` on your machine and uploads `ui/dist/` with the app. Install the app's packages first; without Vite in `node_modules` the CLI answers `PageNotBuilt` and uploads nothing.
+The page imports packages Executor Cloud's own page build doesn't offer, so it's built with the app's Vite, and a Vite page deploys from a shell with the `executor` CLI (`npm i -g executor@beta`). The CLI sends a directory as the app's source, skipping only `.git`, `node_modules` and `.DS_Store`, so deploy from a clean copy of a commit with the built page in it, not from the checkout: the checkout's ignored files (the preview's screenshots, caches) go too, and the CLI refuses them (`SourceRejected`: code outside `ui/public/` and `ui/dist/` is at most 16 MiB of text). A source with `ui/dist/` is deployed with that page as it is; without one, the CLI builds `ui/` itself, which needs Vite in the source directory's `node_modules`.
 
 ```sh
 npm install
-npm run typecheck && npm test && npm run build   # check that the page builds
-executor apps login                              # once, for Executor Cloud (--host <origin> for self-hosted)
-executor apps create --name "Board" --files .    # a new app: prints its id
-executor apps deploy --app <app id> --files .    # this and every later deploy
+npm run typecheck && npm test && npm run build   # writes ui/dist/
+executor login                                   # once; choose All apps (--host <origin> for self-hosted)
+src=$(mktemp -d)
+git archive HEAD | tar -x -C "$src" && cp -R ui/dist "$src/ui/dist"
+executor apps create --name "Board" --files "$src"                    # a new app: prints its id
+executor apps deploy --app <app id> --files "$src" --message "$(git rev-parse --short HEAD)"   # this and every later deploy
 ```
+
+Make the copy outside the checkout: vitest would run the tests in one inside it.
 
 `apps create` saves the source; `apps deploy` builds it and makes it active, and needs `--files` every time. A deploy runs pending migrations in one transaction; one that fails leaves the previous version active. The deploy's answer names the accounts and settings the version needs, and the app's address (wait for its status to be `ready` before linking the GitHub account, whose webhooks point there). A new app is visible only to whoever deployed it until its access is set. Then link the accounts above, and work through the first-deploy checklist in [docs/apps2-port.md](docs/apps2-port.md#first-deploy-checklist).
 
