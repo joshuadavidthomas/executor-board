@@ -66,6 +66,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -170,17 +171,46 @@ def open_tunnel(port: int) -> tuple[subprocess.Popen, str]:
     raise SystemExit("cloudflared didn't report a tunnel address")
 
 
+def public_ip(host: str) -> str | None:
+    """The host's address from Cloudflare's DNS over HTTPS, for when local DNS
+    has cached the tunnel's name as missing (resolvers that cache NXDOMAIN, such
+    as Tailscale's, can keep a new quick tunnel unresolved for many minutes)."""
+    req = urllib.request.Request(
+        f"https://cloudflare-dns.com/dns-query?name={host}&type=A", headers={"accept": "application/dns-json"}
+    )
+    try:
+        answers = json.load(urllib.request.urlopen(req, timeout=10)).get("Answer", [])
+    except (OSError, ValueError):
+        return None
+    return next((a["data"] for a in answers if a.get("type") == 1), None)
+
+
+def post_status(url: str) -> int | None:
+    """The HTTP status of an empty POST to the tunnel, resolving its name
+    locally and, failing that, through public DNS; None if unreachable."""
+    host = url.removeprefix("https://")
+    try:
+        socket.getaddrinfo(host, 443)
+        addr = None
+    except OSError:
+        if not (addr := public_ip(host)):
+            return None
+    try:
+        with socket.create_connection((addr or host, 443), timeout=10) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls:
+                tls.sendall(f"POST / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode())
+                status = tls.recv(64).split(b" ", 2)[1]
+        return int(status)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def wait_reachable(url: str, timeout: float = 60) -> None:
     """A new quick tunnel takes a few seconds to resolve; unsigned posts get 401."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            urllib.request.urlopen(urllib.request.Request(url, data=b"{}", method="POST"), timeout=10)
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                return
-        except OSError:
-            pass
+        if post_status(url) == 401:
+            return
         time.sleep(2)
     raise SystemExit(f"the tunnel at {url} never became reachable")
 
