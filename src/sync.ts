@@ -18,6 +18,7 @@ import { BoardError } from "./errors.js";
 import { githubApi, verifySignature, type GitHubAccount } from "./github.js";
 import { describeActor, type Actor } from "./identity.js";
 import { emitPosted, insertMessage, recordEdited, tombstone } from "./messages.js";
+import { startScoring } from "./risk-tools.js";
 import type { requirements } from "./requirements.js";
 import { SyncCopies, SyncStatus } from "./schema.js";
 import {
@@ -508,6 +509,7 @@ export const githubWebhook = {
     const payload = JSON.parse(new TextDecoder().decode(body)) as Delivery;
     const posted = ctx.sql.transaction((sql) => applyDelivery(sql, event, payload));
     for (const p of posted) emitPosted(ctx as unknown as M, p.actor, hydrateOne(ctx.sql, p.id, BOARD_ACTOR.id));
+    await startScoring(ctx);
     return new Response(null, { status: 204 });
   },
 } satisfies Webhook<AppHookContext, typeof empty, typeof empty>;

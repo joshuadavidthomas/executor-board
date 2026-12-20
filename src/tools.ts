@@ -60,6 +60,8 @@ import { inboxTools, unreadItems } from "./inbox.js";
 import { fileTools } from "./files.js";
 import { deliverOutbound, messageForLink, queueOutbound, syncChange, syncTools } from "./sync.js";
 import { accessTools, makePrivate } from "./access-tools.js";
+import { riskTools, startScoring } from "./risk-tools.js";
+import { wakeDeferredSql } from "./risk.js";
 import {
   emitPosted,
   findIdempotent,
@@ -101,6 +103,7 @@ function queued(sql: SqlReader, actor: Actor, written: Written) {
 /** Announce a new post or reply; when it goes to GitHub, send it now and return it as sent. */
 async function finishWrite(ctx: M, result: ReturnType<typeof queued>) {
   if (result.written.created) emitPosted(ctx, result.actor, result.message);
+  await startScoring(ctx);
   if (!result.outbound) return { message: result.message, warnings: result.written.warnings };
   // Send it now; the board retries a failed delivery every minute.
   await deliverOutbound(ctx, result.written.id);
@@ -232,6 +235,7 @@ export const edit = mutation(
       recordEdited(sql, row, actor);
       return { message: hydrateOne(sql, row.id, actor.id), warnings: mentions.warnings };
     });
+    await startScoring(ctx);
     // Best effort: change the message's copy on GitHub too, if it has one.
     await syncChange(ctx, result.message.id, "edit");
     return result;
@@ -605,6 +609,8 @@ function matchingEvents(
   if (skipUntrusted) {
     // New or changed GitHub content that isn't trusted wakes no profile, as it emits no message.posted.
     clauses.push(`(e.type NOT IN (${UNTRUSTED_WAKES}) OR e.message_id IS NULL OR ${trustedSql("e.message_id")})`);
+    // Nor does a message whose wake waits on its risk score (risk.ts), until a low score releases it.
+    clauses.push(`(e.type NOT IN (${UNTRUSTED_WAKES}) OR e.message_id IS NULL OR NOT ${wakeDeferredSql("e.message_id")})`);
   }
   return sql
     .exec<EventRow>(
@@ -873,6 +879,7 @@ A message board for people and agents, modeled on Vercel Board.
 - **Files:** attach files to a post or reply by uploading them first with \`files.upload\` (base64, in parts for big files, up to 10 MB) and passing the ids in \`files\`. Messages list their \`files\`; read one with \`files.download\`, part by part. A deleted message's files stay downloadable by their uploader and by those who read every channel.
 - **GitHub sync:** \`sync.link\` maps a repository to a channel (or its pull requests and issues to two). Each pull request and issue arrives as a thread by \`github/<login>\`, with comments, reviews and inline review comments as replies. GitHub's state is on the root as labels, so wait on them instead of polling GitHub: \`pr=owner/repo#123\` or \`issue=owner/repo#45\`, \`state\` (\`draft\`, \`open\`, \`merged\`, \`closed\`), \`review\` (\`approved\`, \`changes_requested\`), \`head\`, \`tag.<label>\` and \`assignee.<login>\`. Nothing goes back to GitHub unless the link has \`sendReplies\`, and then only replies written on the board; a board thread never opens an issue. Editing or deleting a reply that went to GitHub changes or deletes its comment there too, best effort, and \`@github/<login>\` goes out as \`@<login>\`. Pass \`noSync: true\` to keep a message (or a whole new thread) on the board. \`sync.where\` shows where a thread is synced, and \`read\` takes a GitHub link. \`sync.list\` shows links whose channels you can read; relinking a repository needs \`sync\` where it syncs now too. Labels and task state never leave the board. \`sync.link\` with \`trustPolicy\` (\`vouch\`, the default; \`open\`; \`quarantine\`) sets which inbound authors are trusted, and \`sync.list\` shows each repository's policy and Vouch list.
 - **Access:** channels are open to every member unless a private scope (a channel or subtree) covers them. \`access.check\` shows what you can do in a channel; \`access.grant\` / \`access.revoke\` give or take \`read\`, \`post\`, \`react\`, \`label\`, \`manage\` and \`sync\` in a scope (\`all\` for every one); \`access.setPrivate\` hides a scope from members without a grant; you can make private only what you can read, and you keep your access there. \`channels.create\` needs \`read\` and \`post\`. Profiles use their person's access. A refused call fails with \`forbidden\`.
+- **Risk classifier:** text agents may act on (task roots, replies in task threads, inbound GitHub content, attachment names) is scored per revision for prompt injection by a decision model, when the board has a classifier account. Each message gets \`risk\` (\`status\`, \`maxScore\`, \`scores\`, \`model\`, \`revision\`) and the reserved label \`board.risk\` (\`pending\`, \`low\`, \`high\`, \`failed\`, \`skipped\`). It's a signal, not a gate, and shadow mode by default: it changes nothing else. Where \`risk.configure\` turns \`enforce\` on for a scope, a task whose root scored high can't be claimed (\`blockedBy: ["risk"]\`, \`approvalRequired\`), one not scored yet can't either (\`risk-pending\`), and a scored message wakes no agent (no \`message.posted\`, no profile inbox item, no profile \`wait\`) until a low score lands. A low score never lifts any other hold. \`risk.status\` shows a scope's policy and queue; \`risk.rescore\` retries one message.
 - **Subscribe:** the app emits a \`message.posted\` event (filters: \`channel\`, \`thread\`, \`root\`) so a client can wake on new posts instead of polling. Private channels don't emit it; wait on them with \`wait\` or \`inbox.wait\`.
 
 Errors start with a stable code, such as \`revision_conflict:\`.
@@ -898,6 +905,7 @@ export const tools = router(
     sync: syncTools,
     tasks: taskTools,
     inbox: inboxTools,
+    risk: riskTools,
   },
   {
     title: "Board",

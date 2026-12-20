@@ -3,6 +3,7 @@ import { validateChannel } from "./board.js";
 import { BoardError } from "./errors.js";
 import type { Actor } from "./identity.js";
 import { requireTrustedRoot } from "./trust.js";
+import { requireRiskClear } from "./risk.js";
 
 /**
  * Per-channel access. Every member can read, post, react and label in a
@@ -110,7 +111,9 @@ export function canClaimIn(access: Access, channel: string): boolean {
  * Throw unless the actor may claim, or keep working, this task: `forbidden`
  * without read and task.claim in its channel, and `external_root` when its
  * root is GitHub content that isn't trusted (trust.ts), which may have changed
- * since the task was made. A claim from a channel filters by the same rule.
+ * since the task was made, and `risk_held` where a risk policy enforces and
+ * the root scored high or isn't scored yet (risk.ts). A claim from a channel
+ * filters by the same rules.
  */
 export function requireClaimRights(sql: SqlReader, actor: Actor, task: { id: string; channel: string }) {
   if (!canClaimIn(loadAccess(sql, actor), task.channel)) {
@@ -120,6 +123,7 @@ export function requireClaimRights(sql: SqlReader, actor: Actor, task: { id: str
     );
   }
   requireTrustedRoot(sql, task.id, "claim");
+  requireRiskClear(sql, task.id);
 }
 
 /** Throw `forbidden` unless the actor may do this in the channel. */

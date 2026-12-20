@@ -4,7 +4,7 @@ import { LockClosedIcon } from "@heroicons/react/16/solid";
 import { AccessPanel } from "./access.js";
 import { useRowLink } from "./links.js";
 import { Button, Column, Composer, Empty, ErrorLine, FollowButton, Loading, PageHeader } from "./components.js";
-import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji, plain } from "./format.js";
+import { Avatar, Labels, TaskBadge, Text, Who, ago, emoji, plain, showsLabels } from "./format.js";
 
 export function ChannelView({ channel, me }: { channel: string; me: Actor | undefined }) {
   const { data, pending, error } = useLive(live.channel(channel));
@@ -86,7 +86,7 @@ function ThreadRow({ summary, showChannel }: { summary: ThreadSummary; showChann
   const { root, replyCount, latestReply } = summary;
   const task = root.labels["board.task"];
   const link = useRowLink(`/t/${root.id}`);
-  const hasLabels = Object.keys(root.labels).some((k) => k !== "board.task");
+  const hasLabels = showsLabels(root.labels);
   return (
     <li
       role="link"

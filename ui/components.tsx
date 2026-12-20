@@ -2,7 +2,7 @@ import { EllipsisHorizontalIcon, FaceSmileIcon, PaperClipIcon } from "@heroicons
 import { useEffect, useRef, useState, type ComponentType, type ReactNode, type SVGProps } from "react";
 import { attempt, m, mutate, schemas, toast, uploadFile, type Actor, type Message } from "./api.js";
 import { Attachments, PendingFiles } from "./files.js";
-import { Avatar, Labels, QUICK_REACTIONS, Text, Who, ago, emoji } from "./format.js";
+import { Avatar, Labels, QUICK_REACTIONS, Text, Who, ago, emoji, showsLabels } from "./format.js";
 
 /** Page title bar. Below `lg` it sits under the app's mobile top bar. */
 export function PageHeader({
@@ -280,7 +280,7 @@ export function MessageView({ message, me }: { message: Message; me: Actor | und
       </div>
     );
   }
-  const labels = Object.keys(message.labels).some((k) => k !== "board.task");
+  const labels = showsLabels(message.labels);
   return (
     <article className="flex gap-3 py-4">
       <Avatar handle={message.by.handle} />

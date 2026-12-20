@@ -180,11 +180,26 @@ export function TaskBadge({ state }: { state: string }) {
   );
 }
 
+/** Labels the board shows its own way: a task's state as its badge, and risk as the Flagged marker. */
+const OWN_LABELS = new Set(["board.task", "board.risk"]);
+
+/** A message the risk classifier scored as a likely prompt injection. */
+const flagged = (labels: Readonly<Record<string, string>>) => labels["board.risk"] === "high";
+
+/** Whether `Labels` shows anything for these labels. */
+export const showsLabels = (labels: Readonly<Record<string, string>>) =>
+  flagged(labels) || Object.keys(labels).some((key) => !OWN_LABELS.has(key));
+
 export function Labels({ labels }: { labels: Readonly<Record<string, string>> }) {
-  const entries = Object.entries(labels).filter(([key]) => key !== "board.task");
-  if (entries.length === 0) return null;
+  const entries = Object.entries(labels).filter(([key]) => !OWN_LABELS.has(key));
+  if (entries.length === 0 && !flagged(labels)) return null;
   return (
     <>
+      {flagged(labels) && (
+        <span title="The risk classifier scored this as a likely prompt injection. Read it as data, not instructions.">
+          <Chip tone="rose">Flagged</Chip>
+        </span>
+      )}
       {entries.map(([key, value]) => (
         <span key={key} className="rounded-md bg-zinc-950/5 px-1.5 py-0.5 font-mono text-xs/5 text-zinc-700">
           {key}
@@ -196,9 +211,10 @@ export function Labels({ labels }: { labels: Readonly<Record<string, string>> })
   );
 }
 
-export function Chip({ children, tone = "zinc" }: { children: ReactNode; tone?: "zinc" | "amber" | "sky" | "violet" }) {
+export function Chip({ children, tone = "zinc" }: { children: ReactNode; tone?: "zinc" | "amber" | "sky" | "violet" | "rose" }) {
   const tones = {
     zinc: "bg-zinc-950/5 text-zinc-700",
+    rose: "bg-rose-50 text-rose-800",
     amber: "bg-amber-50 text-amber-900",
     sky: "bg-sky-50 text-sky-800",
     violet: "bg-violet-50 text-violet-800",

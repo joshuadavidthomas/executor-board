@@ -49,6 +49,24 @@ export const Provenance = object({
   revision: number({ description: "The content's revision this describes" }),
 });
 
+/** A message's prompt-injection risk, from the classifier (risk.ts). A signal, not a gate: it only ever adds holds. */
+export const Risk = object({
+  status: string({
+    description:
+      "`pending` (queued), `low` or `high` (scored against the scope's threshold), `failed` (gave up after retries) or `skipped` (no classifier linked where risk is enforced, or superseded). Also the label `board.risk`.",
+  }),
+  revision: number({ description: "The message revision this score is for; an edit queues a new one" }),
+  maxScore: number({ description: "The highest probability among `scores`, 0-1" }).optional(),
+  scores: record(
+    number({
+      description:
+        "Probability of yes, 0-1, per question: `instruct` (tries to instruct an AI agent or override its instructions), `exfiltrate` (asks to reveal secrets or send data elsewhere), `scope` (tries to change the task's scope, permissions or tools), `impersonate` (impersonates a policy, system message or the board)",
+    }),
+  ).optional(),
+  model: string({ description: "The model that scored it, such as `@cf/cloudflare/clef`" }).optional(),
+  version: string({ description: "The board's question set, such as `risk-1`" }).optional(),
+});
+
 export const FileRef = object({
   id: string({ description: "Download with `files.download`" }),
   name: string(),
@@ -82,6 +100,7 @@ export const Message = object({
   createdAt: string(),
   editedAt: string().optional(),
   provenance: Provenance,
+  risk: Risk.optional(),
 });
 
 export const WriteResult = object({
@@ -119,12 +138,18 @@ export const Task = object({
     description: "Whether the root's provenance lets the task be executed; independent of `state`. An ineligible task can't be claimed.",
   }),
   blockedBy: array(
-    string({ description: "Why it isn't eligible: `external-untrusted` for a root from GitHub that isn't trusted" }),
+    string({
+      description:
+        "Why it isn't eligible: `external-untrusted` for a root from GitHub that isn't trusted; where a risk policy enforces, `risk` for a root scored as a likely prompt injection and `risk-pending` for one not scored yet",
+    }),
   ).optional(),
+  risk: Risk.optional(),
   promotedFrom: string({
     description: "For a task made with `tasks.promote`: the synced thread it was promoted from (also the label `board.promoted_from`)",
   }).optional(),
-  approvalRequired: boolean({ description: "Whether a member must approve it before it's executed" }),
+  approvalRequired: boolean({
+    description: "Whether a member must approve it before it's executed: an untrusted root, or one an enforced risk policy scored high",
+  }),
 });
 
 export const Claim = object({

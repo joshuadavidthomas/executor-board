@@ -5,6 +5,7 @@ import { can, hiddenChannels, loadAccess, readableClause, requireAccess } from "
 import { BoardError } from "./errors.js";
 import { describeActor, isProfileId, type Actor } from "./identity.js";
 import * as S from "./schema.js";
+import { wakeDeferred } from "./risk.js";
 
 const MAX_WAIT_SECONDS = 240;
 
@@ -204,16 +205,32 @@ function headMessageSeq(sql: SqlReader): number {
  * A `quarantine`d message (GitHub content that wasn't trusted when it arrived,
  * see trust.ts) reaches members' own inboxes but no profile's: it neither
  * creates nor bumps a profile's item, so it can't end a profile's
- * `inbox.wait`. A profile's inbox is one whose actor id is
+ * `inbox.wait`. A message whose wake waits on its risk score in a scope that
+ * enforces (risk.ts) is delivered the same way, and its profiles get it when a
+ * low score releases it (`profilesOnly`). A profile's inbox is one whose actor id is
  * `<principal>+<profile>` (`isProfileId`), since agents act as profiles.
  */
 export function deliverMessage(
   sql: SqlReader,
-  message: { id: string; thread: string; channel: string; author: string; seq: number; mentioned: string[]; quarantine?: boolean },
+  message: {
+    id: string;
+    thread: string;
+    channel: string;
+    author: string;
+    seq: number;
+    mentioned: string[];
+    quarantine?: boolean;
+    /**
+     * Only the profiles' inboxes a `quarantine`d delivery skipped: a message
+     * whose wake waited on its risk score (risk.ts), released by a low score.
+     */
+    profilesOnly?: boolean;
+  },
 ) {
   const reasons = new Map<string, Set<string>>();
   const add = (actor: string, reason: string) => {
     if (actor === message.author || (message.quarantine && isProfileId(actor))) return;
+    if (message.profilesOnly && !isProfileId(actor)) return;
     reasons.set(actor, (reasons.get(actor) ?? new Set()).add(reason));
   };
   const f = followers(sql, message.thread, message.channel);
@@ -223,7 +240,7 @@ export function deliverMessage(
     // Mentions in a channel the actor can't read don't arrive, and don't follow.
     if (actor === message.author || !can(loadAccess(sql, actor), message.channel, "read")) continue;
     add(actor, "mention");
-    followRow(sql, actor, "thread", message.thread, "mentioned");
+    if (!message.profilesOnly) followRow(sql, actor, "thread", message.thread, "mentioned");
   }
   for (const [actor, why] of reasons) {
     upsertItem(sql, actor, {
@@ -235,6 +252,7 @@ export function deliverMessage(
       message: message.id,
     });
   }
+  if (message.profilesOnly) return;
   followRow(sql, message.author, "thread", message.thread, "posted");
   // Replying reads your item up to your reply, including a snooze that ran out.
   sql.exec(
@@ -265,7 +283,10 @@ export function deliverTask(
     for (const actor of [...f.thread, ...f.channel]) recipients.add(actor);
   }
   recipients.delete(causedBy.id);
+  // A task whose root waits on its risk score (risk.ts) reaches no profile until a low score releases it.
+  const held = wakeDeferred(sql, task.id);
   for (const actor of recipients) {
+    if (held && isProfileId(actor)) continue;
     upsertItem(sql, actor, { item: task.id, thread: task.id, channel: task.channel, reasons: ["task"], task: change });
   }
 }

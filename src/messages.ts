@@ -17,6 +17,7 @@ import { attachFiles } from "./files.js";
 import { hiddenChannels, isPrivate, loadAccess, requireAccess, visibleActorClause } from "./access.js";
 import { onRootDeleted, onRootEdited } from "./tasks.js";
 import { isExternalActor, trustOfMessage } from "./trust.js";
+import { deferWake, dropRisk, queueRisk, wakeDeferred } from "./risk.js";
 
 export type PostInput = {
   channel: string;
@@ -36,6 +37,8 @@ export type PostInput = {
    * before it's delivered: delivery judges its trust from that record.
    */
   recordOrigin?: (id: string) => void;
+  /** The message is about to become a task's root, so it's scored (risk.ts) like one. */
+  task?: boolean;
 };
 
 /**
@@ -71,7 +74,7 @@ export function findIdempotent(
 export type Written = ReturnType<typeof insertMessage>;
 
 /** What a post, reply or task's root takes beyond where it goes. */
-export type WriteInput = Pick<PostInput, "text" | "labels" | "blocks" | "files" | "noSync" | "idempotencyKey">;
+export type WriteInput = Pick<PostInput, "text" | "labels" | "blocks" | "files" | "noSync" | "idempotencyKey" | "task">;
 
 /** Insert a message at `place`, passing on only the options given. */
 export function insertWrite(sql: SqlReader, actor: Actor, place: Pick<PostInput, "channel" | "re" | "replyTo">, input: WriteInput) {
@@ -83,6 +86,7 @@ export function insertWrite(sql: SqlReader, actor: Actor, place: Pick<PostInput,
     ...(input.files ? { files: input.files } : {}),
     ...(input.noSync ? { noSync: true } : {}),
     ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+    ...(input.task ? { task: true } : {}),
   });
 }
 
@@ -149,6 +153,12 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
     },
   });
   sql.exec("UPDATE messages SET posted_seq = ?, activity_seq = ? WHERE id = ?", seq, seq, id);
+  // Decided once, here: untrusted GitHub content never reaches a profile's inbox.
+  const quarantine = isExternalActor(actor.id) && trustOfMessage(sql, id)?.trust !== "trusted";
+  // Where risk is enforced, a scorable message wakes no agent until a low score releases it.
+  const risk = queueRisk(sql, id, { task: input.task === true });
+  const held = risk.queued && risk.enforced && !quarantine;
+  if (held) deferWake(sql, id);
   deliverMessage(sql, {
     id,
     thread,
@@ -156,8 +166,7 @@ export function insertMessage(sql: SqlReader, actor: Actor, input: PostInput) {
     author: actor.id,
     seq,
     mentioned: mentions.mentioned,
-    // Decided once, here: untrusted GitHub content never reaches a profile's inbox.
-    quarantine: isExternalActor(actor.id) && trustOfMessage(sql, id)?.trust !== "trusted",
+    quarantine: quarantine || held,
   });
   return { id, warnings: mentions.warnings, created: true, cursor: encodeCursor(seq) };
 }
@@ -175,11 +184,14 @@ export function mentionScope(sql: SqlReader, actor: Actor) {
  * - Subscribers aren't checked against grants, so private channels don't emit.
  * - GitHub content that isn't trusted (trust.ts) doesn't emit, so it wakes no
  *   agent. Members still read it with `read` and `events`.
+ * - A message whose wake waits on its risk score (risk.ts) doesn't emit yet;
+ *   the scoring mutation emits it when a low score releases it.
  * Called right after the write, so this is decided at ingest, like inbox delivery.
  */
 export function emitPosted(ctx: M, actor: Actor, message: Message) {
   if (isPrivate(loadAccess(ctx.sql, "board"), message.channel)) return;
   if (message.provenance.trust !== undefined && message.provenance.trust !== "trusted") return;
+  if (wakeDeferred(ctx.sql, message.id)) return;
   const thread = message.re ?? message.id;
   ctx.events.emit(
     "message.posted",
@@ -198,8 +210,9 @@ export function emitPosted(ctx: M, actor: Actor, message: Message) {
 
 type ChangedRow = { id: string; channel: string; re: string | null; revision: number };
 
-/** Record an edit already written to `row`. Editing a task's root holds the task. */
+/** Record an edit already written to `row`. Editing a task's root holds the task; a scorable message's new revision is scored. */
 export function recordEdited(sql: SqlReader, row: ChangedRow, actor: Actor) {
+  queueRisk(sql, row.id);
   appendEvent(sql, {
     type: "message.edited",
     actor,
@@ -218,6 +231,7 @@ export function recordEdited(sql: SqlReader, row: ChangedRow, actor: Actor) {
 export function tombstone(sql: SqlReader, row: ChangedRow, actor: Actor) {
   sql.exec("UPDATE messages SET text = '', blocks = '[]', revision = revision + 1, deleted_at = ? WHERE id = ?", Date.now(), row.id);
   for (const table of ["labels", "reactions", "mentions"]) sql.exec(`DELETE FROM ${table} WHERE message_id = ?`, row.id);
+  dropRisk(sql, row.id);
   appendEvent(sql, {
     type: "message.deleted",
     actor,

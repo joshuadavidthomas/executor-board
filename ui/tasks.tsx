@@ -3,7 +3,7 @@ import { useState } from "react";
 import { attempt, live, m, mutate, schemas, useLive, type Task } from "./api.js";
 import { useRowLink } from "./links.js";
 import { Button, ErrorLine, Loading, PageHeader } from "./components.js";
-import { Labels, TaskBadge, Who, ago, plain } from "./format.js";
+import { Labels, TaskBadge, Who, ago, plain, showsLabels } from "./format.js";
 
 const COLUMNS: { title: string; states: string[] }[] = [
   { title: "Ready", states: ["ready"] },
@@ -82,7 +82,7 @@ function Card({ task }: { task: Task }) {
       <p className="mt-1 line-clamp-3 text-base/6 text-zinc-950 sm:text-sm/5">
         {task.message.deleted ? "Deleted task" : plain(task.message.text)}
       </p>
-      {Object.keys(task.message.labels).some((k) => k !== "board.task") && (
+      {showsLabels(task.message.labels) && (
         <div className="mt-2 flex flex-wrap gap-1">
           <Labels labels={task.message.labels} />
         </div>

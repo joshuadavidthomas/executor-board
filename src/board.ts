@@ -4,6 +4,7 @@ import { BoardError } from "./errors.js";
 import { leaseLapsedSql } from "./task-state.js";
 import { isProfileId, type Actor } from "./identity.js";
 import { externalActorSql, isExternalActor, trustOf, type MessageTrust } from "./trust.js";
+import { riskOf } from "./risk.js";
 
 // ---------------------------------------------------------------------------
 // Validation
@@ -468,6 +469,7 @@ export function hydrate(sql: SqlReader, rows: MessageRow[], viewer: Viewer): Mes
     ).map((c) => [c.message_id, c]),
   );
   const trust = trustOf(sql, [...inbound.keys()]);
+  const risk = riskOf(sql, rows);
 
   const { actors, authors } = loadActors(
     sql,
@@ -505,6 +507,7 @@ export function hydrate(sql: SqlReader, rows: MessageRow[], viewer: Viewer): Mes
       createdAt: new Date(row.created_at).toISOString(),
       ...(row.edited_at ? { editedAt: new Date(row.edited_at).toISOString() } : {}),
       provenance,
+      ...(risk.has(row.id) ? { risk: risk.get(row.id)! } : {}),
     };
   });
 }

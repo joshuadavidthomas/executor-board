@@ -40,6 +40,8 @@ import { actorsForHandle, canModify, describeActor, normalizeProfile, type Actor
 import { deliverTask } from "./inbox.js";
 import { emitPosted, insertMessage, startThread, type WriteInput } from "./messages.js";
 import { requireTrustedRoot, trustedSql, trustOfMessage } from "./trust.js";
+import { enforcedThresholds, policyFor, queueRisk, riskClearSql, riskHold } from "./risk.js";
+import { startScoring } from "./risk-tools.js";
 import type { requirements } from "./requirements.js";
 import * as S from "./schema.js";
 import {
@@ -320,6 +322,8 @@ function createTaskRow(
     now,
   );
   setNeeds(sql, actor, id, needs);
+  // A task's root is scored for risk, whether it's new or an existing thread made a task.
+  queueRisk(sql, id, { task: true });
   const task = sql.exec<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, id).one();
   const created = transition(sql, task, "create", {}, actor, {
     ...(needs.length ? { needs: [...needs] } : {}),
@@ -401,24 +405,28 @@ export function tasksOut(sql: SqlReader, tasks: TaskRow[], viewer: Actor, access
       updatedAt: new Date(t.updated_at).toISOString(),
       message,
       ...(message.labels[PROMOTED_FROM] ? { promotedFrom: message.labels[PROMOTED_FROM] } : {}),
-      ...eligibility(message.provenance),
+      ...(message.risk ? { risk: message.risk } : {}),
+      ...eligibility(message.provenance, riskHold(message.risk, message.revision, policyFor(sql, t.channel))),
     };
   });
 }
 
 /**
- * Whether a task's root may be executed, from its provenance: board content
- * and trusted GitHub content may; other GitHub content may not, and claims
- * refuse it (`requireClaimRights`). Trusted means trusted: `approvalRequired`
- * marks only untrusted roots, and a channel's own policy can add more later.
+ * Whether a task's root may be executed, from its provenance and, where a
+ * risk policy enforces, its risk score: board content and trusted GitHub
+ * content may; other GitHub content may not, and claims refuse it
+ * (`requireClaimRights`). Trusted means trusted: `approvalRequired` marks
+ * untrusted roots, and roots an enforced policy scored high. Risk only adds
+ * holds: a low score never clears one.
  */
-function eligibility(provenance: Provenance) {
+function eligibility(provenance: Provenance, hold: ReturnType<typeof riskHold>) {
   const untrusted = provenance.origin === "github" && provenance.trust !== "trusted";
+  const blockedBy = [...(untrusted ? ["external-untrusted"] : []), ...(hold ? [hold] : [])];
   return {
     provenance,
-    executionEligible: !untrusted,
-    ...(untrusted ? { blockedBy: ["external-untrusted"] } : {}),
-    approvalRequired: untrusted,
+    executionEligible: blockedBy.length === 0,
+    ...(blockedBy.length ? { blockedBy } : {}),
+    approvalRequired: untrusted || hold === "risk",
   };
 }
 
@@ -484,7 +492,7 @@ function startTask(
   same: (task: TaskRow) => boolean = () => true,
   link?: (id: string) => void,
 ): Made {
-  const written = startThread(sql, actor, channel, write);
+  const written = startThread(sql, actor, channel, { ...write, task: true });
   if (!written.created) {
     const existing = findTask(sql, written.id);
     if (existing && same(existing)) return { actor, posted: null, task: existing };
@@ -503,13 +511,14 @@ function startTask(
  * Make a task in one transaction as the caller, after recording lapsed
  * leases; return it as its maker sees it, announcing a new root.
  */
-function makeTask(ctx: M, as: string | undefined, work: (sql: SqlReader, actor: Actor) => Made) {
+async function makeTask(ctx: M, as: string | undefined, work: (sql: SqlReader, actor: Actor) => Made) {
   const made = transactAs(ctx, as, (sql, actor) => {
     expireLeases(sql, Date.now());
     return work(sql, actor);
   });
   const out = ctx.sql.transaction((sql) => taskOut(sql, made.task, made.actor));
   if (made.posted) emitPosted(ctx, made.actor, out.message);
+  await startScoring(ctx);
   return out;
 }
 
@@ -685,6 +694,7 @@ export const createMany = mutation(
           ...(spec.labels ? { labels: spec.labels } : {}),
           ...(spec.files ? { files: spec.files } : {}),
           ...(spec.noSync ? { noSync: true } : {}),
+          task: true,
         });
         const task = createTaskRow(sql, actor, written.id, channel, needs, spec.for);
         if (spec.key !== undefined) byKey.set(spec.key, task.id);
@@ -703,6 +713,7 @@ export const createMany = mutation(
     });
     const out = ctx.sql.transaction((sql) => tasksOut(sql, result.tasks, result.actor));
     if (result.created) for (const task of out) emitPosted(ctx, result.actor, task.message);
+    await startScoring(ctx);
     return out;
   },
 );
@@ -831,7 +842,7 @@ function claimOne(sql: SqlReader, actor: Actor, task: TaskRow, lease: number) {
 export const claim = mutation(
   {
     description:
-      `Claim a task to work on: one task by \`id\`, or the oldest ready task in \`channel\` (or a subtree like \`work/\`) with every \`label\`. Takes \`read\` and \`task.claim\` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. A task whose root came from GitHub and isn't trusted (\`executionEligible: false\`) can't be claimed (\`external_root\`); a channel claim skips it. Returns a \`claim\` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release. ${UNTRUSTED}`,
+      `Claim a task to work on: one task by \`id\`, or the oldest ready task in \`channel\` (or a subtree like \`work/\`) with every \`label\`. Takes \`read\` and \`task.claim\` in the task's channel, and each later step (renew, release, complete, fail, block) checks them again. A task whose root came from GitHub and isn't trusted (\`executionEligible: false\`) can't be claimed (\`external_root\`); a channel claim skips it. Where a risk policy enforces (\`risk.configure\`), a task whose root scored high, or isn't scored yet, can't be claimed either (\`risk_held\`); a channel claim skips it. Returns a \`claim\` token and a lease of up to 5 minutes; renew it while you work, then complete, fail, block or release. ${UNTRUSTED}`,
     input: object({
       id: TaskId.optional(),
       channel: string({ description: "Claim the oldest ready task here instead of a specific `id`" }).optional(),
@@ -873,6 +884,7 @@ export const claim = mutation(
         const now = Date.now();
         expireLeases(sql, now);
         const places = claimPlaces(sql, actor, input.channel!, input.from ?? []);
+        const enforced = enforcedThresholds(sql, places.channels);
         const labelClauses: string[] = [];
         const labelBindings: string[] = [];
         for (const raw of input.label ?? []) {
@@ -884,11 +896,13 @@ export const claim = mutation(
           .exec<TaskRow>(
             `SELECT ${TASK_COLUMNS} FROM tasks t
              WHERE t.state = 'ready' AND t.channel IN (SELECT value FROM json_each(?)) ${labelClauses.join(" ")}
-               AND ${trustedSql("t.id")}
+               AND ${trustedSql("t.id")} AND ${riskClearSql("t")}
                AND (t.assignee = ? OR (t.assignee IS NULL AND t.owner IN (SELECT value FROM json_each(?))))
              ORDER BY (t.assignee = ?) DESC, t.created_at LIMIT 1`,
             JSON.stringify(places.channels),
             ...labelBindings,
+            enforced,
+            enforced,
             actor.id,
             JSON.stringify(places.owners),
             actor.id,
