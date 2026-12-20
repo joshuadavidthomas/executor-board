@@ -1,5 +1,9 @@
 -- Tasks: threads whose state the board keeps, so agents can claim work from
 -- a queue. The task's id is its root message's id. From legacy 0002.
+--
+-- The board itself (`board`, the actor behind changes nobody made directly,
+-- such as a lease running out) has no actors row: events name it by id, and
+-- its handle is reserved. Legacy inserted one, which listed it in `actors`.
 
 CREATE TABLE tasks (
   id TEXT PRIMARY KEY NOT NULL,       -- root message id
@@ -37,7 +41,3 @@ CREATE TABLE task_plans (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (owner, idempotency_key)
 );
-
--- The board itself (`board`, the actor behind changes nobody made directly,
--- such as a lease running out) has no actors row: events name it by id, and
--- its handle is reserved. Legacy inserted one, which listed it in `actors`.
