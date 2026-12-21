@@ -128,7 +128,7 @@ it.effect("deleting a task's root cancels it unless it completed; editing it by 
     const t7 = yield* ada("tasks.create", { channel: "general", text: "by a profile", as: "planner" });
     yield* ada("edit", { id: t7.id, text: "edited by the member" });
     expect((yield* ada("read", { target: t7.id })).task.state).toBe("ready");
-    yield* page.ada("access.grant", { to: "bob", scope: "general", can: ["manage"] });
+    yield* page.ada("access.grant", { to: "bob", scope: "general", can: ["read", "post", "manage"] });
     expect(codeOf(yield* bob("edit", { id: t6.id, text: "not yours" }))).toBe("not_author");
   }).pipe(Effect.scoped),
 );

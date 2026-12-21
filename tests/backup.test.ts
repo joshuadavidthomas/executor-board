@@ -76,7 +76,7 @@ it.effect("a downloaded archive restores into an empty board row for row, with i
     expect(out.headers.get("content-type")).toBe("application/gzip");
     expect(out.headers.get("content-disposition")).toMatch(/^attachment; filename="board-\d{4}-\d{2}-\d{2}\.json\.gz"$/);
     const archive = yield* gunzip(out.bytes);
-    expect(archive).toMatchObject({ format: "board-archive", version: 1, schema: 9, exportedBy: "user:ada" });
+    expect(archive).toMatchObject({ format: "board-archive", version: 1, schema: 10, exportedBy: "user:ada" });
     expect(archive.files).toHaveLength(2);
 
     const fresh = yield* makeBoard();

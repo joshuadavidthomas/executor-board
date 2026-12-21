@@ -2,11 +2,17 @@
  * `access.*`: see and change who can do what. Changing access is page-only
  * (`transactAsPage`): a member does it on the board's page, as themselves;
  * an agent gets `page_only`. Agents keep `access.list` and `access.check`.
+ *
+ * Follows Vercel Board's grant precedence model: exact channel > longest
+ * subtree > `/`, then individual > `all-users` > `everyone`, with `none`
+ * denials and narrowing.
  */
 import { Effect, Schema } from "effect";
 import { Tool } from "effect/ai";
 import { ReadAsField, readAs, transactAsPage } from "../acting.ts";
 import {
+  ALL_USERS,
+  EVERYONE,
   PERMISSIONS,
   can,
   canManageScope,
@@ -16,6 +22,7 @@ import {
   isPrivate,
   loadAccess,
   permissionsIn,
+  resolveChannel,
   validateScope,
   type Access,
   type Permission,
@@ -29,11 +36,11 @@ import { validateChannel } from "../validate.ts";
 
 const opt = Schema.optionalKey;
 const Scope = Schema.String.annotate({ description: "`/` for the whole board, a channel such as `dev`, or a subtree such as `www/`" });
-const Permissions = Schema.Array(Schema.String.annotate({ description: `${PERMISSIONS.join(", ")} or all` }));
+const Permissions = Schema.Array(Schema.String.annotate({ description: `${PERMISSIONS.join(", ")}, all, or none` }));
 
 export const List = Tool.make("access.list", {
   description:
-    "Show who can do what: private scopes and grants, and which scopes you can manage. Takes `manage` on `/`. Channels are open to every member unless a private scope covers them.",
+    "Show who can do what: private scopes and grants (including `everyone` and `all-users`), and which scopes you can manage. Takes `manage` on `/`. Most specific pattern wins, then closest principal.",
   parameters: Schema.Struct({ scope: opt(Schema.String.annotate({ description: "Only grants that cover this channel or subtree" })) }),
   success: S.AccessList,
   failure: BoardFailure,
@@ -41,11 +48,11 @@ export const List = Tool.make("access.list", {
 
 export const Check = Tool.make("access.check", {
   description:
-    "What you (or your `as` profile, which uses your access) can do in a channel, including the task permissions. Pass `for` to explain another member's access (takes `manage` on `/`).",
+    "Explain what you (or your `as` profile, which uses your access) can do in a channel, including which grant decided it (`decidedBy`). Pass `for` to explain another member, `all-users`, or `everyone` (takes `manage` on `/`).",
   parameters: Schema.Struct({
     channel: Schema.String,
     as: ReadAsField,
-    for: opt(Schema.String.annotate({ description: "Member handle or id to explain; takes `manage` on `/`. Omit to check your own." })),
+    for: opt(Schema.String.annotate({ description: "Member handle/id, `all-users`, or `everyone` to explain; takes `manage` on `/`. Omit to check your own." })),
   }),
   success: S.Check,
   failure: BoardFailure,
@@ -53,9 +60,9 @@ export const Check = Tool.make("access.check", {
 
 export const Grant = Tool.make("access.grant", {
   description:
-    "Give a member permissions in a scope: `read`, `post`, `react`, `label`, `manage`, `sync`, `task.create`, `task.assign`, `task.claim`, `task.approve`, or `all`. Needed for private channels, and for `manage`, `sync` and the task permissions anywhere (whoever created a channel has the task permissions there). Profiles use their person's grants. Only on the board's page; agents get `page_only`.",
+    "Give a member (or `all-users` / `everyone`, owner-only) permissions in a scope: `read`, `post`, `react`, `label`, `manage`, `sync`, `task.create`, `task.assign`, `task.claim`, `task.approve`, `all`, or `none` (to deny/close). Most specific pattern wins, then closest principal. Non-owners can't grant more than they hold across the scope. Only on the board's page; agents get `page_only`.",
   parameters: Schema.Struct({
-    to: Schema.String.annotate({ description: "The member's handle, such as `ada`" }),
+    to: Schema.String.annotate({ description: "Member handle (such as `ada`), `all-users`, or `everyone`" }),
     scope: Scope,
     can: Permissions,
   }),
@@ -64,9 +71,10 @@ export const Grant = Tool.make("access.grant", {
 });
 
 export const Revoke = Tool.make("access.revoke", {
-  description: "Take permissions in a scope back from a member. Omit `can` to remove all of theirs in that scope. Only on the board's page; agents get `page_only`.",
+  description:
+    "Remove grants in a scope from a member, `all-users`, or `everyone`. Omit `can` to remove all of theirs in that scope. Changing `all-users` on `/` is owner-only. Only on the board's page; agents get `page_only`.",
   parameters: Schema.Struct({
-    from: Schema.String.annotate({ description: "The member's handle" }),
+    from: Schema.String.annotate({ description: "Member handle, `all-users`, or `everyone`" }),
     scope: Scope,
     can: opt(Permissions),
   }),
@@ -76,7 +84,7 @@ export const Revoke = Tool.make("access.revoke", {
 
 export const SetPrivate = Tool.make("access.setPrivate", {
   description:
-    "Make a channel or subtree private (only members with a grant there can see it) or open it to every member again. Making it private keeps your own access. Only on the board's page; agents get `page_only`.",
+    "Close a channel or subtree to `everyone` (`everyone = none`, keeping your own access; board owner/admin only) or reopen it (`manage` in that scope). Only on the board's page; agents get `page_only`.",
   parameters: Schema.Struct({ scope: Scope, private: Schema.Boolean }),
   success: S.AccessList,
   failure: BoardFailure,
@@ -87,36 +95,44 @@ function scopeBase(scope: string): string | null {
   return scope.endsWith("/") ? scope.slice(0, -1) : scope;
 }
 
-/** A member by handle or id. Grants name people, not their profiles. */
-const principalFor = (db: Db, raw: string): Effect.Effect<{ id: string; handle: string }, BoardError> =>
+/** A grant target: a member by handle/id, `all-users`, or `everyone`. Grants never name profiles. */
+export const principalFor = (db: Db, raw: string): Effect.Effect<{ id: string; handle: string }, BoardError> =>
   Effect.gen(function* () {
-    const handle = raw.trim().toLowerCase().replace(/^@/, "");
+    const trimmed = raw.trim();
+    const handle = trimmed.toLowerCase().replace(/^@/, "");
+    if (handle === EVERYONE) return { id: EVERYONE, handle: EVERYONE };
+    if (handle === ALL_USERS) return { id: ALL_USERS, handle: ALL_USERS };
     if (handle.includes("/")) {
       return yield* boardError("invalid_grantee", `Grant access to a person, not a profile: profiles use their person's access ("${raw}").`);
     }
     const row = yield* db.first<{ id: string; handle: string }>(
       "SELECT id, handle FROM actors WHERE profile IS NULL AND id != 'board' AND (handle_lower = ? OR id = ?) LIMIT 1",
       handle,
-      raw.trim(),
+      trimmed,
     );
     if (!row) return yield* boardError("actor_not_found", `No member has the handle "${raw}". They need to use the board once first.`);
     return row;
   });
 
 /**
- * Make a scope private, keeping access for the actor who did it. Only someone
- * who can read the scope's base can make it private, so this never hands
- * access to a scope you couldn't read. Runs in a transaction.
+ * Close a scope to `everyone` (`everyone = none`), ensuring the caller keeps
+ * access via an explicit grant at `scope`. Runs in a transaction.
  */
 export const makePrivate = (db: Db, actor: Actor, scope: string, now: number) =>
   Effect.gen(function* () {
     const base = scopeBase(scope)!;
-    if (!can(yield* loadAccess(db, actor), base, "read")) {
+    const before = yield* loadAccess(db, actor);
+    if (!isBoardOwner(before) && !can(before, base, "read")) {
       return yield* boardError("forbidden", `You can't read #${base}, so you can't make ${scope} private.`);
     }
-    yield* db.run("INSERT OR IGNORE INTO private_scopes (scope, made_by, created_at) VALUES (?, ?, ?)", scope, actor.principal, now);
-    // Don't lock yourself out: keep the access you had.
-    if (!can(yield* loadAccess(db, actor), base, "read")) {
+    // Keep the caller's access at `scope` so closing to `everyone` doesn't lock them out.
+    const ownGrant = yield* db.first<{ permission: string }>(
+      "SELECT permission FROM grants WHERE principal = ? AND scope = ? AND permission IN ('read', 'all') LIMIT 1",
+      actor.principal,
+      scope,
+    );
+    if (!ownGrant) {
+      yield* db.run("DELETE FROM grants WHERE principal = ? AND scope = ? AND permission = 'none'", actor.principal, scope);
       yield* db.run(
         "INSERT OR IGNORE INTO grants (principal, scope, permission, granted_by, created_at) VALUES (?, ?, 'all', ?, ?)",
         actor.principal,
@@ -125,6 +141,15 @@ export const makePrivate = (db: Db, actor: Actor, scope: string, now: number) =>
         now,
       );
     }
+    yield* db.run("DELETE FROM grants WHERE principal = ? AND scope = ?", EVERYONE, scope);
+    yield* db.run(
+      "INSERT INTO grants (principal, scope, permission, granted_by, created_at) VALUES (?, ?, 'none', ?, ?)",
+      EVERYONE,
+      scope,
+      actor.principal,
+      now,
+    );
+    yield* db.run("DELETE FROM private_scopes WHERE scope = ?", scope);
     yield* appendEvent(db, { type: "access.private", actor, channel: base, payload: { scope, private: true } }, now);
   });
 
@@ -156,6 +181,25 @@ function relevantTo(filter: string | null, scope: string): boolean {
   return base === null ? true : covers(scope, base) || (filter.endsWith("/") && covers(filter, scopeBase(scope) ?? ""));
 }
 
+/** Scopes closed to regular members (via `everyone = none`, `all-users = none`, or legacy `private_scopes`). */
+function closedScopesOf(allGrants: readonly { principal: string; scope: string; permission: string }[], legacyPrivate: readonly string[]): string[] {
+  const closed = new Set<string>(legacyPrivate);
+  const byPrincipalScope = new Map<string, Set<string>>();
+  for (const g of allGrants) {
+    if (g.principal !== EVERYONE && g.principal !== ALL_USERS) continue;
+    const key = `${g.principal}\0${g.scope}`;
+    const set = byPrincipalScope.get(key) ?? new Set();
+    set.add(g.permission);
+    byPrincipalScope.set(key, set);
+  }
+  for (const [key, perms] of byPrincipalScope) {
+    const scope = key.split("\0")[1]!;
+    if (scope === "/") continue;
+    if (perms.has("none") || (!perms.has("read") && !perms.has("all"))) closed.add(scope);
+  }
+  return [...closed].sort();
+}
+
 const buildAccessList = (db: Db, access: Access, scopeFilter?: string) =>
   Effect.gen(function* () {
     const filter = scopeFilter ? yield* pure(() => validateScope(scopeFilter)) : null;
@@ -164,14 +208,16 @@ const buildAccessList = (db: Db, access: Access, scopeFilter?: string) =>
       return base === null || can(access, base, "read") || canManageScope(access, scope);
     };
     const keep = (scope: string) => visible(scope) && relevantTo(filter, scope);
-    const grants = (yield* db.all<GrantRow>(
+    const allGrants = yield* db.all<GrantRow>(
       `SELECT g.principal, g.scope, g.permission, g.granted_by, g.created_at, a.handle, a.display_name, b.handle AS by_handle
        FROM grants g LEFT JOIN actors a ON a.id = g.principal LEFT JOIN actors b ON b.id = g.granted_by
-       ORDER BY g.scope, a.handle_lower, g.permission`,
-    )).filter((g) => keep(g.scope));
-    const scopes = new Set([...grants.map((g) => g.scope), ...access.privateScopes, "/"]);
+       ORDER BY g.scope, COALESCE(a.handle_lower, g.principal), g.permission`,
+    );
+    const grants = allGrants.filter((g) => keep(g.scope));
+    const privateScopes = closedScopesOf(allGrants, access.privateScopes);
+    const scopes = new Set([...grants.map((g) => g.scope), ...privateScopes, "/"]);
     return {
-      private: access.privateScopes.filter(keep),
+      private: privateScopes.filter(keep),
       grants: grants.map(grantOut),
       canManage: [...scopes].filter((s) => canManageScope(access, s)),
     };
@@ -203,10 +249,14 @@ export const check = (db: Db, input: Tool.Parameters<typeof Check>) =>
         const target = yield* principalFor(db, input.for);
         targetAccess = yield* loadAccess(db, target.id);
       }
+      const { decidedBy } = resolveChannel(targetAccess, channel);
       const perms: string[] = permissionsIn(targetAccess, channel);
-      // Changing privacy or grants is decided per scope; report the channel's own.
-      if (!perms.includes("manage") && canManageScope(targetAccess, channel)) perms.push("manage");
-      return { channel, private: isPrivate(targetAccess, channel), can: perms };
+      return {
+        channel,
+        private: isPrivate(targetAccess, channel),
+        can: perms,
+        ...(decidedBy ? { decidedBy } : {}),
+      };
     }),
   );
 
@@ -231,17 +281,21 @@ const changeAccess = <E>(
     }),
   );
 
-/** Permissions as given, checked. */
+/** Permissions as given, checked. `none` must stand alone. */
 const permissionList = (raw: ReadonlyArray<string>) =>
   pure(() => {
     if (raw.length === 0) throw boardError("invalid_permission", "Name at least one permission.");
-    return raw.map((p) => {
+    const parsed = raw.map((p) => {
       const permission = p.trim().toLowerCase();
-      if (permission !== "all" && !(PERMISSIONS as readonly string[]).includes(permission)) {
-        throw boardError("invalid_permission", `Unknown permission "${p}"; use ${PERMISSIONS.join(", ")} or all.`);
+      if (permission !== "all" && permission !== "none" && !(PERMISSIONS as readonly string[]).includes(permission)) {
+        throw boardError("invalid_permission", `Unknown permission "${p}"; use ${PERMISSIONS.join(", ")}, all, or none.`);
       }
       return permission;
     });
+    if (parsed.includes("none") && parsed.some((p) => p !== "none")) {
+      throw boardError("invalid_permission", "Use `none` by itself, not alongside other permissions.");
+    }
+    return [...new Set(parsed)];
   });
 
 export const grant = (db: Db, input: Tool.Parameters<typeof Grant>) =>
@@ -250,22 +304,51 @@ export const grant = (db: Db, input: Tool.Parameters<typeof Grant>) =>
       const grantee = yield* principalFor(db, input.to);
       const requested = yield* permissionList(input.can);
       const access = yield* loadAccess(db, actor);
-      const missing: string[] = [];
-      for (const p of requested) {
-        if (p === "all") {
-          const lacks = PERMISSIONS.filter((perm) => !holdsOnScope(access, scope, perm));
-          if (lacks.length > 0) missing.push(`all (missing ${lacks.join(", ")})`);
-        } else if (!holdsOnScope(access, scope, p as Permission)) {
-          missing.push(p);
+      const owner = isBoardOwner(access);
+
+      if ((grantee.id === EVERYONE || grantee.id === ALL_USERS) && !owner) {
+        return yield* boardError("forbidden", `Only a board owner or admin can set grants for ${grantee.id}.`);
+      }
+
+      if (requested[0] === "none") {
+        yield* db.run("DELETE FROM grants WHERE principal = ? AND scope = ?", grantee.id, scope);
+        yield* db.run(
+          "INSERT INTO grants (principal, scope, permission, granted_by, created_at) VALUES (?, ?, 'none', ?, ?)",
+          grantee.id,
+          scope,
+          actor.principal,
+          now,
+        );
+        if (grantee.id === EVERYONE) yield* db.run("DELETE FROM private_scopes WHERE scope = ?", scope);
+        yield* appendEvent(
+          db,
+          { type: "access.granted", actor, channel: scopeBase(scope), payload: { scope, to: grantee.id, handle: grantee.handle, permissions: ["none"] } },
+          now,
+        );
+        return;
+      }
+
+      if (!owner) {
+        const missing: string[] = [];
+        for (const p of requested) {
+          if (p === "all") {
+            const lacks = PERMISSIONS.filter((perm) => !holdsOnScope(access, scope, perm));
+            if (lacks.length > 0) missing.push(`all (missing ${lacks.join(", ")})`);
+          } else if (!holdsOnScope(access, scope, p as Permission)) {
+            missing.push(p);
+          }
+        }
+        if (missing.length > 0) {
+          const where = scope === "/" ? "the board" : scope;
+          return yield* boardError(
+            "forbidden",
+            `You can't grant ${missing.join(", ")} on ${where} because you don't hold that across the whole scope.`,
+          );
         }
       }
-      if (missing.length > 0) {
-        const where = scope === "/" ? "the board" : scope;
-        return yield* boardError(
-          "forbidden",
-          `You can't grant ${missing.join(", ")} on ${where} because you don't hold that across the whole scope.`,
-        );
-      }
+
+      // Granting positive permissions clears any prior `none` denial at the same (principal, scope).
+      yield* db.run("DELETE FROM grants WHERE principal = ? AND scope = ? AND permission = 'none'", grantee.id, scope);
       const added: string[] = [];
       for (const permission of requested) {
         const wrote = yield* db.changed(
@@ -287,11 +370,11 @@ export const grant = (db: Db, input: Tool.Parameters<typeof Grant>) =>
     }),
   );
 
-/** Whether someone can still manage the whole board: a grant, or an organization owner or admin. */
+/** Whether someone can still manage the whole board: an individual grant, or an organization owner or admin. */
 const boardHasAdmin = (db: Db) =>
   Effect.map(
     db.one<{ n: number }>(
-      `SELECT (SELECT COUNT(*) FROM grants WHERE scope = '/' AND permission IN ('all', 'manage'))
+      `SELECT (SELECT COUNT(*) FROM grants WHERE scope = '/' AND principal NOT IN ('everyone', 'all-users') AND permission IN ('all', 'manage'))
             + (SELECT COUNT(*) FROM actors WHERE profile IS NULL AND org_role IN ('owner', 'admin')) AS n`,
     ),
     (r) => r.n > 0,
@@ -301,6 +384,9 @@ export const revoke = (db: Db, input: Tool.Parameters<typeof Revoke>) =>
   changeAccess(db, input, (actor, scope, now) =>
     Effect.gen(function* () {
       const grantee = yield* principalFor(db, input.from);
+      if (grantee.id === ALL_USERS && scope === "/" && !isBoardOwner(yield* loadAccess(db, actor))) {
+        return yield* boardError("forbidden", "Only a board owner or admin can change `all-users` on `/`.");
+      }
       const perms = input.can?.map((p) => p.trim().toLowerCase());
       const removed = (yield* db.all<{ permission: string }>(
         `DELETE FROM grants WHERE principal = ? AND scope = ? ${perms ? "AND permission IN (SELECT value FROM json_each(?))" : ""} RETURNING permission`,
@@ -308,6 +394,9 @@ export const revoke = (db: Db, input: Tool.Parameters<typeof Revoke>) =>
         scope,
         ...(perms ? [JSON.stringify(perms)] : []),
       )).map((r) => r.permission);
+      if (grantee.id === EVERYONE && (!perms || perms.includes("none"))) {
+        yield* db.run("DELETE FROM private_scopes WHERE scope = ?", scope);
+      }
       if (!(yield* boardHasAdmin(db))) {
         return yield* boardError("last_admin", "The board needs someone who can manage it; grant another member first.");
       }
@@ -335,12 +424,18 @@ export const setPrivate = (db: Db, input: Tool.Parameters<typeof SetPrivate>) =>
       Effect.gen(function* () {
         if (input.private) {
           const access = yield* loadAccess(db, actor);
-          if (!isBoardOwner(access) || !canManageScope(access, "/")) {
+          if (!isBoardOwner(access)) {
             return yield* boardError("forbidden", "Only a board owner or admin can close a channel or subtree to everyone.");
           }
           return yield* makePrivate(db, actor, scope, now);
         }
-        if ((yield* db.changed("DELETE FROM private_scopes WHERE scope = ?", scope)) > 0) {
+        const gDeleted = yield* db.changed(
+          "DELETE FROM grants WHERE principal = ? AND scope = ? AND permission = 'none'",
+          EVERYONE,
+          scope,
+        );
+        const pDeleted = yield* db.changed("DELETE FROM private_scopes WHERE scope = ?", scope);
+        if (gDeleted + pDeleted > 0) {
           yield* appendEvent(db, { type: "access.private", actor, channel: scopeBase(scope), payload: { scope, private: false } }, now);
         }
       }),

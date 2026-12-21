@@ -16,10 +16,12 @@ const ROLES = {
   },
   reader: { label: "Can read", can: ["read"] },
   manager: { label: "Manages", can: ["all"] },
+  none: { label: "No access", can: ["none"] },
 } as const;
 type Role = keyof typeof ROLES;
 
 function roleOf(perms: string[]): string {
+  if (perms.includes("none")) return "No access";
   if (perms.includes("all") || perms.includes("manage")) return "Manages";
   if (perms.includes("task.claim") && perms.includes("task.create")) return "Can run tasks";
   if (perms.includes("post")) return "Can post";
@@ -49,9 +51,11 @@ function AccessPanel({ channel, titleId }: { channel: string; titleId: string })
   const ownPrivate = data?.private.includes(channel) ?? false;
   const canClose = overview.data?.isOwner ?? false;
 
-  // One row per person per scope that covers this channel.
+  // One row per person per scope that covers this channel; `everyone = none` on
+  // this channel is already represented by the Privacy toggle above.
   const rows = new Map<string, Grant>();
   for (const g of data?.grants ?? []) {
+    if (g.principal === "everyone" && g.permission === "none" && g.scope === channel) continue;
     const key = `${g.principal} ${g.scope}`;
     const row = rows.get(key) ?? { handle: g.handle, scope: g.scope, perms: [] };
     row.perms.push(g.permission);

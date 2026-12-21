@@ -72,7 +72,11 @@ it.effect("message-less events go only to those who read everything; msg_ cursor
     expect((yield* all(ada)).some((e) => e.type === "channel.created")).toBe(true);
     yield* page.ada("access.grant", { to: "bob", scope: "vault/a", can: ["read"] });
     expect((yield* all(bob)).filter((e) => !e.messageId)).toEqual([]);
+    // A grant at `/` doesn't get cy into closed scopes (`secret`, `vault/`): the more specific pattern decides first.
     yield* page.ada("access.grant", { to: "cy", scope: "/", can: ["read"] });
+    expect((yield* all(cy)).filter((e) => !e.messageId)).toEqual([]);
+    yield* page.ada("access.grant", { to: "cy", scope: "secret", can: ["read"] });
+    yield* page.ada("access.grant", { to: "cy", scope: "vault/", can: ["read"] });
     expect((yield* all(cy)).some((e) => e.type === "channel.created")).toBe(true);
 
     expect(codeOf(yield* bob("events", { after: sec.message.id }))).toBe("message_not_found");

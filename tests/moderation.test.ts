@@ -13,7 +13,7 @@ const setup = Effect.gen(function* () {
   const board = yield* makeBoard();
   const c = yield* crew(board, "ada", "bob", "carol");
   yield* c.ada("channels.create", { path: "mod" });
-  yield* c.page.ada("access.grant", { to: "carol", scope: "mod", can: ["manage"] });
+  yield* c.page.ada("access.grant", { to: "carol", scope: "mod", can: ["read", "post", "react", "label", "manage"] });
   const db = makeDb(board.sql);
   const row = (id: string) => db.one<{ text: string; deleted_at: number | null; deleted_by: string | null }>("SELECT text, deleted_at, deleted_by FROM messages WHERE id = ?", id);
   return { db, row, ...c };
@@ -81,7 +81,7 @@ it.effect("a manager removes a channel with others' messages in it, having seen 
 it.effect("orgRole 'member' with manage on / still cannot delete others' messages; orgRole 'owner' with channel manage can", () =>
   Effect.gen(function* () {
     const { db, bob, page } = yield* setup;
-    yield* page.ada("access.grant", { to: "carol", scope: "/", can: ["manage"] });
+    yield* page.ada("access.grant", { to: "carol", scope: "/", can: ["read", "post", "manage"] });
     const bobs = yield* bob("post", { channel: "mod", text: "still bob's" });
     const carolMember = { ...BOARD_ACTOR, id: "user:carol", principal: "user:carol", handle: "carol", orgRole: "member" as const };
     const memberErr = yield* Effect.flip(deletableRow(db, carolMember, bobs.message.id));

@@ -108,18 +108,26 @@ it.effect("a private channel's message goes to each member who can read it, by n
     expect(events.every((e) => e.data["messageId"] === m.message.id && e.data["channel"] === "secret" && e.data["handle"] === "bob/scribe")).toBe(true);
     expect(codeOf(yield* cy("read", { target: m.message.id }))).toBe("forbidden");
 
-    // An organization admin reads every channel, so they're named too, by the role the board last saw.
+    // Grants apply to org admins too: closing `secret` to `everyone` keeps cy out until granted there.
     yield* board.sql`UPDATE actors SET org_role = 'admin' WHERE id = 'user:cy'`;
     const reply = yield* ada("reply", { id: m.message.id, text: "thanks" });
-    expect((yield* posted).filter((e) => e.data["messageId"] === reply.message.id).map((e) => e.member)).toEqual(["ada", "bob", "cy"]);
+    expect((yield* posted).filter((e) => e.data["messageId"] === reply.message.id).map((e) => e.member)).toEqual(["ada", "bob"]);
+    yield* page.ada("access.grant", { to: "cy", scope: "secret", can: ["read"] });
+    const reply2 = yield* ada("reply", { id: m.message.id, text: "welcome cy" });
+    expect((yield* posted).filter((e) => e.data["messageId"] === reply2.message.id).map((e) => e.member)).toEqual(["ada", "bob", "cy"]);
 
     // A subtree made private covers its channels, and a public channel stays one event for everyone.
     yield* page.ada("access.setPrivate", { scope: "ops/", private: true });
     const ops = yield* ada("post", { channel: "ops/db", text: "failover drill at 3" });
     const open = yield* ada("post", { channel: "general", text: "lunch?" });
     const after = yield* posted;
-    expect(after.filter((e) => e.data["messageId"] === ops.message.id).map((e) => e.member)).toEqual(["ada", "cy"]);
+    expect(after.filter((e) => e.data["messageId"] === ops.message.id).map((e) => e.member)).toEqual(["ada"]);
     expect(after.filter((e) => e.data["messageId"] === open.message.id).map((e) => [e.id, e.member])).toEqual([[open.message.id, null]]);
+
+    // An individual `none` denial on an open channel also switches emission to per-reader, excluding the denied member.
+    yield* page.ada("access.grant", { to: "bob", scope: "general", can: ["none"] });
+    const denied = yield* ada("post", { channel: "general", text: "not for bob" });
+    expect((yield* posted).filter((e) => e.data["messageId"] === denied.message.id).map((e) => e.member)).toEqual(["ada", "cy"]);
   }).pipe(Effect.scoped),
 );
 

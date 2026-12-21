@@ -26,7 +26,7 @@
 import { McpServer } from "apps";
 import { Effect, Schema } from "effect";
 import { SqlClient } from "effect/sql";
-import { can, isPrivate, loadAccess } from "./access.ts";
+import { ALL_USERS, EVERYONE, can, covers, isPrivate, loadAccess } from "./access.ts";
 import type { Db } from "./db.ts";
 import { isExternalActor } from "./hydrate.ts";
 import { encodeCursor } from "./log.ts";
@@ -50,14 +50,43 @@ export const MessagePosted = McpServer.event("message.posted", {
   filters: ["channel", "topChannel", "thread", "root"],
 });
 
-/** The members, by Executor user id, who can read a private channel: those with a grant that covers it, and admins by role. */
-const readers = (db: Db, channel: string) =>
+/** Whether any individual member has a grant narrowing `channel` without `read`/`all` (e.g. `none` or `post`-only). */
+const hasIndividualReadRestriction = (db: Db, channel: string) =>
   Effect.gen(function* () {
-    const candidates = yield* db.all<{ principal: string }>(
-      `SELECT principal FROM grants WHERE permission IN ('read', 'all')
-       UNION SELECT id FROM actors WHERE profile IS NULL AND org_role IN ('owner', 'admin')
-       ORDER BY 1`,
+    const rows = yield* db.all<{ principal: string; scope: string; permission: string }>(
+      "SELECT principal, scope, permission FROM grants WHERE principal NOT IN (?, ?)",
+      EVERYONE,
+      ALL_USERS,
     );
+    const byPrincipalScope = new Map<string, Set<string>>();
+    for (const r of rows) {
+      if (!covers(r.scope, channel)) continue;
+      const key = `${r.principal}\0${r.scope}`;
+      const set = byPrincipalScope.get(key) ?? new Set();
+      set.add(r.permission);
+      byPrincipalScope.set(key, set);
+    }
+    for (const perms of byPrincipalScope.values()) {
+      if (perms.has("none")) return true;
+      // A non-task channel grant without read/all narrows the member's channel access.
+      const hasChannelPerm = [...perms].some((p) => !p.startsWith("task."));
+      if (hasChannelPerm && !perms.has("read") && !perms.has("all")) return true;
+    }
+    return false;
+  });
+
+/** The members, by Executor user id, who can read a restricted channel. */
+const readers = (db: Db, channel: string, channelPrivate: boolean) =>
+  Effect.gen(function* () {
+    const candidates = channelPrivate
+      ? yield* db.all<{ principal: string }>(
+          `SELECT principal FROM grants WHERE principal NOT IN ('everyone', 'all-users') AND permission IN ('read', 'all')
+           UNION SELECT id FROM actors WHERE profile IS NULL AND org_role IN ('owner', 'admin')
+           ORDER BY 1`,
+        )
+      : yield* db.all<{ principal: string }>(
+          "SELECT id AS principal FROM actors WHERE profile IS NULL AND id != 'board' ORDER BY 1",
+        );
     const members: string[] = [];
     for (const { principal } of candidates) {
       if (!principal.startsWith("user:")) continue;
@@ -93,8 +122,10 @@ export const announcePosted = (db: Db, id: string, now: number): Effect.Effect<v
       handle: m.handle ?? m.author,
       cursor: encodeCursor(m.posted_seq),
     };
-    const emits = isPrivate(yield* loadAccess(db, "board"), m.channel)
-      ? (yield* readers(db, m.channel)).map((member) => MessagePosted.emit(data, { id: `${id}:${member}`, occurredAt: now, member }))
+    const channelPrivate = isPrivate(yield* loadAccess(db, "board"), m.channel);
+    const restricted = channelPrivate || (yield* hasIndividualReadRestriction(db, m.channel));
+    const emits = restricted
+      ? (yield* readers(db, m.channel, channelPrivate)).map((member) => MessagePosted.emit(data, { id: `${id}:${member}`, occurredAt: now, member }))
       : [MessagePosted.emit(data, { id, occurredAt: now })];
     for (const emit of emits) {
       yield* emit.pipe(

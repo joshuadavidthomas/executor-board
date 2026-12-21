@@ -6,25 +6,39 @@ import type { Clause } from "./selectors.ts";
 import { validateChannel } from "./validate.ts";
 
 /**
- * Per-channel access. Every member can read, post, react and label in a
- * channel no private scope covers. In a private channel each of those needs a
- * grant whose scope covers it. `manage` (grant, revoke, change privacy),
- * `sync` (link to GitHub) and the task permissions always need a grant, except
- * that whoever created a channel holds the task permissions there. A profile
- * uses its principal's grants. The organization's owners and admins (their
- * Executor role) hold `all` on the whole board, as does its first member.
+ * Per-channel access, following Vercel Board's grant precedence model:
  *
- * Task permissions keep posting apart from making and taking work, because a
- * task's text is instructions to whoever claims it:
- *   task.create   make a task, a plan, or a task of an existing thread
- *   task.assign   keep a task for a profile (`for`, `tasks.assign`)
- *   task.claim    claim tasks (with `read`) and keep working them
- *   task.approve  approve a task's current revision, or revoke an approval
+ * For a caller and a channel, among grants naming the caller (individual,
+ * `all-users`, or `everyone`):
+ *   1. Most specific pattern wins: exact channel > longest subtree > `/`.
+ *   2. At that pattern, closest principal wins: individual > `all-users` > `everyone`.
+ *   3. Grants tied there add up (`none` gives no permissions; `all` gives all).
+ *   4. `everyone` never lets anyone in by itself: it only applies when another
+ *      grant (such as `all-users` at `/` or an individual grant) already lets
+ *      the caller in.
+ *   5. Grants apply to board owners too (a channel closed to `everyone` is
+ *      closed to owners who have no grant there), while board owners can always
+ *      change grants.
+ *
+ * Every board implicitly starts with `all-users` holding `read`, `post`,
+ * `react`, `label` at `/` unless explicit `all-users` grants at `/` override it.
+ * `manage` implies `sync` for people.
+ *
+ * Task permissions (`task.*`) are an Executor extension kept off by default:
+ * granting only `task.*` (or creating a channel) adds task permissions without
+ * shadowing channel permissions (`read`, `post`, `react`, `label`), while `none`
+ * or a narrower channel grant overrides wider `all` grants.
  */
 export const TASK_PERMISSIONS = ["task.create", "task.assign", "task.claim", "task.approve"] as const;
-export const PERMISSIONS = ["read", "post", "react", "label", "manage", "sync", ...TASK_PERMISSIONS] as const;
+export const CHANNEL_PERMISSIONS = ["read", "post", "react", "label", "manage", "sync"] as const;
+export const PERMISSIONS = [...CHANNEL_PERMISSIONS, ...TASK_PERMISSIONS] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 const MEMBER_DEFAULTS: readonly Permission[] = ["read", "post", "react", "label"];
+const CHANNEL_SET: ReadonlySet<string> = new Set(CHANNEL_PERMISSIONS);
+const TASK_SET: ReadonlySet<string> = new Set(TASK_PERMISSIONS);
+
+export const EVERYONE = "everyone";
+export const ALL_USERS = "all-users";
 
 /** Organization roles that administer the board. */
 const ADMIN_ROLES: ReadonlySet<string> = new Set(["owner", "admin"]);
@@ -70,20 +84,35 @@ export function principalOf(actorId: string): string {
   return plus === -1 ? actorId : actorId.slice(0, plus);
 }
 
-export type Grant = { scope: string; permission: string };
+export type Grant = {
+  /** Who the grant names: `user:<id>`, `"all-users"`, or `"everyone"`. Omit in tests for the Access principal. */
+  principal?: string | undefined;
+  scope: string;
+  permission: string;
+};
 
 export type Access = {
   principal: string;
+  /** Legacy `private_scopes` rows (treated as `everyone = none` on those scopes). */
   privateScopes: string[];
   grants: Grant[];
+  /** Channels this principal (or its profiles) created, conferring `task.*` unless denied. */
+  creatorChannels?: string[] | undefined;
   /** The principal's organization role (from its session or `actors.org_role`), or null if none. */
-  orgRole?: string | null;
+  orgRole?: string | null | undefined;
+};
+
+export type DecidedBy = {
+  scope: string;
+  principal: string;
+  permissions: string[];
 };
 
 /**
- * What a principal may do, from its grants, the channels it created and its
- * organization role. For an Actor the role is the one its session gave now;
- * for a bare id it's the role the board last saw (`actors.org_role`).
+ * What a principal may do, from its grants, `all-users`/`everyone` grants,
+ * legacy `private_scopes`, channels it created, and its organization role.
+ * For an Actor the role is the one its session gave now; for a bare id it's
+ * the role the board last saw (`actors.org_role`).
  */
 export const loadAccess = (db: Db, actorOrPrincipal: Actor | string): Effect.Effect<Access> =>
   Effect.gen(function* () {
@@ -92,66 +121,206 @@ export const loadAccess = (db: Db, actorOrPrincipal: Actor | string): Effect.Eff
       typeof actorOrPrincipal === "string"
         ? ((yield* db.first<{ org_role: string | null }>("SELECT org_role FROM actors WHERE id = ?", principal))?.org_role ?? null)
         : actorOrPrincipal.orgRole;
-    const privateScopes = yield* db.all<{ scope: string }>("SELECT scope FROM private_scopes");
-    const grants = yield* db.all<Grant>("SELECT scope, permission FROM grants WHERE principal = ?", principal);
+    const privateScopes = (yield* db.all<{ scope: string }>("SELECT scope FROM private_scopes")).map((r) => r.scope);
+    const grants = yield* db.all<{ principal: string; scope: string; permission: string }>(
+      "SELECT principal, scope, permission FROM grants WHERE principal IN (?, ?, ?)",
+      principal,
+      ALL_USERS,
+      EVERYONE,
+    );
+    const creatorChannels =
+      principal === EVERYONE || principal === ALL_USERS || principal === "board"
+        ? []
+        : (yield* db.all<{ path: string }>(
+            "SELECT path FROM channels WHERE created_by = ? OR substr(created_by, 1, length(?) + 1) = ? || '+'",
+            principal,
+            principal,
+            principal,
+          )).map((c) => c.path);
     return {
       principal,
-      privateScopes: privateScopes.map((r) => r.scope),
-      grants: [...grants, ...(yield* creatorGrants(db, principal)), ...roleGrants(role)],
+      privateScopes,
+      grants: [...grants, ...roleGrants(role, principal)],
+      creatorChannels,
       orgRole: role,
     };
   });
 
+/** An organization owner or admin holds `all` at `/` (subject to narrower grants). */
+export const roleGrants = (role: string | null | undefined, principal?: string): Grant[] =>
+  role && ADMIN_ROLES.has(role) ? [{ ...(principal ? { principal } : {}), scope: "/", permission: "all" }] : [];
+
 /**
  * Whether the principal is a board owner/admin: an organization owner or admin
- * (their Executor role), or — when the host sends no role — someone who
- * manages the whole board (`/`).
+ * (their Executor role), or — when the host sends no role — someone with an
+ * individual `all` or `manage` grant at `/`.
  */
 export function isBoardOwner(access: Access): boolean {
   if (access.principal === "board") return true;
+  if (access.principal === EVERYONE || access.principal === ALL_USERS) return false;
   if (access.orgRole === "owner" || access.orgRole === "admin") return true;
   if (access.orgRole === "member") return false;
-  return canManageScope(access, "/");
+  return access.grants.some(
+    (g) => (g.principal ?? access.principal) === access.principal && g.scope === "/" && (g.permission === "all" || g.permission === "manage"),
+  );
 }
 
-/** An organization owner or admin holds `all` on the board. */
-export const roleGrants = (role: string | null | undefined): Grant[] =>
-  role && ADMIN_ROLES.has(role) ? [{ scope: "/", permission: "all" }] : [];
+/** Specificity rank of a scope covering a channel: exact > longest subtree > `/`. */
+function patternRank(scope: string): [number, number] {
+  if (scope === "/") return [0, 0];
+  if (scope.endsWith("/")) return [1, scope.length];
+  return [2, scope.length];
+}
+
+function compareRank(a: [number, number], b: [number, number]): number {
+  return a[0] - b[0] || a[1] - b[1];
+}
+
+function principalTier(principal: string): number {
+  if (principal === EVERYONE) return 1;
+  if (principal === ALL_USERS) return 2;
+  return 3;
+}
+
+type NormGrant = { principal: string; scope: string; permission: string };
+
+/** Normalize grants: add implicit `all-users` `/` defaults unless overridden, and legacy `privateScopes` as `everyone = none`. */
+function effectiveGrants(access: Access): NormGrant[] {
+  const norm: NormGrant[] = access.grants.map((g) => ({
+    principal: g.principal ?? access.principal,
+    scope: g.scope,
+    permission: g.permission,
+  }));
+  // Include org role grant if caller constructed Access in tests with orgRole directly.
+  if (
+    access.orgRole &&
+    ADMIN_ROLES.has(access.orgRole) &&
+    !norm.some((g) => g.principal === access.principal && g.scope === "/" && g.permission === "all")
+  ) {
+    norm.push({ principal: access.principal, scope: "/", permission: "all" });
+  }
+  // Legacy privateScopes rows behave as `everyone = none` unless an explicit `everyone` grant exists at that scope.
+  for (const scope of access.privateScopes) {
+    if (!norm.some((g) => g.principal === EVERYONE && g.scope === scope)) {
+      norm.push({ principal: EVERYONE, scope, permission: "none" });
+    }
+  }
+  // Implicit g1: every member holds MEMBER_DEFAULTS at `/` unless explicit `all-users` grants at `/` replace it.
+  const hasRootAllUsers = norm.some((g) => g.principal === ALL_USERS && g.scope === "/");
+  if (!hasRootAllUsers && access.principal !== EVERYONE) {
+    for (const permission of MEMBER_DEFAULTS) {
+      norm.push({ principal: ALL_USERS, scope: "/", permission });
+    }
+  }
+  return norm;
+}
+
+/** Pick the winning `(scope, principal)` group among matching grants by pattern specificity then principal tier. */
+function pickWinners(grants: readonly NormGrant[]): { scope: string; principal: string; permissions: string[] } | undefined {
+  if (grants.length === 0) return undefined;
+  let bestRank: [number, number] = [-1, -1];
+  let bestTier = -1;
+  let bestScope = "";
+  let bestPrincipal = "";
+  let winners: string[] = [];
+  for (const g of grants) {
+    const rank = patternRank(g.scope);
+    const tier = principalTier(g.principal);
+    const cmp = compareRank(rank, bestRank);
+    if (cmp > 0 || (cmp === 0 && tier > bestTier)) {
+      bestRank = rank;
+      bestTier = tier;
+      bestScope = g.scope;
+      bestPrincipal = g.principal;
+      winners = [g.permission];
+    } else if (cmp === 0 && tier === bestTier) {
+      winners.push(g.permission);
+    }
+  }
+  return { scope: bestScope, principal: bestPrincipal, permissions: [...new Set(winners)] };
+}
 
 /**
- * The task permissions a principal holds in each channel it, or one of its
- * profiles, created. Derived from `channels.created_by`, so they aren't
- * listed as grants.
+ * Resolve all permissions for `access` on `channel` and explain which grant
+ * decided the channel permissions (`decidedBy`).
  */
-const creatorGrants = (db: Db, principal: string) =>
-  Effect.map(
-    db.all<{ path: string }>(
-      "SELECT path FROM channels WHERE created_by = ? OR substr(created_by, 1, length(?) + 1) = ? || '+'",
-      principal,
-      principal,
-      principal,
-    ),
-    (rows) => rows.flatMap((c) => TASK_PERMISSIONS.map((permission) => ({ scope: c.path, permission }))),
-  );
+export function resolveChannel(access: Access, channel: string): { permissions: Set<Permission>; decidedBy?: DecidedBy } {
+  if (access.principal === "board") {
+    return { permissions: new Set(PERMISSIONS), decidedBy: { scope: "/", principal: "board", permissions: ["all"] } };
+  }
+  const all = effectiveGrants(access);
+  // `everyone` never lets anyone in by itself: only applies if another grant (individual or `all-users`) lets the caller in.
+  const hasBase =
+    access.principal !== EVERYONE &&
+    all.some((g) => (g.principal === access.principal || g.principal === ALL_USERS) && g.permission !== "none");
+  const applicable = all.filter((g) => {
+    if (!covers(g.scope, channel)) return false;
+    if (g.principal === access.principal) return true;
+    if (g.principal === ALL_USERS) return access.principal !== EVERYONE;
+    if (g.principal === EVERYONE) return hasBase || access.principal === EVERYONE;
+    return false;
+  });
 
-export function isPrivate(access: Pick<Access, "privateScopes">, channel: string): boolean {
-  return access.privateScopes.some((scope) => covers(scope, channel));
+  // 1. Channel permissions: ignore pure `task.*` grants so adding a task permission doesn't strip channel defaults.
+  const channelGrants = applicable.filter((g) => CHANNEL_SET.has(g.permission) || g.permission === "all" || g.permission === "none");
+  const chWin = pickWinners(channelGrants);
+  const perms = new Set<Permission>();
+  let channelDenied = false;
+  if (chWin) {
+    if (chWin.permissions.includes("none")) {
+      channelDenied = true;
+    } else if (chWin.permissions.includes("all")) {
+      for (const p of CHANNEL_PERMISSIONS) perms.add(p);
+    } else {
+      for (const p of chWin.permissions) {
+        if (CHANNEL_SET.has(p)) perms.add(p as Permission);
+        if (p === "manage") perms.add("sync");
+      }
+    }
+  }
+
+  // 2. Task permissions: evaluated over all applicable grants so narrower `none` or channel-only grants override wider `all`.
+  const taskWin = pickWinners(applicable);
+  if (taskWin && !taskWin.permissions.includes("none")) {
+    if (taskWin.permissions.includes("all")) {
+      for (const p of TASK_PERMISSIONS) perms.add(p);
+    } else {
+      for (const p of taskWin.permissions) {
+        if (TASK_SET.has(p)) perms.add(p as Permission);
+      }
+    }
+  }
+  // Channel creators hold task permissions unless denied on the channel.
+  if (!channelDenied && access.creatorChannels?.includes(channel) && perms.size > 0) {
+    for (const p of TASK_PERMISSIONS) perms.add(p);
+  }
+
+  return {
+    permissions: perms,
+    ...(chWin ? { decidedBy: { scope: chWin.scope, principal: chWin.principal, permissions: chWin.permissions } } : {}),
+  };
+}
+
+/** Whether a regular member (with no individual grant) cannot read `channel`. */
+export function isPrivate(access: Pick<Access, "privateScopes" | "grants">, channel: string): boolean {
+  const memberView: Access = {
+    principal: "user:__default__",
+    privateScopes: access.privateScopes,
+    grants: access.grants.filter((g) => g.principal === ALL_USERS || g.principal === EVERYONE),
+    orgRole: "member",
+  };
+  return !can(memberView, channel, "read");
 }
 
 export function can(access: Access, channel: string, permission: Permission): boolean {
-  // The board itself (lease sweeps) acts everywhere.
   if (access.principal === "board") return true;
-  const granted = access.grants.some(
-    (g) =>
-      (g.permission === permission || g.permission === "all" || (permission === "sync" && g.permission === "manage")) &&
-      covers(g.scope, channel),
-  );
-  if (granted) return true;
-  return MEMBER_DEFAULTS.includes(permission) && !isPrivate(access, channel);
+  return resolveChannel(access, channel).permissions.has(permission);
 }
 
 export function permissionsIn(access: Access, channel: string): Permission[] {
-  return PERMISSIONS.filter((p) => can(access, channel, p));
+  if (access.principal === "board") return [...PERMISSIONS];
+  const resolved = resolveChannel(access, channel).permissions;
+  return PERMISSIONS.filter((p) => resolved.has(p));
 }
 
 /** Whether the actor may claim tasks in the channel, and keep working one it holds: `read` and `task.claim`. */
@@ -178,18 +347,13 @@ export const requireAccess = (
     );
   });
 
-/** Scopes are managed by whoever has `manage` on the scope's base, or on everything above it. */
+/**
+ * Whether `access` can manage grants on `scope`. Board owners can always change
+ * grants (even on closed channels); non-owners need `manage` across the whole scope.
+ */
 export function canManageScope(access: Access, scope: string): boolean {
-  if (access.principal === "board") return true;
-  if (scope === "/") return access.grants.some((g) => g.scope === "/" && (g.permission === "manage" || g.permission === "all"));
-  const base = scope.endsWith("/") ? scope.slice(0, -1) : scope;
-  return access.grants.some(
-    (g) =>
-      (g.permission === "manage" || g.permission === "all") &&
-      covers(g.scope, base) &&
-      // A grant on "dev" doesn't manage the subtree "dev/".
-      (!scope.endsWith("/") || g.scope === "/" || g.scope.endsWith("/")),
-  );
+  if (isBoardOwner(access)) return true;
+  return holdsOnScope(access, scope, "manage");
 }
 
 /** Whether a grant's scope covers every channel a scope can ever hold, including ones not created yet. */
@@ -210,41 +374,54 @@ function scopesOverlap(a: string, b: string): boolean {
 }
 
 /**
- * Whether the principal holds `permission` across every channel `scope` can
- * ever hold. Member defaults hold everywhere not covered by a private scope;
- * `manage` implies `sync`.
+ * Representative channel probes covering every equivalence region inside `scope`
+ * induced by `access`'s grants and private scopes (including future channels).
  */
-export function holdsOnScope(access: Access, scope: string, permission: Permission): boolean {
-  if (access.principal === "board") return true;
-  const grantMatches = (g: Grant, target: string) =>
-    (g.permission === permission || g.permission === "all" || (permission === "sync" && g.permission === "manage")) &&
-    coversWhole(g.scope, target);
-  if (access.grants.some((g) => grantMatches(g, scope))) return true;
-  if (!MEMBER_DEFAULTS.includes(permission)) return false;
-  return access.privateScopes.every((priv) => {
-    if (!scopesOverlap(priv, scope)) return true;
-    // Two overlapping scopes are always nested: check the narrower one.
-    const narrowed = coversWhole(priv, scope) ? scope : priv;
-    return access.grants.some((g) => grantMatches(g, narrowed));
-  });
+function scopeProbes(access: Access, scope: string): string[] {
+  if (scope !== "/" && !scope.endsWith("/")) return [scope];
+  const probes = new Set<string>();
+  if (scope === "/") {
+    probes.add("__probe__");
+  } else {
+    const base = scope.slice(0, -1);
+    probes.add(base);
+    probes.add(`${base}/__probe__`);
+  }
+  const mentioned = new Set<string>([...access.privateScopes, ...access.grants.map((g) => g.scope)]);
+  for (const s of mentioned) {
+    if (s === "/" || !scopesOverlap(scope, s)) continue;
+    if (s.endsWith("/")) {
+      const b = s.slice(0, -1);
+      if (covers(scope, b)) probes.add(b);
+      if (covers(scope, `${b}/__probe__`)) probes.add(`${b}/__probe__`);
+    } else if (covers(scope, s)) {
+      probes.add(s);
+    }
+  }
+  return [...probes];
 }
 
 /**
- * Whether the actor can read every channel, now and later: each private scope
- * is covered whole by a read grant. Events without a message, such as
- * `channel.created`, need this. Decided by scopes, not by the channels that
- * happen to exist.
+ * Whether the principal holds `permission` across every channel `scope` can
+ * ever hold.
+ */
+export function holdsOnScope(access: Access, scope: string, permission: Permission): boolean {
+  if (access.principal === "board") return true;
+  return scopeProbes(access, scope).every((ch) => can(access, ch, permission));
+}
+
+/**
+ * Whether the actor can read every channel, now and later. Events without a
+ * message, such as `channel.created`, need this. Decided by scopes, not by the
+ * channels that happen to exist.
  */
 export function readsEverything(access: Access): boolean {
-  if (access.principal === "board") return true;
-  return access.privateScopes.every((scope) =>
-    access.grants.some((g) => (g.permission === "read" || g.permission === "all") && coversWhole(g.scope, scope)),
-  );
+  return holdsOnScope(access, "/", "read");
 }
 
 /** Every known channel the actor can't read, for `NOT IN` filters. */
 export const hiddenChannels = (db: Db, access: Access): Effect.Effect<string[]> =>
-  access.privateScopes.length === 0
+  readsEverything(access)
     ? Effect.succeed([])
     : Effect.map(db.all<{ path: string }>("SELECT path FROM channels"), (rows) =>
         rows.map((c) => c.path).filter((path) => !can(access, path, "read")),
@@ -269,7 +446,7 @@ export function readableClause(column: string, hidden: string[]): Clause {
 export const ensureAdmin = (db: Db, principal: string, now: number) =>
   db.run(
     `INSERT INTO grants (principal, scope, permission, granted_by, created_at)
-     SELECT ?, '/', 'all', 'board', ? WHERE NOT EXISTS (SELECT 1 FROM grants WHERE scope = '/' AND permission IN ('all', 'manage'))`,
+     SELECT ?, '/', 'all', 'board', ? WHERE NOT EXISTS (SELECT 1 FROM grants WHERE scope = '/' AND principal NOT IN ('everyone', 'all-users') AND permission IN ('all', 'manage'))`,
     principal,
     now,
   );

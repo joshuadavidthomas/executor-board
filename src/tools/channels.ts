@@ -86,6 +86,9 @@ const createPrivateChannel = (db: Db, rawPath: string) =>
       const reaching = grants.find(
         (g) =>
           g.principal !== actor.principal &&
+          g.principal !== "everyone" &&
+          g.principal !== "all-users" &&
+          g.permission !== "none" &&
           covers(g.scope, path) &&
           !(g.scope === "/" && (g.permission === "all" || g.permission === "manage")),
       );
@@ -95,8 +98,6 @@ const createPrivateChannel = (db: Db, rawPath: string) =>
           `Another grant on ${reaching.scope} already reaches #${path}, so making it private wouldn't keep everyone else out.`,
         );
       }
-      yield* requireAccess(db, actor, path, "read", access);
-      yield* requireAccess(db, actor, path, "post", access);
       yield* db.run("INSERT INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", path, actor.id, now);
       yield* appendEvent(db, { type: "channel.created", actor, channel: path }, now);
       yield* makePrivate(db, actor, path, now);

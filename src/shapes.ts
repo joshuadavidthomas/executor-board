@@ -139,7 +139,7 @@ export const Grant = Schema.Struct({
   scope: Schema.String,
   permission: described(
     Schema.String,
-    "read, post, react, label, manage, sync, task.create, task.assign, task.claim, task.approve or all",
+    "read, post, react, label, manage, sync, task.create, task.assign, task.claim, task.approve, all, or none",
   ),
   grantedBy: Schema.String,
   createdAt: Schema.String,
@@ -156,5 +156,12 @@ export const Check = Schema.Struct({
   private: Schema.Boolean,
   can: Schema.Array(
     described(Schema.String, "What you can do here: read, post, react, label, manage, sync, task.create, task.assign, task.claim, task.approve"),
+  ),
+  decidedBy: opt(
+    Schema.Struct({
+      scope: Schema.String,
+      principal: Schema.String,
+      permissions: Schema.Array(Schema.String),
+    }),
   ),
 });

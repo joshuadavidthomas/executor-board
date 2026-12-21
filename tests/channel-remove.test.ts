@@ -25,7 +25,7 @@ const smokeRows = (up: string): [string, string][] => [
   ["message_risk", "SELECT COUNT(*) AS n FROM message_risk WHERE message_id IN (SELECT id FROM messages WHERE channel = 'smoke')"],
   ["events", "SELECT COUNT(*) AS n FROM events WHERE channel = 'smoke' AND type != 'channel.removed' AND COALESCE(json_extract(payload, '$.scope'), '') != 'smoke/'"],
   ["grants", "SELECT COUNT(*) AS n FROM grants WHERE scope = 'smoke'"],
-  ["private_scopes", "SELECT COUNT(*) AS n FROM private_scopes WHERE scope = 'smoke'"],
+  ["private_grant", "SELECT COUNT(*) AS n FROM grants WHERE principal = 'everyone' AND scope = 'smoke' AND permission = 'none'"],
   ["risk_policies", "SELECT COUNT(*) AS n FROM risk_policies WHERE scope = 'smoke'"],
   ["approval_policies", "SELECT COUNT(*) AS n FROM approval_policies WHERE scope = 'smoke'"],
 ];
@@ -40,15 +40,15 @@ const setup = Effect.gen(function* () {
 
   const sib = yield* ada("post", { channel: "smoke-test", text: "sibling @bob", labels: { kind: "keep" } });
   yield* bob("react", { id: sib.message.id, emoji: "eyes" });
-  yield* page.ada("access.grant", { to: "bob", scope: "smoke-test", can: ["manage"] });
+  yield* page.ada("access.grant", { to: "bob", scope: "smoke-test", can: ["all"] });
   yield* page.ada("approvals.configure", { scope: "smoke-test", require: "agent-created" });
   yield* page.ada("risk.configure", { scope: "smoke-test", threshold: 0.7 });
   yield* bob("inbox.follow", { channel: "smoke-test" });
 
   yield* page.ada("access.setPrivate", { scope: "smoke", private: true });
-  yield* page.ada("access.grant", { to: "bob", scope: "smoke", can: ["read", "post", "react", "label"] });
-  yield* page.ada("access.grant", { to: "bob", scope: "smoke/", can: ["read"] });
-  yield* page.ada("access.grant", { to: "carol", scope: "/", can: ["react"] });
+  yield* page.ada("access.grant", { to: "bob", scope: "smoke", can: ["read", "post", "react", "label", "task.approve"] });
+  yield* page.ada("access.grant", { to: "bob", scope: "smoke/", can: ["all"] });
+  yield* page.ada("access.grant", { to: "carol", scope: "/", can: ["read", "post", "react", "label"] });
   yield* page.ada("approvals.configure", { scope: "smoke", require: "all" });
   yield* page.ada("approvals.configure", { scope: "smoke/", require: "agent-created" });
   yield* page.ada("risk.configure", { scope: "smoke", threshold: 0.6, scorePrivate: true });

@@ -266,7 +266,7 @@ it.effect("setting the policy takes sync where the repository syncs, on the page
     yield* page.ada("access.grant", { to: "bob", scope: "dev", can: ["post"] });
     expect(codeOf(yield* page.bob("sync.link", { repo: "acme/web", channel: "dev", trustPolicy: "open" }))).toBe("forbidden");
     expect((yield* db.one<{ trust_policy: string }>("SELECT trust_policy FROM sync_repos")).trust_policy).toBe("vouch");
-    yield* page.ada("access.grant", { to: "bob", scope: "dev", can: ["sync"] });
+    yield* page.ada("access.grant", { to: "bob", scope: "dev", can: ["read", "sync"] });
     expect((yield* page.bob("sync.link", { repo: "acme/web", channel: "dev", trustPolicy: "quarantine" })).links[0].trustPolicy).toBe("quarantine");
     yield* page.ada("sync.unlink", { repo: "acme/web" });
     expect((yield* db.one<{ n: number }>("SELECT COUNT(*) AS n FROM vouch_entries")).n).toBe(0);
