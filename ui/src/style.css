@@ -10,8 +10,21 @@
   body {
     margin: 0;
   }
-  /* The page behind a modal (a dialog, the nav drawer) doesn't scroll. */
+  /* Hiding the page's scrollbar under a modal doesn't shift it sideways. */
+  html {
+    scrollbar-gutter: stable;
+  }
+  /*
+   * The page behind a modal (a dialog, the nav drawer) doesn't scroll: not by
+   * wheel, trackpad momentum or rubber-banding, or touch. The browser already
+   * makes it inert to clicks and focus.
+   */
   html:has(dialog:modal) {
     overflow: hidden;
+    overscroll-behavior: none;
+  }
+  /* A scroll inside a modal (its body, a textarea) stops at its edge instead of passing to the page. */
+  dialog:modal {
+    overscroll-behavior: contain;
   }
 }
