@@ -317,3 +317,18 @@ it.effect("an empty board says it can be restored into", () =>
     expect(yield* page.ada("backups.status")).toMatchObject({ linked: false, canRestore: true });
   }).pipe(Effect.scoped),
 );
+
+it.effect("uploads nobody attached don't keep a board from being restored into, and the restore removes them", () =>
+  Effect.gen(function* () {
+    const { board } = yield* seeded;
+    const bytes = (yield* download(board, "ada")).bytes;
+    const fresh = yield* makeBoard();
+    const { page } = yield* crew(fresh, "ada");
+    const stray = yield* agentOf(fresh, "ada")("files.upload", { name: "stray.bin", base64: btoa("left over") });
+    const db = makeDb(fresh.sql);
+    expect(yield* page.ada("backups.status")).toMatchObject({ canRestore: true });
+    expect((yield* restore(fresh, "ada", bytes as BodyInit)).status).toBe(200);
+    expect(yield* db.all("SELECT id FROM files WHERE id = ?", stray.id)).toEqual([]);
+    expect(codeOf(yield* agentOf(fresh, "ada")("files.download", { id: stray.id }))).toBe("file_not_found");
+  }).pipe(Effect.scoped),
+);

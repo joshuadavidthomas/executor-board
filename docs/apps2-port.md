@@ -417,8 +417,9 @@ Nothing below has run on Executor Cloud. Every phase deferred these checks to th
 
 **Backups** (src/backup/, after the port)
 
-- [ ] Linking the `backups` account with an R2 key scoped to one bucket passes its check, which writes `board/.linked`.
-- [ ] **Copy now** on Settings lands `board/<time>.json.gz` in the bucket, and the nightly job does at 03:00 UTC (one wake a night).
+- [x] Linking the `backups` account with an R2 key scoped to one bucket passes its check, which writes `board/.linked` (2026-12-21).
+- [x] **Copy now** on Settings lands `board/<time>.json.gz` in the bucket: a valid 146 KB archive, schema 8 (2026-12-21).
+- [ ] The nightly job copies at 03:00 UTC (one wake a night).
 - [ ] **Download the board** saves the archive through the app's address (a `GET` with the person's session, as the page's calls have).
 - [ ] Restoring a downloaded archive into a copy of the app (`executor apps copy` starts with no data) brings the board back, and fits the 10 s and 20 s transaction limits at the board's size.
 

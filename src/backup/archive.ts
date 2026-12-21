@@ -185,12 +185,13 @@ const parse = (db: Db, text: string): Effect.Effect<Archive, BoardError> =>
     return { ...(raw as unknown as Archive), files: files as Archive["files"] };
   });
 
-/** Whether the board holds anything a restore would replace: a channel, a message or a file. */
+/**
+ * Whether the board holds anything a restore would replace: a channel or a
+ * message. Uploads nobody attached don't count; the sweep removes them in a
+ * day anyway, and a restore removes them now.
+ */
 const holdsData = (db: Db) =>
-  Effect.map(
-    db.one<{ n: number }>("SELECT (SELECT count(*) FROM channels) + (SELECT count(*) FROM messages) + (SELECT count(*) FROM files) AS n"),
-    (r) => r.n > 0,
-  );
+  Effect.map(db.one<{ n: number }>("SELECT (SELECT count(*) FROM channels) + (SELECT count(*) FROM messages) AS n"), (r) => r.n > 0);
 
 export const notEmpty = () =>
   boardError("board_not_empty", "A restore goes into an empty board, and this one has channels or messages. Restore into a new copy of the app instead.");
@@ -223,10 +224,12 @@ export const importArchive = (
       yield* Effect.orDie(fs.writeFile(file.path, decoded.success));
       written.push(file.path);
     }
-    const rows = yield* db
+    const { counts: rows, leftover } = yield* db
       .transaction(
         Effect.gen(function* () {
           yield* requireEmpty(db);
+          // Uploads nobody attached go with the rest; their bytes are removed after the commit.
+          const leftover = (yield* db.all<{ path: string }>("SELECT path FROM file_parts")).map((p) => p.path);
           const counts: Record<string, number> = {};
           for (const table of TABLES) yield* db.run(`DELETE FROM ${table}`);
           for (const table of TABLES) {
@@ -253,10 +256,12 @@ export const importArchive = (
               now,
             );
           }
-          return counts;
+          return { counts, leftover };
         }),
       )
       .pipe(Effect.tapError(() => Effect.forEach(written, (path) => Effect.ignore(fs.remove(path)), { discard: true })));
+    const kept = new Set(written);
+    yield* Effect.forEach(leftover.filter((path) => !kept.has(path)), (path) => Effect.ignore(fs.remove(path)), { discard: true });
     yield* scoreQueued(db, scorer);
     return { exportedAt: archive.exportedAt, exportedBy: archive.exportedBy, rows, files: written.length };
   });
