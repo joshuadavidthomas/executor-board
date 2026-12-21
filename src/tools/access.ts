@@ -11,10 +11,14 @@ import {
   can,
   canManageScope,
   covers,
+  holdsOnScope,
+  isBoardOwner,
   isPrivate,
   loadAccess,
   permissionsIn,
   validateScope,
+  type Access,
+  type Permission,
 } from "../access.ts";
 import type { Db } from "../db.ts";
 import { BoardFailure, boardError, pure, type BoardError } from "../errors.ts";
@@ -29,15 +33,20 @@ const Permissions = Schema.Array(Schema.String.annotate({ description: `${PERMIS
 
 export const List = Tool.make("access.list", {
   description:
-    "Show who can do what: private scopes and grants on scopes you can see, and which scopes you can manage. Channels are open to every member unless a private scope covers them.",
+    "Show who can do what: private scopes and grants, and which scopes you can manage. Takes `manage` on `/`. Channels are open to every member unless a private scope covers them.",
   parameters: Schema.Struct({ scope: opt(Schema.String.annotate({ description: "Only grants that cover this channel or subtree" })) }),
   success: S.AccessList,
   failure: BoardFailure,
 }).annotate(Tool.Readonly, true);
 
 export const Check = Tool.make("access.check", {
-  description: "What you (or your `as` profile, which uses your access) can do in a channel, including the task permissions.",
-  parameters: Schema.Struct({ channel: Schema.String, as: ReadAsField }),
+  description:
+    "What you (or your `as` profile, which uses your access) can do in a channel, including the task permissions. Pass `for` to explain another member's access (takes `manage` on `/`).",
+  parameters: Schema.Struct({
+    channel: Schema.String,
+    as: ReadAsField,
+    for: opt(Schema.String.annotate({ description: "Member handle or id to explain; takes `manage` on `/`. Omit to check your own." })),
+  }),
   success: S.Check,
   failure: BoardFailure,
 }).annotate(Tool.Readonly, true);
@@ -147,9 +156,8 @@ function relevantTo(filter: string | null, scope: string): boolean {
   return base === null ? true : covers(scope, base) || (filter.endsWith("/") && covers(filter, scopeBase(scope) ?? ""));
 }
 
-const accessList = (db: Db, actor: Actor, scopeFilter?: string) =>
+const buildAccessList = (db: Db, access: Access, scopeFilter?: string) =>
   Effect.gen(function* () {
-    const access = yield* loadAccess(db, actor);
     const filter = scopeFilter ? yield* pure(() => validateScope(scopeFilter)) : null;
     const visible = (scope: string) => {
       const base = scopeBase(scope);
@@ -169,17 +177,36 @@ const accessList = (db: Db, actor: Actor, scopeFilter?: string) =>
     };
   });
 
-export const list = (db: Db, input: Tool.Parameters<typeof List>) => readAs(db, {}, (actor) => accessList(db, actor, input.scope));
+const accessList = (db: Db, actor: Actor, scopeFilter?: string) =>
+  Effect.flatMap(loadAccess(db, actor), (access) => buildAccessList(db, access, scopeFilter));
+
+export const list = (db: Db, input: Tool.Parameters<typeof List>) =>
+  readAs(db, {}, (actor) =>
+    Effect.gen(function* () {
+      const access = yield* loadAccess(db, actor);
+      if (!canManageScope(access, "/")) {
+        return yield* boardError("forbidden", "Listing the board's grants takes `manage` on `/`.");
+      }
+      return yield* buildAccessList(db, access, input.scope);
+    }),
+  );
 
 export const check = (db: Db, input: Tool.Parameters<typeof Check>) =>
   readAs(db, input, (actor) =>
     Effect.gen(function* () {
       const channel = yield* pure(() => validateChannel(input.channel));
-      const access = yield* loadAccess(db, actor);
-      const perms: string[] = permissionsIn(access, channel);
+      let targetAccess = yield* loadAccess(db, actor);
+      if (input.for !== undefined) {
+        if (!canManageScope(targetAccess, "/")) {
+          return yield* boardError("forbidden", "Checking someone else's access takes `manage` on `/`.");
+        }
+        const target = yield* principalFor(db, input.for);
+        targetAccess = yield* loadAccess(db, target.id);
+      }
+      const perms: string[] = permissionsIn(targetAccess, channel);
       // Changing privacy or grants is decided per scope; report the channel's own.
-      if (!perms.includes("manage") && canManageScope(access, channel)) perms.push("manage");
-      return { channel, private: isPrivate(access, channel), can: perms };
+      if (!perms.includes("manage") && canManageScope(targetAccess, channel)) perms.push("manage");
+      return { channel, private: isPrivate(targetAccess, channel), can: perms };
     }),
   );
 
@@ -221,8 +248,26 @@ export const grant = (db: Db, input: Tool.Parameters<typeof Grant>) =>
   changeAccess(db, input, (actor, scope, now) =>
     Effect.gen(function* () {
       const grantee = yield* principalFor(db, input.to);
+      const requested = yield* permissionList(input.can);
+      const access = yield* loadAccess(db, actor);
+      const missing: string[] = [];
+      for (const p of requested) {
+        if (p === "all") {
+          const lacks = PERMISSIONS.filter((perm) => !holdsOnScope(access, scope, perm));
+          if (lacks.length > 0) missing.push(`all (missing ${lacks.join(", ")})`);
+        } else if (!holdsOnScope(access, scope, p as Permission)) {
+          missing.push(p);
+        }
+      }
+      if (missing.length > 0) {
+        const where = scope === "/" ? "the board" : scope;
+        return yield* boardError(
+          "forbidden",
+          `You can't grant ${missing.join(", ")} on ${where} because you don't hold that across the whole scope.`,
+        );
+      }
       const added: string[] = [];
-      for (const permission of yield* permissionList(input.can)) {
+      for (const permission of requested) {
         const wrote = yield* db.changed(
           "INSERT OR IGNORE INTO grants (principal, scope, permission, granted_by, created_at) VALUES (?, ?, ?, ?, ?)",
           grantee.id,
@@ -288,7 +333,13 @@ export const setPrivate = (db: Db, input: Tool.Parameters<typeof SetPrivate>) =>
     input,
     (actor, scope, now) =>
       Effect.gen(function* () {
-        if (input.private) return yield* makePrivate(db, actor, scope, now);
+        if (input.private) {
+          const access = yield* loadAccess(db, actor);
+          if (!isBoardOwner(access) || !canManageScope(access, "/")) {
+            return yield* boardError("forbidden", "Only a board owner or admin can close a channel or subtree to everyone.");
+          }
+          return yield* makePrivate(db, actor, scope, now);
+        }
         if ((yield* db.changed("DELETE FROM private_scopes WHERE scope = ?", scope)) > 0) {
           yield* appendEvent(db, { type: "access.private", actor, channel: scopeBase(scope), payload: { scope, private: false } }, now);
         }

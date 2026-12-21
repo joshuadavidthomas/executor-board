@@ -3,7 +3,7 @@
  * delete records. Runs inside the change's transaction.
  */
 import { Effect } from "effect";
-import { can, loadAccess, requireAccess, type Permission } from "./access.ts";
+import { can, isBoardOwner, loadAccess, requireAccess, type Permission } from "./access.ts";
 import type { Db } from "./db.ts";
 import { boardError, type BoardError } from "./errors.ts";
 import { getMessageRow, type MessageRow } from "./hydrate.ts";
@@ -39,13 +39,15 @@ export const writableRow = (db: Db, actor: Actor, id: string, ifRevision?: numbe
 
 /**
  * A message `actor` may delete: one they may change, or anyone's in a channel
- * they manage, as themselves (the spec's moderation). Editing stays author-only.
+ * where a board owner has `manage`, as themselves (the spec's moderation).
+ * Editing stays author-only.
  */
 export const deletableRow = (db: Db, actor: Actor, id: string, ifRevision?: number) =>
   Effect.gen(function* () {
     const row = yield* getMessageRow(db, id);
     if (canModify(actor, row.author) || actor.profile !== null) return yield* writableRow(db, actor, id, ifRevision);
-    if (!can(yield* loadAccess(db, actor), row.channel, "manage")) return yield* writableRow(db, actor, id, ifRevision);
+    const access = yield* loadAccess(db, actor);
+    if (!isBoardOwner(access) || !can(access, row.channel, "manage")) return yield* writableRow(db, actor, id, ifRevision);
     const live = yield* liveRow(db, actor, id, "read");
     yield* requireRevision(live, ifRevision);
     return live;

@@ -17,11 +17,11 @@ function scopesOf(channels: readonly { path: string }[]): string[] {
   return [...out].sort((a, b) => (a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)));
 }
 
-/** Whether you manage `scope`: `/` by the board's access list, a channel or subtree by its base channel. */
+/** Whether you manage `scope`: `/` from the overview, a channel or subtree by its base channel. */
 function useManages(scope: string): boolean | undefined {
-  const board = useLive(live.access("/"), scope === "/");
+  const overview = useLive(live.overview(), scope === "/");
   const check = useLive(live.check(scope.replace(/\/$/, "")), scope !== "/");
-  return scope === "/" ? board.data?.canManage.includes("/") : check.data?.can.includes("manage");
+  return scope === "/" ? overview.data?.canManageBoard : check.data?.can.includes("manage");
 }
 
 /** The approval and risk policies that apply to a scope, which you can change where you manage it. */

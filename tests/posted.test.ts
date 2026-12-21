@@ -88,7 +88,7 @@ it.effect("a task's new root announces once; making a task of a thread doesn't a
 it.effect("a private channel's message goes to each member who can read it, by name, and to no one else", () =>
   Effect.gen(function* () {
     const { board, ada, bob, cy, page, posted } = yield* setup;
-    yield* ada("channels.create", { path: "secret", private: true });
+    yield* page.ada("channels.create", { path: "secret", private: true });
     yield* page.ada("access.grant", { to: "bob", scope: "secret", can: ["read", "post"] });
     const m = yield* bob("post", { channel: "secret", text: "the incident timeline", as: "scribe" });
     const events = yield* posted;

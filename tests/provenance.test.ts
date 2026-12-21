@@ -6,7 +6,7 @@ import { Effect } from "effect";
 import { provenanceOf } from "../src/hydrate.ts";
 import { BOARD_ACTOR } from "../src/identity.ts";
 import { encodeCursor } from "../src/log.ts";
-import { call, codeOf, crew, makeBoard } from "./harness.ts";
+import { call, callAsPage, codeOf, crew, makeBoard } from "./harness.ts";
 
 it.effect("a board post names the member, or their profile, that wrote it", () =>
   Effect.gen(function* () {
@@ -61,7 +61,7 @@ it.effect("every write is logged in order, and a message's cursor is its place i
 it.effect("a refused write leaves nothing behind, not even the profile it named", () =>
   Effect.gen(function* () {
     const board = yield* makeBoard();
-    yield* call(board, "channels.create", { path: "secret", private: true, asUser: true }, "ada");
+    yield* callAsPage(board, "channels.create", { path: "secret", private: true }, "ada");
     const before = yield* board.sql<{ n: number }>`SELECT (SELECT count(*) FROM actors) + (SELECT count(*) FROM events) AS n`;
     const refused = yield* call(board, "post", { channel: "secret", text: "let me in", as: "sneaky" }, "bob");
     expect(codeOf(refused)).toBe("forbidden");

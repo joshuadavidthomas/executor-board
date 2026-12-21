@@ -88,4 +88,6 @@ export const Overview = Schema.Struct({
   ),
   unread: Schema.Finite,
   tasks: Schema.Record(Schema.String, Schema.Finite),
+  canManageBoard: opt(Schema.Boolean),
+  isOwner: opt(Schema.Boolean),
 });

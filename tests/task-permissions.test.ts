@@ -110,7 +110,7 @@ it.effect("labels on tasks take `label`, and keys name one plan", () =>
   Effect.gen(function* () {
     const board = yield* makeBoard();
     const { ada, bob, page } = yield* crew(board, "ada", "bob");
-    yield* ada("channels.create", { path: "secret", private: true });
+    yield* page.ada("channels.create", { path: "secret", private: true });
     yield* page.ada("access.grant", { to: "bob", scope: "secret", can: ["read", "post", "task.create"] });
     expect(codeOf(yield* bob("tasks.create", { channel: "secret", text: "t", labels: { k: "v" } }))).toBe("forbidden");
     expect(codeOf(yield* bob("tasks.createMany", { channel: "secret", tasks: [{ text: "t", labels: { k: "v" } }] }))).toBe("forbidden");
@@ -133,8 +133,8 @@ it.effect("labels on tasks take `label`, and keys name one plan", () =>
 it.effect("a prerequisite in a channel you can't read shows as hidden, and can't be named", () =>
   Effect.gen(function* () {
     const board = yield* makeBoard();
-    const { ada, bob } = yield* crew(board, "ada", "bob");
-    yield* ada("channels.create", { path: "secret", private: true });
+    const { ada, bob, page } = yield* crew(board, "ada", "bob");
+    yield* page.ada("channels.create", { path: "secret", private: true });
     yield* bob("channels.create", { path: "lobby" });
     const secretTask = yield* ada("tasks.create", { channel: "secret", text: "secret work" });
     expect(codeOf(yield* bob("tasks.create", { channel: "lobby", text: "t", needs: [secretTask.id] }))).toBe("forbidden");

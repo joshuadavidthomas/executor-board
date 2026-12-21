@@ -6,8 +6,9 @@ import type { Db } from "../db.ts";
 import { BoardFailure, boardError, pure } from "../errors.ts";
 import { getMessageRow, hydrateOne } from "../hydrate.ts";
 import type { Actor } from "../identity.ts";
-import { findIdempotent, insertMessage, requirePost, startThread, type Written } from "../messages.ts";
+import { requireAccess } from "../access.ts";
 import * as S from "../shapes.ts";
+import { findIdempotent, insertMessage, requirePost, startThread, type Written } from "../messages.ts";
 import { queueOutbound } from "../sync/outbound.ts";
 import { described } from "../shapes.ts";
 import { validateChannel } from "../validate.ts";
@@ -92,9 +93,14 @@ export const reply = (db: Db, input: Tool.Parameters<typeof Reply>) =>
   transactAs(db, input, (actor, now) =>
     Effect.gen(function* () {
       const target = yield* getMessageRow(db, input.id);
+      const access = yield* requireAccess(db, actor, target.channel, "read");
+      yield* requirePost(db, actor, target.channel, input.labels, access);
       const root = target.re ?? target.id;
       const rootRow = target.re ? yield* getMessageRow(db, root) : target;
-      yield* requirePost(db, actor, rootRow.channel, input.labels);
+      if (rootRow.channel !== target.channel) {
+        const rootAccess = yield* requireAccess(db, actor, rootRow.channel, "read", access);
+        yield* requirePost(db, actor, rootRow.channel, input.labels, rootAccess);
+      }
       // A retry of a reply that landed returns it, even when the thread moved on since.
       const retried = yield* findIdempotent(db, actor, input.idempotencyKey, { channel: rootRow.channel, re: root });
       if (input.after && !retried) yield* requireNewest(db, root, input.after);

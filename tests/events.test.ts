@@ -9,7 +9,7 @@ const setup = Effect.gen(function* () {
   const board = yield* makeBoard();
   const c = yield* crew(board, "ada", "bob");
   yield* c.ada("channels.create", { path: "general" });
-  yield* c.ada("channels.create", { path: "secret", private: true });
+  yield* c.page.ada("channels.create", { path: "secret", private: true });
   yield* c.page.ada("access.grant", { to: "bob", scope: "secret", can: ["read", "post"] });
   yield* c.page.ada("access.grant", { to: "bob", scope: "general", can: ["task.create", "task.assign"] });
   return { board, db: makeDb(board.sql), ...c };

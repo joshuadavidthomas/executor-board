@@ -9,7 +9,7 @@
  * transaction.
  */
 import { Effect } from "effect";
-import { hiddenChannels, loadAccess, requireAccess, visibleActorClause } from "./access.ts";
+import { hiddenChannels, loadAccess, requireAccess, visibleActorClause, type Access } from "./access.ts";
 import type { Db } from "./db.ts";
 import { boardError, pure, type BoardError } from "./errors.ts";
 import { attachFiles } from "./files.ts";
@@ -75,14 +75,15 @@ export const findIdempotent = (
         `The idempotency key "${key}" already posted in another ${where.re === null ? "channel or thread" : "thread"}; use a new key for a new write.`,
       );
     }
-    yield* requireAccess(db, actor, existing.channel, "read");
+    const access = yield* requireAccess(db, actor, existing.channel, "post");
+    if (where.re !== null) yield* requireAccess(db, actor, existing.channel, "read", access);
     return existing.id;
   });
 
 /** Posting takes `post` in the channel; setting labels takes `label` too. */
-export const requirePost = (db: Db, actor: Actor, channel: string, labels?: Readonly<Record<string, string>>) =>
+export const requirePost = (db: Db, actor: Actor, channel: string, labels?: Readonly<Record<string, string>>, loaded?: Access) =>
   Effect.gen(function* () {
-    const access = yield* requireAccess(db, actor, channel, "post");
+    const access = yield* requireAccess(db, actor, channel, "post", loaded);
     if (Object.keys(labels ?? {}).length) yield* requireAccess(db, actor, channel, "label", access);
   });
 

@@ -12,7 +12,7 @@ const setup = Effect.gen(function* () {
   const c = yield* crew(board, "ada", "bob", "cy");
   yield* c.ada("channels.create", { path: "general" });
   yield* c.bob("channels.create", { path: "lobby" });
-  expect((yield* c.ada("channels.create", { path: "secret", private: true })).private).toBe(true);
+  expect((yield* c.page.ada("channels.create", { path: "secret", private: true })).private).toBe(true);
   return { board, db: makeDb(board.sql), ...c };
 });
 

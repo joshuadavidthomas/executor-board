@@ -143,7 +143,7 @@ it.effect("with no classifier linked: shadow scopes keep nothing, enforced ones 
 it.effect("private channels are scored only with scorePrivate", () =>
   Effect.gen(function* () {
     const { ada, page, row, label } = yield* setup;
-    yield* ada("channels.create", { path: "secret", private: true });
+    yield* page.ada("channels.create", { path: "secret", private: true });
     const hidden = yield* ada("tasks.create", { channel: "secret", text: "private work" });
     expect([yield* row(hidden.id), yield* label(hidden.id)]).toEqual([undefined, undefined]);
     yield* page.ada("risk.configure", { scope: "secret", scorePrivate: true });
@@ -245,7 +245,7 @@ it.effect("turning enforcement off releases a held message at its next score, wh
 it.effect("a held message in a private channel is released to each member who can read it", () =>
   Effect.gen(function* () {
     const { board, ada, page, drain } = yield* setup;
-    yield* ada("channels.create", { path: "vault", private: true });
+    yield* page.ada("channels.create", { path: "vault", private: true });
     yield* page.ada("risk.configure", { scope: "vault", enforce: true, scorePrivate: true });
     yield* page.ada("access.grant", { to: "bob", scope: "vault", can: ["read"] });
     const task = yield* ada("tasks.create", { channel: "vault", text: "Renew the certificates" });

@@ -16,8 +16,10 @@ export function ChannelView({ channel }: { channel: string }) {
   const { data, pending, error } = useLive(live.channel(channel));
   const subtree = channel.endsWith("/");
   const check = useLive(live.check(channel.replace(/\/$/, "")));
+  const overview = useLive(live.overview());
   const canPost = check.data === undefined || check.data.can.includes("post");
   const manages = !subtree && (check.data?.can.includes("manage") ?? false);
+  const managesBoard = overview.data?.canManageBoard ?? false;
   const threads = data?.threads ?? [];
   // `board.task` says only the state; these say which open tasks still wait for an approval.
   const unapproved = new Set((useLive(live.unapproved(channel)).data ?? []).map((t) => t.id));
@@ -36,6 +38,7 @@ export function ChannelView({ channel }: { channel: string }) {
         threads={data ? threads.length : undefined}
         isPrivate={check.data?.private ?? false}
         manages={manages}
+        canListAccess={manages && managesBoard}
       />
       <Column>
         {!subtree && canPost && (
@@ -67,11 +70,13 @@ function ChannelHeader({
   threads,
   isPrivate,
   manages,
+  canListAccess,
 }: {
   channel: string;
   threads: number | undefined;
   isPrivate: boolean;
   manages: boolean;
+  canListAccess: boolean;
 }) {
   const follows = useLive(live.follows());
   const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
@@ -102,7 +107,7 @@ function ChannelHeader({
       }
       actions={
         <>
-          {manages && (
+          {canListAccess && (
             <Button kind="ghost" opens={access}>
               Access
             </Button>
@@ -118,7 +123,7 @@ function ChannelHeader({
               ]}
             />
           )}
-          {manages && <AccessDialog channel={channel} id={access} />}
+          {canListAccess && <AccessDialog channel={channel} id={access} />}
           {manages && <DeleteChannelDialog channel={channel} id={deleting} />}
         </>
       }

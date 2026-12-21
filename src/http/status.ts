@@ -19,6 +19,8 @@ const CONFLICT = new Set([
   "message_deleted",
   "handle_taken",
   "last_admin",
+  "channel_exists",
+  "channel_granted",
   "channel_has_children",
   "task_dependents",
   "approval_required",

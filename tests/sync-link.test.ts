@@ -70,7 +70,7 @@ it.effect("who sees and changes a link: sync where it syncs, read to see it", ()
   Effect.gen(function* () {
     const { board } = yield* makeGitHubBoard();
     const { ada, bob, page } = yield* crew(board, "ada", "bob");
-    yield* ada("channels.create", { path: "secret", private: true });
+    yield* page.ada("channels.create", { path: "secret", private: true });
     yield* page.ada("sync.link", { repo: "acme/web", channel: "secret" });
     expect((yield* ada("sync.list", {})).links).toHaveLength(1);
     expect((yield* bob("sync.list", {})).links).toEqual([]);

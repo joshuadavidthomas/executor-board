@@ -32,7 +32,7 @@ export const Edit = Tool.make("edit", {
 
 export const Remove = Tool.make("remove", {
   description:
-    "Delete a message, leaving a tombstone; replies stay. You can delete your own (or your profiles'); a member who manages the channel, calling as themselves, can delete anyone's. The tombstone's `deletedBy` names whoever deleted someone else's message. Its files stay downloadable by their uploader and those who read every channel.",
+    "Delete a message, leaving a tombstone; replies stay. You can delete your own (or your profiles'); a board owner/admin with `manage` in the channel, calling as themselves, can delete anyone's. The tombstone's `deletedBy` names whoever deleted someone else's message. Its files stay downloadable by their uploader and those who read every channel.",
   parameters: Schema.Struct({
     id: Schema.String,
     ifRevision: opt(described(Schema.Finite, "Delete only while the message is at this revision; else `revision_conflict`")),

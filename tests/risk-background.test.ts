@@ -79,7 +79,7 @@ it("reads Clef's answer bare or in Cloudflare's envelope, and says why one isn't
 
 it.effect("a failed attempt backs off on the workflow's durable clock; after five it's failed, and risk.rescore tries again", () =>
   Effect.gen(function* () {
-    const { board, clef, ada, bob, row, label } = yield* setup();
+    const { board, clef, ada, bob, page, row, label } = yield* setup();
     clef.state.failing = true;
     const flaky = yield* ada("tasks.create", { channel: "work", text: "Bump the dependency" });
     yield* board.settle;
@@ -108,7 +108,7 @@ it.effect("a failed attempt backs off on the workflow's durable clock; after fiv
     expect(yield* row(flaky.id)).toMatchObject({ status: "scored", attempts: 1 });
     expect(yield* label(flaky.id)).toBe("low");
 
-    yield* ada("channels.create", { path: "secret", private: true });
+    yield* page.ada("channels.create", { path: "secret", private: true });
     const hidden = yield* ada("tasks.create", { channel: "secret", text: "private work" });
     expect(codeOf(yield* ada("risk.rescore", { id: hidden.id }))).toBe("not_scorable");
     yield* ada("remove", { id: flaky.id });

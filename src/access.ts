@@ -76,6 +76,8 @@ export type Access = {
   principal: string;
   privateScopes: string[];
   grants: Grant[];
+  /** The principal's organization role (from its session or `actors.org_role`), or null if none. */
+  orgRole?: string | null;
 };
 
 /**
@@ -88,7 +90,7 @@ export const loadAccess = (db: Db, actorOrPrincipal: Actor | string): Effect.Eff
     const principal = typeof actorOrPrincipal === "string" ? principalOf(actorOrPrincipal) : actorOrPrincipal.principal;
     const role =
       typeof actorOrPrincipal === "string"
-        ? (yield* db.first<{ org_role: string | null }>("SELECT org_role FROM actors WHERE id = ?", principal))?.org_role
+        ? ((yield* db.first<{ org_role: string | null }>("SELECT org_role FROM actors WHERE id = ?", principal))?.org_role ?? null)
         : actorOrPrincipal.orgRole;
     const privateScopes = yield* db.all<{ scope: string }>("SELECT scope FROM private_scopes");
     const grants = yield* db.all<Grant>("SELECT scope, permission FROM grants WHERE principal = ?", principal);
@@ -96,8 +98,21 @@ export const loadAccess = (db: Db, actorOrPrincipal: Actor | string): Effect.Eff
       principal,
       privateScopes: privateScopes.map((r) => r.scope),
       grants: [...grants, ...(yield* creatorGrants(db, principal)), ...roleGrants(role)],
+      orgRole: role,
     };
   });
+
+/**
+ * Whether the principal is a board owner/admin: an organization owner or admin
+ * (their Executor role), or — when the host sends no role — someone who
+ * manages the whole board (`/`).
+ */
+export function isBoardOwner(access: Access): boolean {
+  if (access.principal === "board") return true;
+  if (access.orgRole === "owner" || access.orgRole === "admin") return true;
+  if (access.orgRole === "member") return false;
+  return canManageScope(access, "/");
+}
 
 /** An organization owner or admin holds `all` on the board. */
 export const roleGrants = (role: string | null | undefined): Grant[] =>
@@ -127,7 +142,9 @@ export function can(access: Access, channel: string, permission: Permission): bo
   // The board itself (lease sweeps) acts everywhere.
   if (access.principal === "board") return true;
   const granted = access.grants.some(
-    (g) => (g.permission === permission || g.permission === "all") && covers(g.scope, channel),
+    (g) =>
+      (g.permission === permission || g.permission === "all" || (permission === "sync" && g.permission === "manage")) &&
+      covers(g.scope, channel),
   );
   if (granted) return true;
   return MEMBER_DEFAULTS.includes(permission) && !isPrivate(access, channel);
@@ -176,11 +193,40 @@ export function canManageScope(access: Access, scope: string): boolean {
 }
 
 /** Whether a grant's scope covers every channel a scope can ever hold, including ones not created yet. */
-function coversWhole(grantScope: string, scope: string): boolean {
+export function coversWhole(grantScope: string, scope: string): boolean {
   if (grantScope === "/") return true;
   if (!scope.endsWith("/")) return covers(grantScope, scope);
   // A subtree is covered whole only by the same or a wider subtree.
   return grantScope.endsWith("/") && covers(grantScope, scope.slice(0, -1));
+}
+
+/** Whether two scopes can both cover some channel path. */
+function scopesOverlap(a: string, b: string): boolean {
+  if (a === "/" || b === "/") return true;
+  if (a.endsWith("/") && b.endsWith("/")) return covers(a, b.slice(0, -1)) || covers(b, a.slice(0, -1));
+  if (a.endsWith("/")) return covers(a, b);
+  if (b.endsWith("/")) return covers(b, a);
+  return a === b;
+}
+
+/**
+ * Whether the principal holds `permission` across every channel `scope` can
+ * ever hold. Member defaults hold everywhere not covered by a private scope;
+ * `manage` implies `sync`.
+ */
+export function holdsOnScope(access: Access, scope: string, permission: Permission): boolean {
+  if (access.principal === "board") return true;
+  const grantMatches = (g: Grant, target: string) =>
+    (g.permission === permission || g.permission === "all" || (permission === "sync" && g.permission === "manage")) &&
+    coversWhole(g.scope, target);
+  if (access.grants.some((g) => grantMatches(g, scope))) return true;
+  if (!MEMBER_DEFAULTS.includes(permission)) return false;
+  return access.privateScopes.every((priv) => {
+    if (!scopesOverlap(priv, scope)) return true;
+    // Two overlapping scopes are always nested: check the narrower one.
+    const narrowed = coversWhole(priv, scope) ? scope : priv;
+    return access.grants.some((g) => grantMatches(g, narrowed));
+  });
 }
 
 /**

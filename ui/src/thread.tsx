@@ -87,14 +87,15 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
   );
 }
 
-/** The thread's messages. Members who manage its channel can delete anyone's. */
+/** The thread's messages. Board owners who manage its channel can delete anyone's. */
 function ThreadMessages({ channel, messages, me }: { channel: string; messages: readonly Message[]; me: Actor | undefined }) {
   const check = useLive(live.check(channel));
-  const manages = check.data?.can.includes("manage") ?? false;
+  const overview = useLive(live.overview());
+  const canModerate = (overview.data?.isOwner ?? false) && (check.data?.can.includes("manage") ?? false);
   return (
     <div className="divide-y divide-zinc-950/5 dark:divide-white/5">
       {messages.map((message, i) => (
-        <MessageView key={message.id} message={message} me={me} manages={manages} isRoot={i === 0} />
+        <MessageView key={message.id} message={message} me={me} manages={canModerate} isRoot={i === 0} />
       ))}
     </div>
   );

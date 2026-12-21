@@ -5,10 +5,10 @@
 // with their phases.
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
-import { can, canManageScope, loadAccess } from "../src/access.ts";
+import { can, canManageScope, holdsOnScope, isBoardOwner, loadAccess } from "../src/access.ts";
 import { makeDb } from "../src/db.ts";
 import { BOARD_ACTOR } from "../src/identity.ts";
-import { call, callAsPage, codeOf, makeBoard, type Board } from "./harness.ts";
+import { call, callAsPage, codeOf, makeBoard, routeCall, type Board } from "./harness.ts";
 
 const ME = { asUser: true } as const;
 
@@ -23,7 +23,9 @@ const members = (board: Board) =>
     for (const who of ["ada", "bob", "cy"]) yield* call(board, "handle.set", { handle: who, ...ME }, who);
     // Changing access is page-only: those calls go as the member on the board's page.
     const as = (who: string) => (name: string, args: Record<string, unknown>) =>
-      PAGE_ONLY.has(name) ? callAsPage(board, name, withoutWriter(args), who) : call(board, name, args, who);
+      PAGE_ONLY.has(name) || (name === "channels.create" && args.private === true)
+        ? callAsPage(board, name, withoutWriter(args), who)
+        : call(board, name, args, who);
     return { ada: as("ada"), bob: as("bob"), cy: as("cy") };
   });
 
@@ -107,9 +109,11 @@ it.effect("channels.create and making a scope private don't hand out access", ()
     expect(codeOf(yield* bob("access.setPrivate", { scope: "secret", private: true, ...ME }))).toBe("forbidden");
     expect(codeOf(yield* bob("read", { target: "secret" }))).toBe("forbidden");
     yield* ada("access.revoke", { from: "bob", scope: "secret", ...ME });
-    const mine = yield* bob("channels.create", { path: "bobs-room", private: true, ...ME });
+    // Closing a channel (via channels.create private:true or access.setPrivate private:true) requires owner/board admin.
+    expect(codeOf(yield* bob("channels.create", { path: "bobs-room", private: true, ...ME }))).toBe("forbidden");
+    const mine = yield* ada("channels.create", { path: "adas-room", private: true, ...ME });
     expect(mine.private).toBe(true);
-    expect((yield* bob("access.check", { channel: "bobs-room" })).can).toContain("read");
+    expect((yield* ada("access.check", { channel: "adas-room" })).can).toContain("read");
     expect(codeOf(yield* ada("access.setPrivate", { scope: "/", private: true, ...ME }))).toBe("invalid_scope");
     expect(codeOf(yield* bob("access.grant", { to: "bob", scope: "/", can: ["all"], ...ME }))).toBe("forbidden");
     expect(codeOf(yield* ada("access.revoke", { from: "ada", scope: "/", ...ME }))).toBe("last_admin");
@@ -148,8 +152,19 @@ it.effect("idempotency keys name one write", () =>
     // A key belongs to its actor: the same key as a profile is another write.
     expect((yield* bob("post", { channel: "lobby", text: "once", idempotencyKey: "k1", as: "bot" })).message.id).not.toBe(first.message.id);
     yield* ada("access.grant", { to: "bob", scope: "secret", can: ["read", "post"], ...ME });
-    yield* bob("post", { channel: "secret", text: "s", idempotencyKey: "k3", ...ME });
+    const secPost = yield* bob("post", { channel: "secret", text: "s", idempotencyKey: "k3", ...ME });
+    const secReply = yield* bob("reply", { id: secPost.message.id, text: "sr", idempotencyKey: "k4", ...ME });
     yield* ada("access.revoke", { from: "bob", scope: "secret", can: ["read"], ...ME });
+    // With `post` alone, Bob can still retry his own post idempotency key, edit it, and start new threads.
+    expect((yield* bob("post", { channel: "secret", text: "s", idempotencyKey: "k3", ...ME })).message.id).toBe(secPost.message.id);
+    expect((yield* bob("edit", { id: secPost.message.id, text: "s edited", ...ME })).message.text).toBe("s edited");
+    expect((yield* bob("post", { channel: "secret", text: "new thread", ...ME })).message.id).toMatch(/^msg_/);
+    // Replying (and retrying a reply) requires both `read` and `post`.
+    expect(codeOf(yield* bob("reply", { id: secPost.message.id, text: "no read", ...ME }))).toBe("forbidden");
+    expect(codeOf(yield* bob("reply", { id: secPost.message.id, text: "no read", after: secReply.message.id, ...ME }))).toBe("forbidden");
+    expect(codeOf(yield* bob("reply", { id: secPost.message.id, text: "sr", idempotencyKey: "k4", ...ME }))).toBe("forbidden");
+    // Once `post` is revoked too, retrying the post key fails.
+    yield* ada("access.revoke", { from: "bob", scope: "secret", can: ["post"], ...ME });
     expect(codeOf(yield* bob("post", { channel: "secret", text: "s", idempotencyKey: "k3", ...ME }))).toBe("forbidden");
   }).pipe(Effect.scoped),
 );
@@ -198,5 +213,155 @@ it.effect("access.check and access.list report task permissions, grants and prof
     const list = yield* ada("access.list", { scope: "work" });
     expect(list.grants.find((g: { handle: string; permission: string }) => g.handle === "cy")).toMatchObject({ grantedBy: "ada" });
     expect(list.canManage).toContain("/");
+  }).pipe(Effect.scoped),
+);
+
+it("manage implies sync, holdsOnScope checks whole-scope coverage, and isBoardOwner respects orgRole", () => {
+  const manager = {
+    principal: "user:bob",
+    privateScopes: ["dev/secret"],
+    grants: [
+      { scope: "dev/", permission: "manage" },
+      { scope: "dev/one", permission: "read" },
+      { scope: "solo", permission: "manage" },
+    ],
+    orgRole: "member",
+  };
+  // manage implies sync
+  expect(can(manager, "dev/a", "sync")).toBe(true);
+  expect(can(manager, "solo", "sync")).toBe(true);
+  expect(can(manager, "other", "sync")).toBe(false);
+  // holdsOnScope: subtree manage covers sync on subtree, NOT task.*, read, or post across dev/secret
+  expect(holdsOnScope(manager, "dev/", "sync")).toBe(true);
+  expect(holdsOnScope(manager, "dev/", "post")).toBe(false);
+  expect(holdsOnScope(manager, "dev/open", "post")).toBe(true);
+  expect(holdsOnScope(manager, "dev/", "read")).toBe(false);
+  expect(holdsOnScope(manager, "dev/open", "read")).toBe(true);
+  expect(holdsOnScope(manager, "dev/secret", "read")).toBe(false);
+  expect(holdsOnScope(manager, "dev/", "task.create")).toBe(false);
+  expect(holdsOnScope(manager, "solo", "sync")).toBe(true);
+  expect(holdsOnScope(manager, "dev/", "read")).toBe(false);
+  // With read on dev/secret too, read holds across all of dev/
+  const withSecretRead = { ...manager, grants: [...manager.grants, { scope: "dev/secret", permission: "read" }] };
+  expect(holdsOnScope(withSecretRead, "dev/", "read")).toBe(true);
+  // Exact scope read does not cover a private subtree (only open channels under an exact private scope default to readable)
+  const privSub = {
+    principal: "user:bob",
+    privateScopes: ["dev/one/"],
+    grants: [{ scope: "dev/one", permission: "read" }],
+  };
+  expect(holdsOnScope(privSub, "dev/one/", "read")).toBe(false);
+  expect(holdsOnScope(privSub, "dev/one", "read")).toBe(true);
+  // Narrow scope inside a private subtree is covered by an exact grant there
+  const nestedPriv = {
+    principal: "user:bob",
+    privateScopes: ["vault/"],
+    grants: [{ scope: "vault/a", permission: "read" }],
+  };
+  expect(holdsOnScope(nestedPriv, "vault/a", "read")).toBe(true);
+  expect(holdsOnScope(nestedPriv, "vault/", "read")).toBe(false);
+  // isBoardOwner
+  expect(isBoardOwner({ principal: "user:a", privateScopes: [], grants: [], orgRole: "owner" })).toBe(true);
+  expect(isBoardOwner({ principal: "user:a", privateScopes: [], grants: [], orgRole: "admin" })).toBe(true);
+  expect(isBoardOwner({ principal: "user:a", privateScopes: [], grants: [{ scope: "/", permission: "all" }], orgRole: "member" })).toBe(false);
+  expect(isBoardOwner({ principal: "user:a", privateScopes: [], grants: [{ scope: "/", permission: "all" }], orgRole: null })).toBe(true);
+  expect(isBoardOwner({ principal: "user:a", privateScopes: [], grants: [{ scope: "mod", permission: "manage" }], orgRole: null })).toBe(false);
+});
+
+it.effect("cannot grant more than you have (including all and private subtrees), and manage implies sync", () =>
+  Effect.gen(function* () {
+    const board = yield* makeBoard();
+    const { ada, bob, cy } = yield* members(board);
+    yield* ada("channels.create", { path: "dev/open", ...ME });
+    yield* ada("channels.create", { path: "dev/secret", private: true, ...ME });
+    yield* ada("access.grant", { to: "bob", scope: "dev/", can: ["manage"], ...ME });
+    // manage implies sync in access.check
+    expect((yield* bob("access.check", { channel: "dev/open" })).can).toContain("sync");
+    // bob can grant sync on dev/ (implied by manage) and post on dev/open (open default)
+    expect(codeOf(yield* bob("access.grant", { to: "cy", scope: "dev/", can: ["sync"], ...ME }))).toBeUndefined();
+    expect(codeOf(yield* bob("access.grant", { to: "cy", scope: "dev/open", can: ["post"], ...ME }))).toBeUndefined();
+    // bob cannot grant read on dev/ (because dev/secret is private and bob lacks read there)
+    expect(codeOf(yield* bob("access.grant", { to: "cy", scope: "dev/", can: ["read"], ...ME }))).toBe("forbidden");
+    // bob cannot grant task.claim or all on dev/
+    expect(codeOf(yield* bob("access.grant", { to: "cy", scope: "dev/", can: ["task.claim"], ...ME }))).toBe("forbidden");
+    expect(codeOf(yield* bob("access.grant", { to: "cy", scope: "dev/", can: ["all"], ...ME }))).toBe("forbidden");
+    // Once bob creates a channel and holds manage there, he holds every permission including task.* and can grant all
+    yield* bob("channels.create", { path: "bobs-ch", ...ME });
+    yield* ada("access.grant", { to: "bob", scope: "bobs-ch", can: ["manage"], ...ME });
+    expect(codeOf(yield* bob("access.grant", { to: "cy", scope: "bobs-ch", can: ["all"], ...ME }))).toBeUndefined();
+  }).pipe(Effect.scoped),
+);
+
+it.effect("channels.create private:true is page-only, owner-only, and returns 409 channel_exists / channel_granted", () =>
+  Effect.gen(function* () {
+    const board = yield* makeBoard();
+    const { ada, bob, cy } = yield* members(board);
+    // Agent path refused
+    expect(codeOf(yield* call(board, "channels.create", { path: "agent-priv", private: true, asUser: true }, "ada"))).toBe("page_only");
+    // Existing channel or child -> 409 channel_exists
+    yield* ada("channels.create", { path: "parent/child", ...ME });
+    expect(yield* routeCall(board, "channels.create", { path: "parent/child", private: true }, "ada")).toMatchObject({
+      status: 409,
+      body: { code: "channel_exists" },
+    });
+    expect(yield* routeCall(board, "channels.create", { path: "parent", private: true }, "ada")).toMatchObject({
+      status: 409,
+      body: { code: "channel_exists" },
+    });
+    // Underscore escaping: existing `a_b/sub` does not block `axb`
+    yield* ada("channels.create", { path: "a_b/sub", ...ME });
+    expect(yield* routeCall(board, "channels.create", { path: "axb", private: true }, "ada")).toMatchObject({
+      status: 200,
+      body: { path: "axb", private: true },
+    });
+    // Existing grant reaching path -> 409 channel_granted
+    yield* ada("access.grant", { to: "bob", scope: "sec/", can: ["read"], ...ME });
+    expect(yield* routeCall(board, "channels.create", { path: "sec/ops", private: true }, "ada")).toMatchObject({
+      status: 409,
+      body: { code: "channel_granted" },
+    });
+    // Non-admin `/` grant also blocks with channel_granted
+    yield* ada("access.grant", { to: "cy", scope: "/", can: ["read"], ...ME });
+    expect(yield* routeCall(board, "channels.create", { path: "brand-new", private: true }, "ada")).toMatchObject({
+      status: 409,
+      body: { code: "channel_granted" },
+    });
+    // Revoke cy's `/` read; another admin's `/` all does NOT block
+    yield* ada("access.revoke", { from: "cy", scope: "/", ...ME });
+    yield* ada("access.grant", { to: "cy", scope: "/", can: ["all"], ...ME });
+    expect(yield* routeCall(board, "channels.create", { path: "brand-new", private: true }, "ada")).toMatchObject({
+      status: 200,
+      body: { path: "brand-new", private: true },
+    });
+    // Channel-level manager cannot close a channel, but can reopen it
+    yield* ada("channels.create", { path: "team", ...ME });
+    yield* ada("access.grant", { to: "bob", scope: "team", can: ["manage"], ...ME });
+    expect(codeOf(yield* bob("access.setPrivate", { scope: "team", private: true, ...ME }))).toBe("forbidden");
+    yield* ada("access.setPrivate", { scope: "team", private: true, ...ME });
+    expect(codeOf(yield* bob("access.setPrivate", { scope: "team", private: false, ...ME }))).toBeUndefined();
+    expect((yield* bob("access.check", { channel: "team" })).private).toBe(false);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("access.list and access.check with `for` require manage on /", () =>
+  Effect.gen(function* () {
+    const board = yield* makeBoard();
+    const { ada, bob, cy } = yield* members(board);
+    yield* ada("channels.create", { path: "dev", ...ME });
+    yield* ada("access.grant", { to: "bob", scope: "dev", can: ["manage"], ...ME });
+    // Channel-only manager cannot list board grants or check someone else's access
+    expect(codeOf(yield* bob("access.list", {}))).toBe("forbidden");
+    expect(codeOf(yield* bob("access.list", { scope: "dev" }))).toBe("forbidden");
+    expect(codeOf(yield* bob("access.check", { channel: "dev", for: "cy" }))).toBe("forbidden");
+    // Channel-only manager can still check their own access and see canManageBoard: false in overview
+    expect((yield* bob("access.check", { channel: "dev" })).can).toContain("manage");
+    expect((yield* bob("overview", {})).canManageBoard).toBe(false);
+    expect((yield* ada("overview", {})).canManageBoard).toBe(true);
+    // Board admin can list grants and explain someone else's access
+    expect((yield* ada("access.list", {})).canManage).toContain("/");
+    const explained = yield* ada("access.check", { channel: "dev", for: "bob" });
+    expect(explained.can).toEqual(expect.arrayContaining(["manage", "sync"]));
+    expect(codeOf(yield* ada("access.check", { channel: "dev", for: "bob/bot" }))).toBe("invalid_grantee");
+    expect(codeOf(yield* ada("access.check", { channel: "dev", for: "nobody" }))).toBe("actor_not_found");
   }).pipe(Effect.scoped),
 );

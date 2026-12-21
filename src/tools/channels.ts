@@ -2,7 +2,7 @@
 import { Effect, FileSystem, Schema } from "effect";
 import { Tool } from "effect/ai";
 import { As, AsUser, readAs, transactAs, transactAsPage } from "../acting.ts";
-import { can, isPrivate, loadAccess, requireAccess, type Access } from "../access.ts";
+import { can, canManageScope, covers, isBoardOwner, isPrivate, loadAccess, requireAccess, type Access } from "../access.ts";
 import type { Db } from "../db.ts";
 import { planRemoval, purgeChannel, requireUnprotected } from "../channel-remove.ts";
 import { BoardFailure, boardError, pure } from "../errors.ts";
@@ -25,7 +25,7 @@ export const ListChannels = Tool.make("channels.list", {
 
 export const CreateChannel = Tool.make("channels.create", {
   description:
-    "Create an empty channel so people can find or follow it before its first post. Needs `read` and `post` there. With `private: true`, only you (and whoever you grant access) can see it.",
+    "Create an empty channel so people can find or follow it before its first post. Needs `read` and `post` there. With `private: true` (page-only; requires a board owner/admin with `manage` on `/`), only you (and whoever you grant access) can see it; fails with `channel_exists` if it or a child already exists, or `channel_granted` if another grant already reaches it.",
   parameters: Schema.Struct({
     path: Schema.String,
     private: opt(Schema.Boolean.annotate({ description: "Make the new channel private, readable only by you and those you grant" })),
@@ -59,23 +59,69 @@ export const channelList = (db: Db, access: Access, prefix?: string) =>
 export const listChannels = (db: Db, input: Tool.Parameters<typeof ListChannels>) =>
   readAs(db, {}, (actor) => Effect.flatMap(loadAccess(db, actor), (access) => channelList(db, access, input.prefix)));
 
-export const createChannel = (db: Db, input: Tool.Parameters<typeof CreateChannel>) =>
-  transactAs(db, input, (actor, now) =>
+const escapeLike = (value: string) => value.replace(/[\\%_]/g, "\\$&");
+
+const createPrivateChannel = (db: Db, rawPath: string) =>
+  transactAsPage(db, "create a private channel", (actor, now) =>
     Effect.gen(function* () {
-      const path = yield* pure(() => validateChannel(input.path));
-      const access = yield* requireAccess(db, actor, path, "read");
-      yield* requireAccess(db, actor, path, "post", access);
-      const created =
-        (yield* db.changed("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", path, actor.id, now)) > 0;
-      if (created) yield* appendEvent(db, { type: "channel.created", actor, channel: path }, now);
-      if (created && input.private) yield* makePrivate(db, actor, path, now);
-      const { threads } = yield* db.one<{ threads: number }>(
-        "SELECT COUNT(*) AS threads FROM messages WHERE channel = ? AND re IS NULL",
+      const path = yield* pure(() => validateChannel(rawPath));
+      const access = yield* loadAccess(db, actor);
+      if (!isBoardOwner(access) || !canManageScope(access, "/")) {
+        return yield* boardError("forbidden", "Only a board owner or admin can create a private channel.");
+      }
+      const existing = yield* db.first<{ path: string }>(
+        "SELECT path FROM channels WHERE path = ? OR path LIKE ? ESCAPE '\\' LIMIT 1",
         path,
+        `${escapeLike(path)}/%`,
       );
-      return { path, threads, ...(isPrivate(yield* loadAccess(db, actor), path) ? { private: true } : {}) };
+      if (existing) {
+        return yield* boardError(
+          "channel_exists",
+          existing.path === path ? `Channel #${path} already exists.` : `A channel under #${path} (#${existing.path}) already exists.`,
+        );
+      }
+      const grants = yield* db.all<{ principal: string; scope: string; permission: string }>(
+        "SELECT principal, scope, permission FROM grants",
+      );
+      const reaching = grants.find(
+        (g) =>
+          g.principal !== actor.principal &&
+          covers(g.scope, path) &&
+          !(g.scope === "/" && (g.permission === "all" || g.permission === "manage")),
+      );
+      if (reaching) {
+        return yield* boardError(
+          "channel_granted",
+          `Another grant on ${reaching.scope} already reaches #${path}, so making it private wouldn't keep everyone else out.`,
+        );
+      }
+      yield* requireAccess(db, actor, path, "read", access);
+      yield* requireAccess(db, actor, path, "post", access);
+      yield* db.run("INSERT INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", path, actor.id, now);
+      yield* appendEvent(db, { type: "channel.created", actor, channel: path }, now);
+      yield* makePrivate(db, actor, path, now);
+      return { path, threads: 0, private: true };
     }),
   );
+
+export const createChannel = (db: Db, input: Tool.Parameters<typeof CreateChannel>) =>
+  input.private
+    ? createPrivateChannel(db, input.path)
+    : transactAs(db, input, (actor, now) =>
+        Effect.gen(function* () {
+          const path = yield* pure(() => validateChannel(input.path));
+          const access = yield* requireAccess(db, actor, path, "read");
+          yield* requireAccess(db, actor, path, "post", access);
+          const created =
+            (yield* db.changed("INSERT OR IGNORE INTO channels (path, created_by, created_at) VALUES (?, ?, ?)", path, actor.id, now)) > 0;
+          if (created) yield* appendEvent(db, { type: "channel.created", actor, channel: path }, now);
+          const { threads } = yield* db.one<{ threads: number }>(
+            "SELECT COUNT(*) AS threads FROM messages WHERE channel = ? AND re IS NULL",
+            path,
+          );
+          return { path, threads, ...(isPrivate(yield* loadAccess(db, actor), path) ? { private: true } : {}) };
+        }),
+      );
 
 const ChannelInput = Schema.Struct({ channel: Schema.String.annotate({ description: "The channel's path, such as `dev` or `www/old`" }) });
 

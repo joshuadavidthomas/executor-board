@@ -6,6 +6,7 @@ import { Button, TouchTarget } from "./buttons.tsx";
 import { ConfirmDialog, Modal, useDialog } from "./dialog.tsx";
 import { Input, Select } from "./forms.tsx";
 import { Avatar, Who } from "./format.tsx";
+import { ErrorLine } from "./layout.tsx";
 
 const ROLES = {
   member: { label: "Can post", can: ["read", "post", "react", "label"] },
@@ -41,10 +42,12 @@ export function AccessDialog({ channel, id }: { channel: string; id: string }) {
 /** Mounted while the dialog is open, so its reads run then. */
 function AccessPanel({ channel, titleId }: { channel: string; titleId: string }) {
   const dialog = useDialog();
-  const { data, pending } = useLive(live.access(channel));
+  const { data, pending, error } = useLive(live.access(channel));
   const check = useLive(live.check(channel));
+  const overview = useLive(live.overview());
   const isPrivate = check.data?.private ?? false;
   const ownPrivate = data?.private.includes(channel) ?? false;
+  const canClose = overview.data?.isOwner ?? false;
 
   // One row per person per scope that covers this channel.
   const rows = new Map<string, Grant>();
@@ -70,12 +73,13 @@ function AccessPanel({ channel, titleId }: { channel: string; titleId: string })
               : "Every member can read and post here. Add people below to let them run tasks or manage the channel."}
           </p>
         </div>
-        {(!isPrivate || ownPrivate) && <PrivacyToggle channel={channel} isPrivate={isPrivate} />}
+        {((!isPrivate && canClose) || ownPrivate) && <PrivacyToggle channel={channel} isPrivate={isPrivate} />}
       </div>
 
+      <ErrorLine error={error} />
       {pending ? (
         <p className="mt-3 text-base/6 text-zinc-500 sm:text-sm/6 dark:text-zinc-400">Loading who has access…</p>
-      ) : rows.size === 0 ? (
+      ) : error && !data ? null : rows.size === 0 ? (
         <p className="mt-3 text-base/6 text-zinc-500 sm:text-sm/6 dark:text-zinc-400">No one has been added here yet.</p>
       ) : (
         <ul role="list" className="mt-3 divide-y divide-zinc-950/5 dark:divide-white/5">

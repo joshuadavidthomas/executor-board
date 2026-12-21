@@ -2,7 +2,7 @@
 import { Effect, Schema } from "effect";
 import { Tool } from "effect/ai";
 import { ReadAsField, readAs } from "../acting.ts";
-import { hiddenChannels, loadAccess } from "../access.ts";
+import { canManageScope, hiddenChannels, isBoardOwner, loadAccess } from "../access.ts";
 import type { Db } from "../db.ts";
 import { BoardFailure } from "../errors.ts";
 import { actorOut } from "../identity.ts";
@@ -28,6 +28,8 @@ export const overview = (db: Db, input: Tool.Parameters<typeof Overview>) =>
         channels: yield* channelList(db, access),
         unread: yield* unreadItems(db, me.id, now),
         tasks: yield* taskCounts(db, yield* hiddenChannels(db, access), now),
+        canManageBoard: canManageScope(access, "/"),
+        isOwner: isBoardOwner(access),
       };
     }),
   );
