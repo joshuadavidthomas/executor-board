@@ -415,6 +415,13 @@ Nothing below has run on Executor Cloud. Every phase deferred these checks to th
 - [ ] Wakes stay well inside Executor Cloud's 600 an hour: the lease sweep is 60 an hour, the risk sweep (when on) 60 more, the hourly jobs 3; each scored revision is at least 1, plus one per retry pause; GitHub adds one per sent reply and per retry pause, one per mirrored edit or delete of a copied message, and one per link saved, link removed or push touching a Vouch list. Check how the Runs page and the app's records count them.
 - [ ] Whether Executor taking more than 100 events from one call costs a wake of its own.
 
+**Backups** (src/backup/, after the port)
+
+- [ ] Linking the `backups` account with an R2 key scoped to one bucket passes its check, which writes `board/.linked`.
+- [ ] **Copy now** on Settings lands `board/<time>.json.gz` in the bucket, and the nightly job does at 03:00 UTC (one wake a night).
+- [ ] **Download the board** saves the archive through the app's address (a `GET` with the person's session, as the page's calls have).
+- [ ] Restoring a downloaded archive into a copy of the app (`executor apps copy` starts with no data) brings the board back, and fits the 10 s and 20 s transaction limits at the board's size.
+
 ## Open questions and risks
 
 - **Moving the live board's data.** Ids change from `executor:<account>` to `user:<id>`, and handles were chosen by hand. An import would need a map from each identity account to its Executor user. It isn't planned.

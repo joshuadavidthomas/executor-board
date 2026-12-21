@@ -37,6 +37,8 @@ export const live = {
   approvals: (scope: string) => spec("approvals.status", { scope }),
   risk: (scope: string) => spec("risk.status", { scope }),
   sync: () => spec("sync.list", {}),
+  /** The nightly copy to R2, and whether the board is empty enough to restore into. Only for whoever manages the whole board. */
+  backups: () => spec("backups.status", {}),
   /** What deleting a channel takes with it, and what protects it. */
   removal: (channel: string) => spec("channels.removal", { channel }),
 };

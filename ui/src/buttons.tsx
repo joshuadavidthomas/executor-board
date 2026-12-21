@@ -18,6 +18,14 @@ const BUTTON_KINDS = {
 
 export type ButtonKind = keyof typeof BUTTON_KINDS;
 
+/** The regular button's look, for a link that acts as one (a download). */
+export const buttonClass = (kind: ButtonKind = "secondary", className?: string) =>
+  cx(
+    "relative inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-sm/5 font-medium whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-default disabled:opacity-50",
+    BUTTON_KINDS[kind],
+    className,
+  );
+
 /** The regular button: 36px tall, with a 48px touch target on coarse pointers. */
 export function Button({
   children,
@@ -55,11 +63,7 @@ export function Button({
       disabled={disabled || busy}
       aria-busy={busy || undefined}
       {...aria}
-      className={cx(
-        "relative inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-sm/5 font-medium whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:cursor-default disabled:opacity-50",
-        BUTTON_KINDS[kind],
-        className,
-      )}
+      className={buttonClass(kind, className)}
     >
       <TouchTarget />
       {children}

@@ -1,12 +1,12 @@
 import { ArrowTopRightOnSquareIcon } from "@heroicons/react/16/solid";
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState } from "react";
 import { live, useLive, write } from "./live.ts";
 import { toast, useAction } from "./toasts.ts";
 import { Button, TouchTarget } from "./buttons.tsx";
 import { ConfirmDialog } from "./dialog.tsx";
 import { ago } from "./format.tsx";
 import { ErrorLine, Notice, Section } from "./layout.tsx";
-import { PolicyCard } from "./policy-parts.tsx";
+import { Details, PolicyCard, Row } from "./policy-parts.tsx";
 import { SyncForm } from "./sync-form.tsx";
 import type { SyncLink } from "./types.ts";
 
@@ -50,7 +50,7 @@ function LinkCard({ link, onEdit }: { link: SyncLink; onEdit: () => void }) {
   const where = link.pulls === link.issues ? `#${link.issues}` : [link.pulls && `pull requests in #${link.pulls}`, link.issues && `issues in #${link.issues}`].filter(Boolean).join(", ");
   return (
     <PolicyCard id={`sync-${link.repo}`} title={link.repo}>
-      <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-base/6 sm:grid-cols-[auto_1fr] sm:text-sm/6">
+      <Details>
         <Row term="Syncs into">{where}</Row>
         <Row term="Replies">{link.sendReplies ? "Sent to GitHub as comments" : "Kept on the board"}</Row>
         <Row term="Trusted">{POLICIES[link.trustPolicy] ?? link.trustPolicy}</Row>
@@ -58,7 +58,7 @@ function LinkCard({ link, onEdit }: { link: SyncLink; onEdit: () => void }) {
         <Row term="Vouch list">
           <VouchSummary vouch={link.vouch} />
         </Row>
-      </dl>
+      </Details>
       {!link.webhook.registered && link.webhook.error && (
         <Notice tone="warning">GitHub activity doesn't reach the board until the webhook registers. The board tries again every hour.</Notice>
       )}
@@ -85,14 +85,6 @@ function LinkCard({ link, onEdit }: { link: SyncLink; onEdit: () => void }) {
   );
 }
 
-function Row({ term, children }: { term: string; children: ReactNode }) {
-  return (
-    <div className="contents">
-      <dt className="text-zinc-500 dark:text-zinc-400">{term}</dt>
-      <dd className="min-w-0 text-zinc-950 dark:text-white">{children}</dd>
-    </div>
-  );
-}
 
 function VouchSummary({ vouch }: { vouch: SyncLink["vouch"] }) {
   if (vouch.error) return <>Couldn't read it: {vouch.error}</>;

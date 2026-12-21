@@ -513,5 +513,10 @@ export function applyWrite<N extends ToolName>(client: QueryClient, name: N, inp
     if (name === "access.setPrivate" && typeof scope === "string" && Array.isArray(r["private"])) applyPrivacy(client, scope, r["private"] as string[]);
     return true;
   }
+  // A copy now is the latest run, and the latest landed one if it landed.
+  if (name === "backups.run" && isObject(r)) {
+    client.setQueryData<Record<string, unknown>>(["backups.status", {}], (s) => s && { ...s, last: r, ...(r["key"] ? { landed: r } : {}) });
+    return true;
+  }
   return false;
 }

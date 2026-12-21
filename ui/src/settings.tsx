@@ -6,16 +6,18 @@ import { Field, Input } from "./forms.tsx";
 import { Column, ErrorLine, PageHeader, Section } from "./layout.tsx";
 import { Policies } from "./policies.tsx";
 import { SyncSettings } from "./sync-settings.tsx";
+import { BackupSection } from "./backups.tsx";
 
-/** Your handle, the approval and risk policies for a scope, editable where you manage it, and GitHub sync. */
+/** Your handle, the approval and risk policies for a scope, editable where you manage it, GitHub sync, and backups. */
 export function SettingsView({ scope }: { scope: string }) {
   return (
     <>
-      <PageHeader title="Settings" subtitle="How others mention you, the policies for tasks in channels you manage, and GitHub sync." />
+      <PageHeader title="Settings" subtitle="How others mention you, the policies for tasks in channels you manage, GitHub sync, and backups." />
       <Column className="grid grid-cols-1 gap-10">
         <HandleSection />
         <Policies scope={scope} />
         <SyncSettings channel={scope === "/" ? undefined : scope} />
+        <BackupSection />
       </Column>
     </>
   );

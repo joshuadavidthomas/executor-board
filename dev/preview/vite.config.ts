@@ -3,6 +3,7 @@
 // answering what Executor answers at the app's address:
 //
 //   POST /api/tools/<name>   the app's own route, as a person on the page
+//   GET  /api/export, POST /api/import   downloading and restoring the board
 //   GET  /_executor/changes  a `change` after every write, as Executor sends
 //   GET  /_executor/session  who the page is signed in as
 //
@@ -77,6 +78,17 @@ function board(): Plugin {
           await w.asAgent("mara", "post", { channel: "general", text, as: "triage-bot" });
           changed();
           return json(res, 200, {});
+        }
+        if ((path === "/api/export" && req.method === "GET") || (path === "/api/import" && req.method === "POST")) {
+          const w = await world(choice(req, "world", "seeded"));
+          const chunks: Buffer[] = [];
+          if (req.method === "POST") for await (const chunk of req) chunks.push(chunk as Buffer);
+          const response = await w.file(user, req.method, path, req.headers["content-type"], req.method === "POST" ? new Uint8Array(Buffer.concat(chunks)) : undefined);
+          res.statusCode = response.status;
+          response.headers.forEach((value, name) => res.setHeader(name, value));
+          res.end(Buffer.from(await response.arrayBuffer()));
+          if (response.ok && path === "/api/import") changed();
+          return;
         }
         const tool = /^\/api\/tools\/([\w.]+)$/.exec(path)?.[1];
         if (!tool || req.method !== "POST") return next();

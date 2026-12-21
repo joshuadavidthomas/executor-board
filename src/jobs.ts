@@ -10,6 +10,8 @@
  *                                with the RISK_SWEEP setting on
  *   github-sweep  hourly, :15    reread Vouch lists, retry repository webhooks
  *                                and restart replies no workflow sent
+ *   nightly-copy  daily, 03:00   copy the board to its R2 bucket, when one is
+ *                                linked (backup/r2.ts)
  *
  * The risk sweep is off by default, as legacy's schedule started paused.
  * Off, it isn't mounted at all, so it costs the app no wakes (Executor Cloud
@@ -20,6 +22,7 @@
 import { Settings } from "apps";
 import { Cron, Effect, FileSystem, Layer } from "effect";
 import { ClusterCron } from "effect/cluster";
+import { backupAccount, copyBoard } from "./backup/r2.ts";
 import { Db } from "./db.ts";
 import { prune, sweepLeases, sweepUploads } from "./retention.ts";
 import { sweepRisk } from "./risk/sweep.ts";
@@ -76,6 +79,17 @@ export const GitHubSweep = ClusterCron.make({
   }),
 });
 
+export const NightlyCopy = ClusterCron.make({
+  name: "nightly-copy",
+  cron: every("0 0 3 * * *"),
+  // One copy a night: a slot missed while idle isn't made up later in the day.
+  skipIfOlderThan: "6 hours",
+  execute: Effect.gen(function* () {
+    const account = yield* Effect.orElseSucceed(backupAccount, () => undefined);
+    if (account) yield* copyBoard(yield* Db, yield* FileSystem.FileSystem, account, "nightly");
+  }),
+});
+
 /** Whether a RISK_SWEEP value turns the sweep on. */
 export const sweepOn = (value: string) => value.trim().toLowerCase() === "on";
 
@@ -84,5 +98,6 @@ export const Jobs = Layer.mergeAll(
   Prune,
   UploadSweep,
   GitHubSweep,
+  NightlyCopy,
   Layer.unwrap(Effect.map(Effect.orDie(settings.RISK_SWEEP), (value) => (sweepOn(value) ? RiskSweep : Layer.empty))),
 );

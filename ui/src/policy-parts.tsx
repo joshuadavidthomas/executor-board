@@ -114,3 +114,17 @@ export function PolicyForm({
     </form>
   );
 }
+
+/** A card's facts as term and value pairs, side by side from small screens up. */
+export function Details({ children }: { children: ReactNode }) {
+  return <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-base/6 sm:grid-cols-[auto_1fr] sm:text-sm/6">{children}</dl>;
+}
+
+export function Row({ term, children }: { term: string; children: ReactNode }) {
+  return (
+    <div className="contents">
+      <dt className="text-zinc-500 dark:text-zinc-400">{term}</dt>
+      <dd className="min-w-0 text-zinc-950 dark:text-white">{children}</dd>
+    </div>
+  );
+}

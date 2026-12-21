@@ -11,6 +11,7 @@
 import { McpServer } from "apps";
 import { Layer } from "effect";
 import { McpProtocol } from "effect/ai";
+import { BackupRoutes } from "./src/http/backup-routes.ts";
 import { ToolsRoute } from "./src/http/tools-route.ts";
 import { Jobs } from "./src/jobs.ts";
 import { MessagePosted } from "./src/posted.ts";
@@ -40,7 +41,7 @@ const Mcp = Layer.mergeAll(McpServer.toolkit(BoardTools), McpServer.events(Messa
  * webhook's `handle` and the jobs run in it rather than in a layer of theirs.
  */
 export const boardWith = <E, R>(scoring: Layer.Layer<never, E, R>) =>
-  Layer.mergeAll(Mcp, ToolsRoute, GitHubWebhooks, ScoreRiskLive, SyncWorkflowsLive, Jobs).pipe(
+  Layer.mergeAll(Mcp, ToolsRoute, BackupRoutes, GitHubWebhooks, ScoreRiskLive, SyncWorkflowsLive, Jobs).pipe(
     Layer.provideMerge(GitHubSyncLive),
     Layer.provideMerge(scoring),
   );

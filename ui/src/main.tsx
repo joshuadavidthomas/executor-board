@@ -126,7 +126,7 @@ const settingsRoute = createRoute({
     typeof search.scope === "string" && search.scope ? { scope: search.scope } : {},
   loaderDeps: ({ search }) => ({ scope: search.scope ?? "/" }),
   loader: ({ deps: { scope } }) =>
-    load(scope === "/" ? live.access("/") : live.check(scope.replace(/\/$/, "")), live.approvals(scope), live.risk(scope), live.sync()),
+    load(scope === "/" ? live.access("/") : live.check(scope.replace(/\/$/, "")), live.approvals(scope), live.risk(scope), live.sync(), live.backups()),
   component: function SettingsPage() {
     const { scope } = settingsRoute.useSearch();
     return <SettingsView scope={scope ?? "/"} />;

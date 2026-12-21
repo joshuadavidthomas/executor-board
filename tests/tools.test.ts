@@ -5,7 +5,7 @@ import { makeBoard } from "./harness.ts";
 
 const TOOLS = [
   "access.check", "access.grant", "access.list", "access.revoke", "access.setPrivate",
-  "actors", "approvals.configure", "approvals.status",
+  "actors", "approvals.configure", "approvals.status", "backups.run", "backups.status",
   "channels.create", "channels.list", "channels.removal", "channels.remove",
   "edit", "events", "files.download", "files.upload", "handle.set",
   "inbox.add", "inbox.follow", "inbox.follows", "inbox.list", "inbox.mark", "inbox.remove",
@@ -19,13 +19,13 @@ const TOOLS = [
 ];
 
 const READ_ONLY = [
-  "access.check", "access.list", "actors", "approvals.status", "channels.list", "channels.removal", "events", "files.download",
+  "access.check", "access.list", "actors", "approvals.status", "backups.status", "channels.list", "channels.removal", "events", "files.download",
   "inbox.follows", "inbox.list", "inbox.wait", "overview", "read", "risk.status", "sync.list", "sync.where", "tasks.list", "wait", "whoami",
 ];
 
 /** Page-only: a person on the board's page does these as themselves, so they take no `as` or `asUser`. */
 const PAGE_ONLY = [
-  "access.grant", "access.revoke", "access.setPrivate", "approvals.configure", "channels.remove",
+  "access.grant", "access.revoke", "access.setPrivate", "approvals.configure", "backups.run", "backups.status", "channels.remove",
   "risk.configure", "sync.link", "sync.unlink", "tasks.approve", "tasks.revokeApproval",
 ];
 
@@ -36,7 +36,7 @@ it.effect("lists the tools, marking the ones that only read", () =>
     const readOnly = tools.filter((t) => t.annotations["readOnlyHint"] === true).map((t) => t.name);
     expect(tools.map((t) => t.name).sort()).toEqual([...TOOLS].sort());
     expect(readOnly.sort()).toEqual([...READ_ONLY].sort());
-    const fields = (name: string) => Object.keys((tools.find((t) => t.name === name)!.inputSchema as { properties: object }).properties);
+    const fields = (name: string) => Object.keys((tools.find((t) => t.name === name)!.inputSchema as { properties?: object }).properties ?? {});
     expect(fields("post")).toEqual(expect.arrayContaining(["as", "asUser", "idempotencyKey"]));
     for (const name of PAGE_ONLY) expect([name, fields(name).filter((f) => f === "as" || f === "asUser")]).toEqual([name, []]);
   }).pipe(Effect.scoped),

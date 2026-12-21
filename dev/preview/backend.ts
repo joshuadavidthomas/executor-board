@@ -42,6 +42,17 @@ export async function makeWorld(seeded: boolean) {
     return response;
   }
 
+  /** A download or restore from the page (`/api/export`, `/api/import`), as `user`, passed through as it comes. */
+  async function file(user: string, method: string, path: string, type: string | undefined, body: Uint8Array | undefined): Promise<Response> {
+    await catchUp();
+    const headers: Record<string, string> = { [CALL_HEADER]: REQUEST };
+    if (type) headers["content-type"] = type;
+    const init: RequestInit = { method, headers, ...(body ? { body: body as BodyInit } : {}) };
+    const response = await run(board.fetch(path, { as: user, init }));
+    await run(drain);
+    return response;
+  }
+
   /** A page call for the seed: its result, or a throw with the board's refusal. */
   async function asPage(user: string, name: string, input: unknown): Promise<any> {
     const response = await page(user, name, JSON.stringify(input));
@@ -68,7 +79,7 @@ export async function makeWorld(seeded: boolean) {
   }
 
   const sql = (query: string, ...params: Array<string | number | null>) => run(makeDb(board.sql).all<any>(query, ...params));
-  const world = { page, asPage, asAgent, fromGitHub, sql, isWrite: (name: string) => !readOnly.has(name), close: () => run(Scope.close(scope, Exit.void)) };
+  const world = { page, file, asPage, asAgent, fromGitHub, sql, isWrite: (name: string) => !readOnly.has(name), close: () => run(Scope.close(scope, Exit.void)) };
   if (seeded) await seed(world);
   return world;
 }

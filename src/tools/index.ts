@@ -1,5 +1,6 @@
 /** The board's tools, and the handlers behind them. */
 import { Effect, FileSystem } from "effect";
+import { HttpClient } from "effect/http";
 import { Toolkit } from "effect/ai";
 import { Db } from "../db.ts";
 import { toFailure, type BoardError } from "../errors.ts";
@@ -8,6 +9,7 @@ import { GitHubSync } from "../sync/workflow.ts";
 import * as Access from "./access.ts";
 import * as Actors from "./actors.ts";
 import * as Approvals from "./approvals.ts";
+import * as Backups from "./backups.ts";
 import * as Change from "./change.ts";
 import * as Channels from "./channels.ts";
 import * as Events from "./events.ts";
@@ -86,6 +88,8 @@ export const BoardTools = Toolkit.make(
   Sync.Link,
   Sync.Unlink,
   Sync.Where,
+  Backups.Status,
+  Backups.RunNow,
 );
 
 /**
@@ -102,6 +106,7 @@ export const BoardToolsLive = BoardTools.toLayer(
     const fs = yield* FileSystem.FileSystem;
     const scorer = yield* RiskScoring;
     const sync = yield* GitHubSync;
+    const http = yield* HttpClient.HttpClient;
     const run = <A, R>(effect: Effect.Effect<A, BoardError, R>) => toFailure(effect);
     const scored = <A, R>(effect: Effect.Effect<A, BoardError, R>) => run(Effect.tap(effect, () => scoreQueued(db, scorer)));
     const mirrored = (id: string, change: "edit" | "delete") => <A, R>(effect: Effect.Effect<A, BoardError, R>) =>
@@ -167,6 +172,8 @@ export const BoardToolsLive = BoardTools.toLayer(
       "sync.link": (input) => run(Sync.link(db, sync, input)),
       "sync.unlink": (input) => run(Sync.unlink(db, sync, input)),
       "sync.where": (input) => run(Sync.where(db, input)),
+      "backups.status": () => run(Effect.provideService(Backups.status(db), HttpClient.HttpClient, http)),
+      "backups.run": () => run(Effect.provideService(Backups.run(db, fs), HttpClient.HttpClient, http)),
     };
   }),
 );
