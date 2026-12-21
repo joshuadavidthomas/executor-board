@@ -1,6 +1,7 @@
 /** What task tools return, and `read` (which carries a thread's task). */
 import { Schema } from "effect";
 import { Actor, ActorRef, described, Message, Provenance, Risk, ThreadSummary } from "../shapes.ts";
+import { Schedule } from "./schedules.ts";
 
 const opt = Schema.optionalKey;
 
@@ -73,6 +74,7 @@ export const ReadResult = Schema.Struct({
   threads: opt(Schema.Array(ThreadSummary)),
   messages: opt(Schema.Array(Message)),
   task: opt(Task),
+  schedules: opt(Schema.Array(Schedule)),
   cursor: Schema.String,
 });
 

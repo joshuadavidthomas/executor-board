@@ -32,6 +32,7 @@ it.effect("a post and a reply each announce message.posted once, for everyone, b
           messageId: root.message.id,
           thread: root.message.id,
           channel: "general",
+          topChannel: "general",
           root: true,
           actor: "user:ada",
           handle: "ada",
@@ -45,6 +46,7 @@ it.effect("a post and a reply each announce message.posted once, for everyone, b
           messageId: reply.message.id,
           thread: root.message.id,
           channel: "general",
+          topChannel: "general",
           root: false,
           actor: "user:bob+helper",
           handle: "bob/helper",
@@ -62,7 +64,13 @@ it.effect("a post and a reply each announce message.posted once, for everyone, b
     yield* ada("react", { id: root.message.id, emoji: "tada" });
     yield* ada("label", { id: root.message.id, set: { state: "done" } });
     yield* bob("remove", { id: reply.message.id, as: "helper" });
-    expect((yield* posted).length).toBe(2);
+    const nested = yield* ada("post", { channel: "ci/api/v2", text: "build green" });
+    expect((yield* posted).find((e) => e.id === nested.message.id)?.data).toMatchObject({
+      channel: "ci/api/v2",
+      topChannel: "ci",
+      root: true,
+    });
+    expect((yield* posted).length).toBe(3);
   }).pipe(Effect.scoped),
 );
 
@@ -124,7 +132,7 @@ it.effect("the MCP server lists message.posted with its filters and payload", ()
     expect(result.events.map((e) => e.name)).toEqual(["message.posted"]);
     const [event] = result.events;
     expect(event?.delivery).toEqual(["webhook"]);
-    expect(Object.keys(event!.inputSchema.properties)).toEqual(["channel", "thread", "root"]);
-    expect(event?.payloadSchema.required).toEqual(["messageId", "thread", "channel", "root", "actor", "handle", "cursor"]);
+    expect(Object.keys(event!.inputSchema.properties)).toEqual(["channel", "topChannel", "thread", "root"]);
+    expect(event?.payloadSchema.required).toEqual(["messageId", "thread", "channel", "topChannel", "root", "actor", "handle", "cursor"]);
   }).pipe(Effect.scoped),
 );

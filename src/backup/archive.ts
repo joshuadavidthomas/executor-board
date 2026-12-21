@@ -67,6 +67,7 @@ export const TABLES = [
   "sync_outbox",
   "vouch_lists",
   "vouch_entries",
+  "schedules",
 ] as const;
 
 /** This app's own tables: not in an archive, and untouched by a restore. */

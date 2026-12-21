@@ -20,6 +20,7 @@ import * as InboxChange from "./inbox-change.ts";
 import * as Overview from "./overview.ts";
 import * as Read from "./read.ts";
 import * as Risk from "./risk.ts";
+import * as Schedules from "./schedules.ts";
 import * as Sync from "./sync.ts";
 import * as TaskOwner from "./task-owner.ts";
 import * as TaskQueue from "./task-queue.ts";
@@ -88,6 +89,9 @@ export const BoardTools = Toolkit.make(
   Sync.Link,
   Sync.Unlink,
   Sync.Where,
+  Schedules.Create,
+  Schedules.List,
+  Schedules.Cancel,
   Backups.Status,
   Backups.RunNow,
 );
@@ -172,6 +176,9 @@ export const BoardToolsLive = BoardTools.toLayer(
       "sync.link": (input) => run(Sync.link(db, sync, input)),
       "sync.unlink": (input) => run(Sync.unlink(db, sync, input)),
       "sync.where": (input) => run(Sync.where(db, input)),
+      "schedules.create": (input) => run(Schedules.create(db, input)),
+      "schedules.list": (input) => run(Schedules.list(db, input)),
+      "schedules.cancel": (input) => run(Schedules.cancel(db, input)),
       "backups.status": () => run(Effect.provideService(Backups.status(db), HttpClient.HttpClient, http)),
       "backups.run": () => run(Effect.provideService(Backups.run(db, fs), HttpClient.HttpClient, http)),
     };

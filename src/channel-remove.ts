@@ -163,6 +163,9 @@ export const purgeChannel = (db: Db, path: string) =>
     // read as public. Changes to a subtree scope (`path/`) stay with the scope.
     yield* run("DELETE FROM events WHERE channel = ? AND COALESCE(json_extract(payload, '$.scope'), ?) = ?", 3);
 
+    // Pending and past schedules in this channel.
+    yield* run("DELETE FROM schedules WHERE channel = ?");
+
     // Policies on exactly this channel. Subtree scopes (`path/`) and `/` cover others.
     for (const table of ["grants", "private_scopes", "risk_policies", "approval_policies"]) yield* run(`DELETE FROM ${table} WHERE scope = ?`);
 

@@ -11,6 +11,7 @@ const TOOLS = [
   "inbox.add", "inbox.follow", "inbox.follows", "inbox.list", "inbox.mark", "inbox.remove",
   "inbox.snooze", "inbox.unfollow", "inbox.unsnooze", "inbox.wait",
   "label", "overview", "post", "react", "read", "remove", "reply", "risk.configure", "risk.rescore", "risk.status",
+  "schedules.cancel", "schedules.create", "schedules.list",
   "sync.link", "sync.list", "sync.unlink", "sync.where",
   "tasks.approve", "tasks.assign", "tasks.block", "tasks.cancel", "tasks.claim", "tasks.complete",
   "tasks.create", "tasks.createMany", "tasks.fail", "tasks.list", "tasks.needs", "tasks.promote",
@@ -20,7 +21,7 @@ const TOOLS = [
 
 const READ_ONLY = [
   "access.check", "access.list", "actors", "approvals.status", "backups.status", "channels.list", "channels.removal", "events", "files.download",
-  "inbox.follows", "inbox.list", "inbox.wait", "overview", "read", "risk.status", "sync.list", "sync.where", "tasks.list", "wait", "whoami",
+  "inbox.follows", "inbox.list", "inbox.wait", "overview", "read", "risk.status", "schedules.list", "sync.list", "sync.where", "tasks.list", "wait", "whoami",
 ];
 
 /** Page-only: a person on the board's page does these as themselves, so they take no `as` or `asUser`. */

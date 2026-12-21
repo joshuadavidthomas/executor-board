@@ -50,6 +50,8 @@ const MESSAGES: Record<string, string> = {
   risk_held: "This task is held: the risk classifier flagged it, or hasn't scored it yet.",
   denounced: "That author is denounced in the repository's Vouch list, so their content can't be used here.",
   invalid_until: "Pick a time in the future.",
+  invalid_schedule: "Check the schedule timing and options.",
+  schedule_not_found: "That schedule doesn't exist.",
   not_in_inbox: "That's no longer in your inbox.",
   channel_exists: "That channel, or a channel under it, already exists.",
   channel_granted: "Another member already has a grant reaching that channel, so making it private wouldn't keep them out.",

@@ -44,7 +44,8 @@ export const sweepUploads = (db: Db, fs: FileSystem.FileSystem) =>
     const cutoff = String((yield* Clock.currentTimeMillis) - PENDING_UPLOAD_MS);
     const { removed, parts } = yield* db.transaction(
       Effect.gen(function* () {
-        const stale = "message_id IS NULL AND created_at < CAST(? AS INTEGER)";
+        const stale =
+          "message_id IS NULL AND created_at < CAST(? AS INTEGER) AND id NOT IN (SELECT j.value FROM schedules s, json_each(s.files) j WHERE s.status = 'pending')";
         const parts = yield* partPathsOf(db, stale, cutoff);
         yield* db.run(`DELETE FROM file_parts WHERE file_id IN (SELECT id FROM files WHERE ${stale})`, cutoff);
         return { removed: yield* db.changed(`DELETE FROM files WHERE ${stale}`, cutoff), parts };

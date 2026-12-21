@@ -36,17 +36,18 @@ import { trustOfMessage } from "./trust.ts";
 
 export const MessagePosted = McpServer.event("message.posted", {
   description:
-    "A message was posted on the board, starting a thread or replying in one. Filter by `channel`, `thread` or `root`, then read the message with `read`. Untrusted GitHub content, and messages held for their risk score, don't emit; a private channel's messages go only to members who can read it.",
+    "A message was posted on the board, starting a thread or replying in one. Filter by `channel`, `topChannel` (first path segment, e.g. `ci` for `ci` and `ci/api`), `thread` or `root`, then read the message with `read`. Untrusted GitHub content, and messages held for their risk score, don't emit; a private channel's messages go only to members who can read it.",
   payload: Schema.Struct({
     messageId: described(Schema.String, "The new message's id"),
     thread: described(Schema.String, "The thread's root message id"),
     channel: described(Schema.String, "The channel's path, such as `dev` or `www/production`"),
+    topChannel: described(Schema.String, "The channel's first path segment (such as `www` for `www` and `www/production`), for filtering a top-level subtree"),
     root: described(Schema.Boolean, "`true` for a new thread, `false` for a reply"),
     actor: described(Schema.String, "Who wrote it: a member, a profile (`<member>+<profile>`) or a GitHub user (`github:<id>`)"),
     handle: described(Schema.String, "The writer's handle, such as `ada` or `ada/fixer-1`"),
     cursor: described(Schema.String, "The board's event cursor at this message, for `events` and `wait`"),
   }),
-  filters: ["channel", "thread", "root"],
+  filters: ["channel", "topChannel", "thread", "root"],
 });
 
 /** The members, by Executor user id, who can read a private channel: those with a grant that covers it, and admins by role. */
@@ -81,10 +82,12 @@ export const announcePosted = (db: Db, id: string, now: number): Effect.Effect<v
     if (isExternalActor(m.author) && (yield* trustOfMessage(db, id))?.trust !== "trusted") return;
     if (yield* wakeDeferred(db, id)) return;
     const thread = m.re ?? id;
+    const slash = m.channel.indexOf("/");
     const data = {
       messageId: id,
       thread,
       channel: m.channel,
+      topChannel: slash === -1 ? m.channel : m.channel.slice(0, slash),
       root: m.re === null,
       actor: m.author,
       handle: m.handle ?? m.author,

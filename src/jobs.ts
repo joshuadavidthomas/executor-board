@@ -25,8 +25,10 @@ import { ClusterCron } from "effect/cluster";
 import { backupAccount, copyBoard } from "./backup/r2.ts";
 import { Db } from "./db.ts";
 import { prune, sweepLeases, sweepUploads } from "./retention.ts";
+import { RiskScoring } from "./risk/scoring.ts";
 import { sweepRisk } from "./risk/sweep.ts";
 import { currentClassifier } from "./risk/workflow.ts";
+import { deliverDueSchedules } from "./schedules.ts";
 import { sweepGitHub } from "./sync/sweep.ts";
 import { GitHubSync } from "./sync/workflow.ts";
 
@@ -43,7 +45,11 @@ const every = (cron: string) => Cron.parseUnsafe(cron, "UTC");
 export const LeaseSweep = ClusterCron.make({
   name: "lease-sweep",
   cron: every("0 * * * * *"),
-  execute: Effect.asVoid(Effect.flatMap(Db, sweepLeases)),
+  execute: Effect.gen(function* () {
+    const db = yield* Db;
+    yield* sweepLeases(db);
+    yield* deliverDueSchedules(db, yield* RiskScoring, yield* GitHubSync);
+  }),
 });
 
 export const Prune = ClusterCron.make({

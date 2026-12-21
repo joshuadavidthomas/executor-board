@@ -38,6 +38,8 @@ export type PostInput = {
   resolveMentions?: boolean | undefined;
   /** The message is about to become a task's root, so it's scored (risk) like one. */
   task?: boolean | undefined;
+  /** When posting from a due schedule, its own id so its reserved files attach cleanly. */
+  scheduleId?: string | undefined;
   /**
    * Sync records where an inbound message came from here, given its new id,
    * before it's delivered: delivery judges its trust from that record.
@@ -153,7 +155,7 @@ export const insertMessage = (db: Db, actor: Actor, input: PostInput, now: numbe
       input.noSync ? 1 : 0,
       now,
     );
-    if (input.files?.length) yield* attachFiles(db, actor, id, input.files);
+    if (input.files?.length) yield* attachFiles(db, actor, id, input.files, input.scheduleId);
     if (input.recordOrigin) yield* input.recordOrigin(id);
     for (const [key, value] of labels) yield* db.run("INSERT INTO labels (message_id, key, value) VALUES (?, ?, ?)", id, key, value);
     for (const mentioned of mentions.mentioned) {

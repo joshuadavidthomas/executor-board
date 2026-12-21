@@ -53,7 +53,13 @@ export const partPath = (fileId: string, part: string) => `/files/${fileId}/${pa
  * Attach uploaded files to a new message. Runs inside the posting
  * transaction; each file must be complete, the poster's own, and unattached.
  */
-export const attachFiles = (db: Db, actor: Actor, messageId: string, ids: readonly string[]): Effect.Effect<void, BoardError> =>
+export const attachFiles = (
+  db: Db,
+  actor: Actor,
+  messageId: string,
+  ids: readonly string[],
+  ignoreScheduleId?: string,
+): Effect.Effect<void, BoardError> =>
   Effect.gen(function* () {
     if (ids.length > MAX_FILES_PER_MESSAGE) {
       return yield* boardError("too_many_files", `A message holds at most ${MAX_FILES_PER_MESSAGE} files.`);
@@ -64,6 +70,12 @@ export const attachFiles = (db: Db, actor: Actor, messageId: string, ids: readon
       const state = fileState(row);
       if (state === "uploading") return yield* boardError("file_incomplete", `${id} is still uploading; send its last part with \`done: true\`.`);
       if (state === "attached") return yield* boardError("file_attached", `${id} is already attached to ${row.message_id}.`);
+      const reserved = yield* db.first<{ id: string }>(
+        "SELECT id FROM schedules WHERE status = 'pending' AND id != ? AND EXISTS (SELECT 1 FROM json_each(files) j WHERE j.value = ?) LIMIT 1",
+        ignoreScheduleId ?? "",
+        id,
+      );
+      if (reserved) return yield* boardError("file_attached", `${id} is already scheduled on ${reserved.id}.`);
       yield* db.run("UPDATE files SET message_id = ? WHERE id = ?", messageId, id);
     }
   });

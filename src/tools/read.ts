@@ -8,6 +8,7 @@ import { BoardFailure, boardError, pure } from "../errors.ts";
 import { getMessageRow, hydrate, messageRows, type Message } from "../hydrate.ts";
 import { actorsForHandle, type Actor } from "../identity.ts";
 import { decodeCursor, encodeCursor, headSeq } from "../log.ts";
+import { threadSchedules } from "../schedules.ts";
 import { channelSelector, labelFilterSql, type Clause } from "../selectors.ts";
 import * as S from "../shapes.ts";
 import { described } from "../shapes.ts";
@@ -126,8 +127,16 @@ export const read = (db: Db, input: ReadInput) =>
       const target = input.target?.startsWith("https://") ? yield* linkedThread(db, input.target) : input.target;
       if (target?.startsWith("msg_")) {
         const messages = yield* readThread(db, actor, access, target, after);
-        const task = yield* taskForThread(db, messages[0]!.id, actor, access);
-        return { kind: "thread", messages, ...(task ? { task } : {}), cursor };
+        const rootId = messages[0]!.id;
+        const task = yield* taskForThread(db, rootId, actor, access);
+        const schedules = yield* threadSchedules(db, rootId);
+        return {
+          kind: "thread",
+          messages,
+          ...(task ? { task } : {}),
+          ...(schedules.length ? { schedules } : {}),
+          cursor,
+        };
       }
       return { kind: "channel", threads: yield* readChannel(db, actor, access, input, after, now), cursor };
     }),
