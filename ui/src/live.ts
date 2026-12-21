@@ -1,8 +1,10 @@
 /**
  * Live queries, cached by TanStack Query.
  *
- * TanStack Query owns the cache: a page you come back to renders from it at
- * once, and the router prefetches a page's queries on hover or touch.
+ * TanStack Query owns the cache. A route's loader waits for the reads its page
+ * shows (`load`), so a page renders whole, never filling in piece by piece; a
+ * page you come back to renders from the cache at once, and the router starts
+ * a page's reads on hover or touch so they're usually done by the click.
  * Executor tells the page each time the app's data changed (`changes.ts`),
  * whoever wrote it: you here, another member, or an agent over MCP. Each
  * change marks every query stale, so what's on screen fetches again.
@@ -12,7 +14,6 @@ import { call, type Input, type Output, type ToolName } from "./call.ts";
 import { applyWrite } from "./cache.ts";
 import { beginWrite } from "./changes.ts";
 import { BoardCallError, describeError } from "./errors.ts";
-import type { InboxItem, Message, ThreadSummary } from "./types.ts";
 
 export type LiveSpec<N extends ToolName> = { readonly name: N; readonly input: Input<N> };
 
@@ -59,9 +60,18 @@ export function liveOptions<N extends ToolName>(s: LiveSpec<N>) {
   });
 }
 
-/** Start loading a spec without waiting for it; the router's loaders use this. */
+/** Start loading a spec without waiting for it, for a read the page doesn't show. */
 export function prefetch<N extends ToolName>(s: LiveSpec<N>) {
   void queryClient.prefetchQuery(liveOptions(s));
+}
+
+/**
+ * Wait for the reads a page shows: cached ones at once, the rest from the
+ * board. A failed read doesn't fail the route; its query keeps the error and
+ * the page shows it.
+ */
+export async function load(...specs: LiveSpec<ToolName>[]): Promise<void> {
+  await Promise.allSettled(specs.map((s) => queryClient.ensureQueryData(liveOptions(s))));
 }
 
 /** Read a live query: cached data at once, kept current by Executor's changes. `error` is a sentence. */
@@ -90,20 +100,6 @@ export async function write<N extends ToolName>(name: N, input: Input<N>): Promi
   await queryClient.cancelQueries();
   end(applyWrite(queryClient, name, input, result));
   return result;
-}
-
-/**
- * A thread's first message from any list already cached (a channel or the
- * inbox), so a thread page can show it while its own query loads.
- */
-export function peekRoot(id: string): Message | undefined {
-  for (const [, value] of queryClient.getQueriesData<{ threads?: readonly ThreadSummary[]; items?: readonly InboxItem[] }>({})) {
-    const fromChannel = value?.threads?.find((t) => t.root.id === id)?.root;
-    if (fromChannel) return fromChannel;
-    const fromInbox = value?.items?.find((i) => i.thread === id)?.first;
-    if (fromInbox) return fromInbox;
-  }
-  return undefined;
 }
 
 /** You, as the board sees you. */

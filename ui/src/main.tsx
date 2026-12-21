@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { followChanges } from "./changes.ts";
-import { live, prefetch, queryClient, useMe, type InboxFilter } from "./live.ts";
+import { live, load, prefetch, queryClient, useMe, type InboxFilter } from "./live.ts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
   Link,
@@ -14,7 +14,7 @@ import {
 } from "@tanstack/react-router";
 import { ChannelView } from "./channel.tsx";
 import { InboxView } from "./inbox.tsx";
-import { Toasts } from "./layout.tsx";
+import { Column, Loading, Toasts } from "./layout.tsx";
 import { Logo, MobileMenuButton, NavDrawer, Sidebar } from "./sidebar.tsx";
 import { TasksView } from "./tasks.tsx";
 import { SettingsView } from "./settings.tsx";
@@ -24,6 +24,7 @@ import "./style.css";
 function Shell() {
   const path = useRouterState({ select: (state) => state.location.pathname });
   const me = useMe();
+  const loading = useRouterState({ select: (state) => state.isLoading });
   return (
     <div className="isolate flex min-h-dvh bg-white font-sans text-zinc-950 dark:bg-zinc-950 dark:text-white">
       <a
@@ -32,9 +33,11 @@ function Shell() {
       >
         Skip to content
       </a>
+      {/* Only a navigation slower than 150ms shows it (the animation's delay). */}
+      {loading && <div aria-hidden="true" className="fixed inset-x-0 top-0 z-50 h-0.5 origin-left animate-nav-progress bg-blue-500" />}
       <Sidebar me={me} />
       <NavDrawer me={me} path={path} />
-      <main id="main" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
+      <main id="main" tabIndex={-1} aria-busy={loading} className="min-w-0 flex-1 focus:outline-none">
         <div className="sticky top-0 z-20 flex h-14 items-center gap-3 border-b border-zinc-950/5 bg-zinc-50 px-2.5 lg:hidden dark:border-white/10 dark:bg-zinc-900">
           <MobileMenuButton />
           <Link to="/" aria-label="Board, inbox" className="flex items-center gap-2 rounded-lg py-2 pr-2 focus-visible:outline-2 focus-visible:outline-blue-500">
@@ -50,13 +53,14 @@ function Shell() {
 }
 
 // ---------------------------------------------------------------------------
-// Routes. Each loader starts its page's queries without waiting, so a page
-// shows at once; links preload on intent (hover, touch, focus), so the data
-// is usually there first.
+// Routes. Each loader waits for the reads its page shows, so the page you're
+// on stays until the next one can render whole. Links preload on intent
+// (hover, touch, focus), so the reads are usually done by the click; a cached
+// page renders at once.
 
 const rootRoute = createRootRouteWithContext<{ queryClient: typeof queryClient }>()({
   component: Shell,
-  loader: () => prefetch(live.overview()),
+  loader: () => load(live.overview()),
 });
 
 const inboxRoute = createRoute({
@@ -66,7 +70,7 @@ const inboxRoute = createRoute({
   validateSearch: (search: Record<string, unknown>): { show?: "unread" | "snoozed" } =>
     search.show === "unread" || search.show === "snoozed" ? { show: search.show } : {},
   loaderDeps: ({ search }) => ({ filter: (search.show ?? "all") as InboxFilter }),
-  loader: ({ deps }) => prefetch(live.inbox(deps.filter)),
+  loader: ({ deps }) => load(live.inbox(deps.filter)),
   component: function InboxPage() {
     return <InboxView filter={inboxRoute.useSearch().show ?? "all"} />;
   },
@@ -75,10 +79,7 @@ const inboxRoute = createRoute({
 const tasksRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/tasks",
-  loader: () => {
-    prefetch(live.openTasks());
-    prefetch(live.doneTasks());
-  },
+  loader: () => load(live.openTasks(), live.doneTasks()),
   component: TasksView,
 });
 
@@ -94,11 +95,7 @@ const channelRoute = createRoute({
   path: "/c/$",
   loader: ({ params, location }) => {
     const channel = channelOf(params._splat, location.pathname);
-    prefetch(live.channel(channel));
-    prefetch(live.check(channel.replace(/\/$/, "")));
-    prefetch(live.unapproved(channel));
-    prefetch(live.follows());
-    prefetch(live.sync());
+    return load(live.channel(channel), live.check(channel.replace(/\/$/, "")), live.unapproved(channel), live.follows(), live.sync());
   },
   component: function ChannelPage() {
     const splat = channelRoute.useParams()._splat;
@@ -112,10 +109,9 @@ const threadRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/t/$id",
   loader: ({ params }) => {
-    prefetch(live.thread(params.id));
-    prefetch(live.follows());
-    // Opening a thread marks its inbox item read.
+    // Opening a thread marks its inbox item read, which the page needn't wait for.
     prefetch(live.inbox("all"));
+    return load(live.thread(params.id), live.follows());
   },
   component: function ThreadPage() {
     const { id } = threadRoute.useParams();
@@ -129,12 +125,8 @@ const settingsRoute = createRoute({
   validateSearch: (search: Record<string, unknown>): { scope?: string } =>
     typeof search.scope === "string" && search.scope ? { scope: search.scope } : {},
   loaderDeps: ({ search }) => ({ scope: search.scope ?? "/" }),
-  loader: ({ deps: { scope } }) => {
-    prefetch(scope === "/" ? live.access("/") : live.check(scope.replace(/\/$/, "")));
-    prefetch(live.approvals(scope));
-    prefetch(live.risk(scope));
-    prefetch(live.sync());
-  },
+  loader: ({ deps: { scope } }) =>
+    load(scope === "/" ? live.access("/") : live.check(scope.replace(/\/$/, "")), live.approvals(scope), live.risk(scope), live.sync()),
   component: function SettingsPage() {
     const { scope } = settingsRoute.useSearch();
     return <SettingsView scope={scope ?? "/"} />;
@@ -148,6 +140,12 @@ const router = createRouter({
   defaultPreloadDelay: 50,
   // Loaders only start queries; TanStack Query decides what is fresh.
   defaultPreloadStaleTime: 0,
+  // A page whose reads take over a second shows placeholders until they're in.
+  defaultPendingComponent: () => (
+    <Column>
+      <Loading />
+    </Column>
+  ),
   trailingSlash: "preserve",
   scrollRestoration: true,
 });

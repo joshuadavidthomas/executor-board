@@ -4,6 +4,16 @@
 @theme {
   --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-sans--font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  /* Waits 150ms before showing, so a quick navigation shows nothing. */
+  --animate-nav-progress: nav-progress 4s cubic-bezier(0.1, 0.6, 0.2, 1) 150ms both;
+  @keyframes nav-progress {
+    from {
+      transform: scaleX(0);
+    }
+    to {
+      transform: scaleX(0.9);
+    }
+  }
 }
 
 @layer base {

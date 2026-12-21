@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { Link } from "@tanstack/react-router";
-import { live, peekRoot, useLive, write } from "./live.ts";
+import { live, useLive, write } from "./live.ts";
 import { attempt } from "./toasts.ts";
 import type { Actor, Message } from "./types.ts";
 import { TouchTarget } from "./buttons.tsx";
@@ -11,31 +11,36 @@ import { Column, Empty, ErrorLine, Loading, Meta, PageHeader } from "./layout.ts
 import { MessageView } from "./message.tsx";
 import { TaskPanel } from "./task-panel.tsx";
 
+/** Inbox items being marked read, so a second render or mount doesn't send it again. */
+const marking = new Set<string>();
+
 /**
  * Reading a thread marks its inbox item read: only once the inbox has loaded
  * and holds an unread item for it, by the item's own id. A thread that isn't
- * in your inbox has nothing to mark, so nothing is sent.
+ * in your inbox has nothing to mark, so nothing is sent. Once the write lands
+ * the item is read in the cache, so it isn't marked again; if it fails, the
+ * next visit tries again.
  */
 function useMarkRead(id: string, loaded: number) {
   const inbox = useLive(live.inbox("all"));
-  const item = inbox.data?.items.find((i) => i.thread === id && i.unread);
+  const item = inbox.data?.items.find((i) => i.thread === id && i.unread)?.item;
   useEffect(() => {
-    if (!item || loaded === 0) return;
-    void write("inbox.mark", { id: item.item }).catch(() => undefined);
-  }, [item?.item, loaded]);
+    if (!item || loaded === 0 || marking.has(item)) return;
+    marking.add(item);
+    void write("inbox.mark", { id: item })
+      .catch(() => undefined)
+      .finally(() => marking.delete(item));
+  }, [item, loaded]);
 }
 
 export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
   const { data, pending, error } = useLive(live.thread(id));
   const follows = useLive(live.follows());
-  const loaded: readonly Message[] = data?.messages ?? [];
-  // Until the thread arrives, show its first message from the list you came from.
-  const peeked = pending ? peekRoot(id) : undefined;
-  const messages = loaded.length ? loaded : peeked ? [peeked] : [];
+  const messages: readonly Message[] = data?.messages ?? [];
   const root = messages[0];
   const following = follows.data?.threads.some((t) => t.thread === id) ?? false;
 
-  useMarkRead(id, loaded.length);
+  useMarkRead(id, messages.length);
 
   if (!root) {
     return pending && !error ? (
@@ -47,7 +52,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
     );
   }
   const title = root.deleted ? "Deleted thread" : root.withheld ? "Withheld thread" : plain(root.text) || "Attachment";
-  const replies = loaded.length - 1;
+  const replies = messages.length - 1;
   return (
     <>
       <PageHeader
@@ -61,7 +66,7 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
             >
               <TouchTarget />#{root.channel}
             </Link>
-            {data && <span className="tabular-nums">{replies === 0 ? "No replies yet" : `${replies} ${replies === 1 ? "reply" : "replies"}`}</span>}
+            <span className="tabular-nums">{replies === 0 ? "No replies yet" : `${replies} ${replies === 1 ? "reply" : "replies"}`}</span>
           </Meta>
         }
         actions={<FollowButton target={{ thread: id }} following={following} followingLabel="Unfollow" />}
@@ -70,7 +75,6 @@ export function ThreadView({ id, me }: { id: string; me: Actor | undefined }) {
         <ErrorLine error={error} />
         {data?.task && <TaskPanel task={data.task} me={me} className="my-2" />}
         <ThreadMessages channel={root.channel} messages={messages} me={me} />
-        {pending && <Loading rows={1} />}
         <Composer
           className="mt-4"
           name="reply"

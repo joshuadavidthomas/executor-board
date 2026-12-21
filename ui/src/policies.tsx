@@ -1,4 +1,4 @@
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { live, useLive } from "./live.ts";
 import { Field, Select } from "./forms.tsx";
 import { Section } from "./layout.tsx";
@@ -29,6 +29,10 @@ export function Policies({ scope }: { scope: string }) {
   const navigate = useNavigate();
   const channels = useLive(live.overview()).data?.channels ?? [];
   const manages = useManages(scope) ?? false;
+  // The scope you picked, while its policies load; the page below still shows the last one.
+  const picked = useRouterState({
+    select: (state) => (state.location.pathname === "/settings" ? (state.location.search as { scope?: string }).scope || "/" : scope),
+  });
   return (
     <Section
       id="policies-title"
@@ -40,7 +44,7 @@ export function Policies({ scope }: { scope: string }) {
           id="policy-scope"
           name="scope"
           className="font-mono"
-          value={scope}
+          value={picked}
           onChange={(e) => void navigate({ to: "/settings", search: { scope: e.target.value } })}
         >
           {scopesOf(channels).map((s) => (

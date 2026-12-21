@@ -1,4 +1,4 @@
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { live, useLive, write, type InboxFilter } from "./live.ts";
 import { attempt } from "./toasts.ts";
 import type { InboxItem } from "./types.ts";
@@ -35,9 +35,13 @@ export function InboxView({ filter }: { filter: InboxFilter }) {
   const { data, pending, error } = useLive(live.inbox(filter));
   const items = data?.items ?? [];
   const current = FILTERS.find((f) => f.id === filter)!;
+  // The tab you picked, while its items load; the panel still shows the last one.
+  const picked = useRouterState({
+    select: (state) => (state.location.pathname === "/" ? ((state.location.search as { show?: InboxFilter }).show ?? "all") : filter),
+  });
   return (
     <>
-      <PageHeader title="Inbox" subtitle="Mentions, your tasks, and the threads and channels you follow." below={<Filters filter={filter} onChange={setFilter} />} />
+      <PageHeader title="Inbox" subtitle="Mentions, your tasks, and the threads and channels you follow." below={<Filters filter={picked} onChange={setFilter} />} />
       <Column>
         <div role="tabpanel" id="inbox-panel" aria-labelledby={`inbox-tab-${filter}`}>
           <ErrorLine error={error} />
