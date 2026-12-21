@@ -47,7 +47,7 @@ export function RiskPolicy({ scope, manages }: { scope: string; manages: boolean
             disabled={!manages}
             onChange={(checked) => draft.set({ scorePrivate: checked })}
           />
-          <Field id="risk-threshold" label="Threshold" hint="The probability at which a score counts as high, above 0 and at most 1.">
+          <Field id="risk-threshold" label="Threshold" hint="The probability at which a score counts as high, from 0.01 to 1.">
             <Input
               id="risk-threshold"
               name="threshold"
@@ -55,7 +55,7 @@ export function RiskPolicy({ scope, manages }: { scope: string; manages: boolean
               inputMode="decimal"
               min={0.01}
               max={1}
-              step={0.05}
+              step={0.01}
               className="max-w-32 tabular-nums"
               aria-describedby="risk-threshold-hint"
               disabled={!manages}
