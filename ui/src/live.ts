@@ -93,26 +93,6 @@ export async function write<N extends ToolName>(name: N, input: Input<N>): Promi
 }
 
 /**
- * Take removed channels out of the cached sidebar at once, rather than wait
- * for the refetch a write starts; that refetch then confirms it.
- */
-export function forgetChannels(paths: readonly string[]) {
-  const gone = new Set(paths);
-  queryClient.setQueryData(liveOptions(live.overview()).queryKey, (o) => o && { ...o, channels: o.channels.filter((c) => !gone.has(c.path)) });
-}
-
-/** Drop cached reads of removed channels, once nothing shows them. */
-export function dropChannelReads(paths: readonly string[]) {
-  const gone = new Set(paths);
-  queryClient.removeQueries({
-    predicate: ({ queryKey: [, input] }) => {
-      const i = input as { target?: string; channel?: string; scope?: string } | undefined;
-      return [i?.target, i?.channel, i?.scope].some((p) => p !== undefined && gone.has(p));
-    },
-  });
-}
-
-/**
  * A thread's first message from any list already cached (a channel or the
  * inbox), so a thread page can show it while its own query loads.
  */

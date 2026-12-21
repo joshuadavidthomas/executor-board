@@ -28,6 +28,7 @@ export function Modal({
   busy,
   onClose,
   children,
+  wide = false,
   className,
 }: {
   id: string;
@@ -38,6 +39,8 @@ export function Modal({
   busy?: boolean | undefined;
   /** After it closes, however it closed. */
   onClose?: (() => void) | undefined;
+  /** Room for a form or a table, not just a question. */
+  wide?: boolean | undefined;
   children: ReactNode;
   className?: string | undefined;
 }) {
@@ -52,16 +55,17 @@ export function Modal({
       aria-label={label ? undefined : ariaLabel}
       closedby={busy ? "none" : "any"}
       // Before it shows, so its contents are there when it does.
-      onBeforeToggle={(e) => flushSync(() => setOpen(e.newState === "open"))}
-      onCancel={(e) => busy && e.preventDefault()}
-      onClose={onClose}
+      // React passes these up from a dialog or popover inside this one; only this dialog's own count.
+      onBeforeToggle={(e) => e.target === e.currentTarget && flushSync(() => setOpen(e.newState === "open"))}
+      onCancel={(e) => e.target === e.currentTarget && busy && e.preventDefault()}
+      onClose={(e) => e.target === e.currentTarget && onClose?.()}
       onClick={(e) => {
         // A click on the backdrop lands on the dialog itself (Safari has no `closedby`).
         if (e.target === e.currentTarget && !busy) close();
       }}
       className={
         className ??
-        "m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl bg-white p-0 text-zinc-950 shadow-xl ring-1 ring-zinc-950/10 backdrop:bg-zinc-950/30 dark:bg-zinc-900 dark:text-white dark:shadow-none dark:ring-white/10 dark:backdrop:bg-black/60"
+        `m-auto w-[calc(100%-2rem)] ${wide ? "max-w-2xl" : "max-w-md"} rounded-2xl bg-white p-0 text-zinc-950 shadow-xl ring-1 ring-zinc-950/10 backdrop:bg-zinc-950/30 dark:bg-zinc-900 dark:text-white dark:shadow-none dark:ring-white/10 dark:backdrop:bg-black/60`
       }
     >
       <DialogContext value={{ id, open, close }}>{open && children}</DialogContext>

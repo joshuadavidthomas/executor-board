@@ -1,9 +1,9 @@
 import { ArrowPathIcon, LockClosedIcon } from "@heroicons/react/16/solid";
-import { useNavigate, useRouter } from "@tanstack/react-router";
-import { useId, useState } from "react";
-import { dropChannelReads, forgetChannels, live, useLive, write } from "./live.ts";
+import { useRouter } from "@tanstack/react-router";
+import { useId } from "react";
+import { live, useLive, write } from "./live.ts";
 import { attempt, toast, useAction } from "./toasts.ts";
-import { AccessPanel } from "./access.tsx";
+import { AccessDialog } from "./access.tsx";
 import { Button } from "./buttons.tsx";
 import { Composer } from "./composer.tsx";
 import { ConfirmForm, Modal } from "./dialog.tsx";
@@ -18,7 +18,6 @@ export function ChannelView({ channel }: { channel: string }) {
   const check = useLive(live.check(channel.replace(/\/$/, "")));
   const canPost = check.data === undefined || check.data.can.includes("post");
   const manages = !subtree && (check.data?.can.includes("manage") ?? false);
-  const [showAccess, setShowAccess] = useState(false);
   const threads = data?.threads ?? [];
   // `board.task` says only the state; these say which open tasks still wait for an approval.
   const unapproved = new Set((useLive(live.unapproved(channel)).data ?? []).map((t) => t.id));
@@ -37,11 +36,8 @@ export function ChannelView({ channel }: { channel: string }) {
         threads={data ? threads.length : undefined}
         isPrivate={check.data?.private ?? false}
         manages={manages}
-        showAccess={showAccess}
-        onToggleAccess={() => setShowAccess((s) => !s)}
       />
       <Column>
-        {showAccess && manages && <AccessPanel channel={channel} className="mb-4" />}
         {!subtree && canPost && (
           <Composer
             name="message"
@@ -71,21 +67,17 @@ function ChannelHeader({
   threads,
   isPrivate,
   manages,
-  showAccess,
-  onToggleAccess,
 }: {
   channel: string;
   threads: number | undefined;
   isPrivate: boolean;
   manages: boolean;
-  showAccess: boolean;
-  onToggleAccess: () => void;
 }) {
   const follows = useLive(live.follows());
   const following = follows.data?.channels.some((c) => c.channel === channel) ?? false;
   const repos = (useLive(live.sync()).data?.links ?? []).filter((l) => l.pulls === channel || l.issues === channel).map((l) => l.repo);
   const deleting = useId();
-  const navigate = useNavigate();
+  const access = useId();
   const scope = channel.endsWith("/") ? " in this subtree" : "";
   return (
     <PageHeader
@@ -111,7 +103,7 @@ function ChannelHeader({
       actions={
         <>
           {manages && (
-            <Button kind="ghost" aria-expanded={showAccess} onClick={onToggleAccess}>
+            <Button kind="ghost" opens={access}>
               Access
             </Button>
           )}
@@ -120,12 +112,13 @@ function ChannelHeader({
             <Menu
               label="Channel actions"
               items={[
-                { label: "Task policies", onSelect: () => void navigate({ to: "/settings", search: { scope: channel } }) },
-                { label: "GitHub sync", onSelect: () => void navigate({ to: "/settings", search: { scope: channel }, hash: "github-title" }) },
+                { label: "Task policies", link: { to: "/settings", search: { scope: channel } } },
+                { label: "GitHub sync", link: { to: "/settings", search: { scope: channel }, hash: "github-title" } },
                 { label: "Delete channel", danger: true, opens: deleting },
               ]}
             />
           )}
+          {manages && <AccessDialog channel={channel} id={access} />}
           {manages && <DeleteChannelDialog channel={channel} id={deleting} />}
         </>
       }
@@ -176,9 +169,8 @@ function DeleteChannelForm({ channel, titleId, remove }: { channel: string; titl
       onConfirm={async () => {
         const done = await remove.run(() => write("channels.remove", { channel }));
         if (!done) return;
-        forgetChannels(done.channels);
         toast(done.channels.length > 1 ? `Deleted #${done.path} and ${count(done.channels.length - 1, "channel")} under it.` : `Deleted #${done.path}.`);
-        void router.navigate({ to: "/" }).then(() => dropChannelReads(done.channels));
+        void router.navigate({ to: "/" });
         return done;
       }}
     >

@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { followChanges } from "./changes.ts";
-import { live, prefetch, queryClient, useMe } from "./live.ts";
+import { live, prefetch, queryClient, useMe, type InboxFilter } from "./live.ts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
   Link,
@@ -62,8 +62,14 @@ const rootRoute = createRootRouteWithContext<{ queryClient: typeof queryClient }
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
-  loader: () => prefetch(live.inbox("all")),
-  component: InboxView,
+  // The tab is in the URL, so a reload, a link or Back keeps it.
+  validateSearch: (search: Record<string, unknown>): { show?: "unread" | "snoozed" } =>
+    search.show === "unread" || search.show === "snoozed" ? { show: search.show } : {},
+  loaderDeps: ({ search }) => ({ filter: (search.show ?? "all") as InboxFilter }),
+  loader: ({ deps }) => prefetch(live.inbox(deps.filter)),
+  component: function InboxPage() {
+    return <InboxView filter={inboxRoute.useSearch().show ?? "all"} />;
+  },
 });
 
 const tasksRoute = createRoute({
@@ -87,8 +93,12 @@ const channelRoute = createRoute({
   // A splat, since channel paths have slashes; `incidents/` is the subtree.
   path: "/c/$",
   loader: ({ params, location }) => {
-    prefetch(live.channel(channelOf(params._splat, location.pathname)));
+    const channel = channelOf(params._splat, location.pathname);
+    prefetch(live.channel(channel));
+    prefetch(live.check(channel.replace(/\/$/, "")));
+    prefetch(live.unapproved(channel));
     prefetch(live.follows());
+    prefetch(live.sync());
   },
   component: function ChannelPage() {
     const splat = channelRoute.useParams()._splat;
@@ -104,6 +114,8 @@ const threadRoute = createRoute({
   loader: ({ params }) => {
     prefetch(live.thread(params.id));
     prefetch(live.follows());
+    // Opening a thread marks its inbox item read.
+    prefetch(live.inbox("all"));
   },
   component: function ThreadPage() {
     const { id } = threadRoute.useParams();
@@ -116,7 +128,13 @@ const settingsRoute = createRoute({
   path: "/settings",
   validateSearch: (search: Record<string, unknown>): { scope?: string } =>
     typeof search.scope === "string" && search.scope ? { scope: search.scope } : {},
-  loader: () => prefetch(live.access("/")),
+  loaderDeps: ({ search }) => ({ scope: search.scope ?? "/" }),
+  loader: ({ deps: { scope } }) => {
+    prefetch(scope === "/" ? live.access("/") : live.check(scope.replace(/\/$/, "")));
+    prefetch(live.approvals(scope));
+    prefetch(live.risk(scope));
+    prefetch(live.sync());
+  },
   component: function SettingsPage() {
     const { scope } = settingsRoute.useSearch();
     return <SettingsView scope={scope ?? "/"} />;

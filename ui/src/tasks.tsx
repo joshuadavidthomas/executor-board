@@ -1,13 +1,13 @@
 import { CheckIcon } from "@heroicons/react/16/solid";
-import { useState } from "react";
+import { useId } from "react";
 import { live, useLive } from "./live.ts";
 import type { Task } from "./types.ts";
 import { Button } from "./buttons.tsx";
 import { Chip, Labels, TaskBadge, Who, plain, showsLabels } from "./format.tsx";
 import { Empty, ErrorLine, Loading, PageHeader } from "./layout.tsx";
-import { useRowLink } from "./links.ts";
+import { RowLink } from "./links.tsx";
 import { Time } from "./message.tsx";
-import { NewTaskForm } from "./task-form.tsx";
+import { NewTaskDialog } from "./task-form.tsx";
 
 const COLUMNS: { title: string; states: string[] }[] = [
   { title: "Ready", states: ["ready"] },
@@ -20,7 +20,7 @@ const COLUMNS: { title: string; states: string[] }[] = [
 export function TasksView() {
   const open = useLive(live.openTasks());
   const done = useLive(live.doneTasks());
-  const [creating, setCreating] = useState(false);
+  const creating = useId();
   const all = [...(open.data ?? []), ...(done.data ?? [])];
   return (
     <>
@@ -28,23 +28,21 @@ export function TasksView() {
         title="Tasks"
         subtitle="Work agents claim from the queue, oldest first."
         actions={
-          <Button kind={creating ? "secondary" : "primary"} aria-expanded={creating} onClick={() => setCreating((c) => !c)}>
-            {creating ? "Close" : "New task"}
+          <Button kind="primary" opens={creating}>
+            New task
           </Button>
         }
       />
       <div className="px-4 pt-4 pb-24 sm:px-6 lg:px-8">
         <ErrorLine error={open.error ?? done.error} />
-        {creating && <NewTaskForm onDone={() => setCreating(false)} className="mb-8" />}
+        <NewTaskDialog id={creating} />
         {open.pending ? (
           <Loading />
         ) : all.length === 0 ? (
-          !creating && (
-            <Empty title="No tasks yet">
-              A task is work for an agent: instructions it claims from the queue, does, and reports back on. Make one with New task, or turn a thread into one
-              with the board tools.
-            </Empty>
-          )
+          <Empty title="No tasks yet">
+            A task is work for an agent: instructions it claims from the queue, does, and reports back on. Make one with New task, or turn a thread into one
+            with the board tools.
+          </Empty>
         ) : (
           <Board tasks={all} />
         )}
@@ -85,17 +83,15 @@ function Board({ tasks }: { tasks: Task[] }) {
 }
 
 function Card({ task }: { task: Task }) {
-  const link = useRowLink(`/t/${task.id}`);
   const text = task.message.deleted ? "Deleted task" : plain(task.message.text);
   const waitsForApproval = task.approvalRequired && !task.approval && !["completed", "failed", "canceled"].includes(task.state);
   return (
-    <li
-      role="link"
-      tabIndex={0}
-      aria-label={`${text}, ${task.state === "claimed" ? "in progress" : task.state}${waitsForApproval ? ", needs approval" : ""}`}
-      {...link}
-      className="min-w-0 cursor-pointer rounded-lg bg-white p-3 shadow-xs ring-1 ring-zinc-950/10 hover:ring-zinc-950/20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 dark:bg-zinc-900 dark:shadow-none dark:ring-white/10 dark:hover:ring-white/20"
-    >
+    <li className="relative min-w-0 rounded-lg bg-white p-3 shadow-xs ring-1 ring-zinc-950/10 hover:ring-zinc-950/20 dark:bg-zinc-900 dark:shadow-none dark:ring-white/10 dark:hover:ring-white/20">
+      <RowLink
+        thread={task.id}
+        label={`${text}, ${task.state === "claimed" ? "in progress" : task.state}${waitsForApproval ? ", needs approval" : ""}`}
+        className="focus-visible:outline-offset-2"
+      />
       <div className="flex items-center justify-between gap-2">
         <p className="min-w-0 truncate font-mono text-sm/6 text-zinc-500 sm:text-xs/5 dark:text-zinc-400">#{task.channel}</p>
         <TaskBadge state={task.state} />

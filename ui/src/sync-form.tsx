@@ -40,8 +40,10 @@ export function SyncForm({ link, channel, onDone }: { link: SyncLink | undefined
   const [draft, setDraft] = useState(() => draftOf(link, channel));
   const set = (patch: Partial<Draft>) => setDraft((d) => ({ ...d, ...patch }));
   const save = async () => {
-    await write("sync.link", { repo: draft.repo.trim(), ...whereOf(draft), sendReplies: draft.sendReplies, trustPolicy: draft.trustPolicy });
+    const done = await write("sync.link", { repo: draft.repo.trim(), ...whereOf(draft), sendReplies: draft.sendReplies, trustPolicy: draft.trustPolicy });
     toast(link ? `Saved ${link.repo}.` : `Linked ${draft.repo.trim()}.`);
+    // PolicyForm calls onSaved only for a result.
+    return done;
   };
   const saved = () => {
     setDraft(draftOf(undefined, channel));

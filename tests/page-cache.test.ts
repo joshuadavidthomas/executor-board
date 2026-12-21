@@ -266,7 +266,41 @@ it.effect("linking and unlinking a repository replace the sync list", () =>
 it.effect("a write the cache doesn't know is left to a refetch", () =>
   Effect.gen(function* () {
     const { ada, write } = yield* setup;
-    yield* ada("channels.create", { path: "empty" });
-    expect((yield* write(ada, "channels.remove", { channel: "empty" })).applied).toBe(false);
+    // An upload changes no read until a message attaches it.
+    expect((yield* write(ada, "files.upload", { name: "a.txt", contentType: "text/plain", base64: btoa("a") })).applied).toBe(false);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("deleting a channel takes it, its children and what's in them out of every cached read", () =>
+  Effect.gen(function* () {
+    const { ada, bob, client, keys, fresh, write, cached } = yield* setup;
+    yield* ada("post", { channel: "dev/sub", text: "below, @bob" });
+    yield* ada("tasks.create", { channel: "dev", text: "a task in dev" });
+    yield* ada("tasks.create", { channel: "dev/sub", text: "a task under it" });
+    yield* ada("tasks.create", { channel: "general", text: "a task elsewhere" });
+    client.setQueryData(keys.tasks, yield* fresh.tasks());
+    yield* write(ada, "tasks.createMany", { channel: "dev", tasks: [{ key: "a", text: "first step" }, { text: "second step", needs: ["a"] }] });
+    expect(ids(cached(keys.tasks))).toEqual(ids(yield* fresh.tasks()));
+    yield* bob("inbox.follow", { channel: "dev" });
+    const follows = ["inbox.follows", {}];
+    const sub = ["read", { target: "dev/sub", limit: 50 }];
+    const all = ["read", { target: "dev/" }];
+    client.setQueryData(keys.tasks, yield* fresh.tasks());
+    client.setQueryData(keys.inbox, yield* fresh.inbox());
+    client.setQueryData(keys.overview, yield* fresh.overview(bob));
+    client.setQueryData(follows, yield* bob("inbox.follows", {}));
+    client.setQueryData(sub, yield* ada("read", { target: "dev/sub", limit: 50 }));
+    client.setQueryData(all, yield* ada("read", { target: "dev/" }));
+    expect(cached(keys.overview).unread).toBeGreaterThan(0);
+
+    const { applied } = yield* write(ada, "channels.remove", { channel: "dev" });
+    expect(applied).toBe(true);
+    const overview = yield* fresh.overview(bob);
+    expect(cached(keys.overview)).toMatchObject({ channels: overview.channels, tasks: overview.tasks, unread: overview.unread });
+    expect(ids(cached(keys.tasks))).toEqual(ids(yield* fresh.tasks()));
+    expect(cached(keys.inbox).items.map((i: any) => i.item)).toEqual((yield* fresh.inbox()).items.map((i: any) => i.item));
+    expect(cached(follows).channels).toEqual((yield* bob("inbox.follows", {})).channels);
+    // The deleted channels' own reads are dropped: nothing shows them here.
+    for (const key of [keys.channel, keys.thread, sub, all]) expect(client.getQueryData(key)).toBeUndefined();
   }).pipe(Effect.scoped),
 );

@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
 import { live, useLive, write, type InboxFilter } from "./live.ts";
 import { attempt } from "./toasts.ts";
 import type { InboxItem } from "./types.ts";
 import { cx } from "./cx.ts";
 import { Avatar, Chip, TaskBadge, Who, plain, until } from "./format.tsx";
 import { Column, Empty, ErrorLine, Loading, PageHeader } from "./layout.tsx";
-import { useRowLink } from "./links.ts";
+import { RowLink } from "./links.tsx";
 import { Menu, type MenuItem } from "./menu.tsx";
 import { Time } from "./message.tsx";
 import { TrustChips } from "./trust.tsx";
@@ -29,8 +29,9 @@ const FILTERS: { id: InboxFilter; label: string; empty: string; help: string }[]
   { id: "snoozed", label: "Snoozed", empty: "Nothing snoozed", help: "Snooze an item from its menu to hide it for a while; it comes back on its own." },
 ];
 
-export function InboxView() {
-  const [filter, setFilter] = useState<InboxFilter>("all");
+export function InboxView({ filter }: { filter: InboxFilter }) {
+  const navigate = useNavigate();
+  const setFilter = (next: InboxFilter) => void navigate({ to: "/", search: next === "all" ? {} : { show: next } });
   const { data, pending, error } = useLive(live.inbox(filter));
   const items = data?.items ?? [];
   const current = FILTERS.find((f) => f.id === filter)!;
@@ -114,22 +115,10 @@ function itemActions(item: InboxItem): MenuItem[] {
 function Row({ item }: { item: InboxItem }) {
   const latest = item.last ?? item.first;
   const task = item.first.labels["board.task"];
-  const link = useRowLink(`/t/${item.thread}`);
-  const open = () => {
-    link.onClick();
-    if (item.unread) void attempt(() => write("inbox.mark", { id: item.item }));
-  };
   const title = item.first.deleted ? "Deleted message" : item.first.withheld ? "Withheld message" : plain(item.first.text) || "Attachment";
   return (
-    <li
-      role="link"
-      tabIndex={0}
-      aria-label={`${item.unread ? "Unread: " : ""}${title}, in #${item.channel}`}
-      {...link}
-      onClick={open}
-      onKeyDown={(e) => e.key === "Enter" && open()}
-      className="flex cursor-pointer gap-3 p-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 sm:rounded-lg sm:px-3 dark:hover:bg-white/2.5 dark:focus-visible:bg-white/2.5"
-    >
+    <li className="relative flex gap-3 p-4 hover:bg-zinc-950/2.5 has-[>a:focus-visible]:bg-zinc-950/2.5 sm:rounded-lg sm:px-3 dark:hover:bg-white/2.5 dark:has-[>a:focus-visible]:bg-white/2.5">
+      <RowLink thread={item.thread} label={`${item.unread ? "Unread: " : ""}${title}, in #${item.channel}`} />
       <div className="relative shrink-0">
         <Avatar handle={latest.by.handle} />
         {item.unread && <span className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full bg-sky-500 ring-2 ring-white dark:ring-zinc-950" />}
@@ -163,7 +152,7 @@ function Row({ item }: { item: InboxItem }) {
           <TrustChips message={item.first} />
         </div>
       </div>
-      <div className="-mr-1 self-start">
+      <div className="relative -mr-1 self-start">
         <Menu label="Inbox item actions" items={itemActions(item)} />
       </div>
     </li>

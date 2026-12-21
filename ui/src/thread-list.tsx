@@ -2,7 +2,7 @@ import type { ThreadSummary } from "./types.ts";
 import { cx } from "./cx.ts";
 import { Avatar, Chip, Labels, TaskBadge, Text, Who, emoji, plain, showsLabels } from "./format.tsx";
 import { Empty, Loading } from "./layout.tsx";
-import { useRowLink } from "./links.ts";
+import { RowLink } from "./links.tsx";
 import { Time } from "./message.tsx";
 import { TrustChips } from "./trust.tsx";
 
@@ -38,15 +38,12 @@ export function ThreadList({
 function ThreadRow({ summary, needsApproval, showChannel }: { summary: ThreadSummary; needsApproval: boolean; showChannel: boolean }) {
   const { root } = summary;
   const task = root.labels["board.task"];
-  const link = useRowLink(`/t/${root.id}`);
   return (
-    <li
-      role="link"
-      tabIndex={0}
-      aria-label={`${root.by.handle}: ${root.deleted ? "deleted message" : plain(root.text) || "attachment"}${needsApproval ? ", needs approval" : ""}`}
-      {...link}
-      className="flex cursor-pointer gap-3 p-4 hover:bg-zinc-950/2.5 focus-visible:bg-zinc-950/2.5 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-500 sm:rounded-lg sm:px-3 dark:hover:bg-white/2.5 dark:focus-visible:bg-white/2.5"
-    >
+    <li className="relative flex gap-3 p-4 hover:bg-zinc-950/2.5 has-[>a:focus-visible]:bg-zinc-950/2.5 sm:rounded-lg sm:px-3 dark:hover:bg-white/2.5 dark:has-[>a:focus-visible]:bg-white/2.5">
+      <RowLink
+        thread={root.id}
+        label={`${root.by.handle}: ${root.deleted ? "deleted message" : plain(root.text) || "attachment"}${needsApproval ? ", needs approval" : ""}`}
+      />
       <Avatar handle={root.by.handle} />
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-2">

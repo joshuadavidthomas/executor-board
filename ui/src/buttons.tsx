@@ -1,4 +1,4 @@
-import type { ComponentType, ReactNode, SVGProps } from "react";
+import type { ComponentType, CSSProperties, ReactNode, SVGProps } from "react";
 import { cx } from "./cx.ts";
 
 /** Grows a small control's hit area to 48px on touch screens, without changing its look. */
@@ -67,18 +67,24 @@ export function Button({
   );
 }
 
-/** The small square icon button: 28px, with a 48px touch target on coarse pointers. */
+/**
+ * The small square icon button: 28px, with a 48px touch target on coarse
+ * pointers. It runs `onClick`, or opens the `popover` right after it (spread
+ * `useAnchored().trigger`), and stays lit while that's open.
+ */
 export function IconButton({
   icon: Icon,
   label,
   onClick,
-  expanded,
+  popoverTarget,
+  style,
   className,
 }: {
   icon: ComponentType<SVGProps<SVGSVGElement>>;
   label: string;
-  onClick: () => void;
-  expanded?: boolean | undefined;
+  onClick?: (() => void) | undefined;
+  popoverTarget?: string | undefined;
+  style?: CSSProperties | undefined;
   className?: string | undefined;
 }) {
   return (
@@ -86,13 +92,14 @@ export function IconButton({
       type="button"
       aria-label={label}
       title={label}
-      aria-expanded={expanded}
+      popoverTarget={popoverTarget}
+      style={style}
       onClick={(e) => {
         e.stopPropagation();
-        onClick();
+        onClick?.();
       }}
       className={cx(
-        "relative grid size-7 shrink-0 place-items-center rounded-md hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 aria-expanded:bg-zinc-950/5 dark:hover:bg-white/10 dark:aria-expanded:bg-white/10 [&_svg]:fill-zinc-400 hover:[&_svg]:fill-zinc-700 dark:[&_svg]:fill-zinc-500 dark:hover:[&_svg]:fill-zinc-200",
+        "relative grid size-7 shrink-0 place-items-center rounded-md hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 has-[+:popover-open]:bg-zinc-950/5 dark:hover:bg-white/10 dark:has-[+:popover-open]:bg-white/10 [&_svg]:fill-zinc-400 hover:[&_svg]:fill-zinc-700 dark:[&_svg]:fill-zinc-500 dark:hover:[&_svg]:fill-zinc-200",
         className,
       )}
     >

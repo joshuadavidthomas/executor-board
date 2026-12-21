@@ -1,5 +1,7 @@
 import { ArrowTopRightOnSquareIcon, FaceSmileIcon } from "@heroicons/react/16/solid";
 import { useId, useState } from "react";
+import { cx } from "./cx.ts";
+import { ANCHORED, useAnchored } from "./popover.ts";
 import { write } from "./live.ts";
 import { attempt, useAction } from "./toasts.ts";
 import type { Actor, Message } from "./types.ts";
@@ -40,7 +42,6 @@ export function MessageView({
   manages?: boolean | undefined;
   isRoot?: boolean | undefined;
 }) {
-  const [picking, setPicking] = useState(false);
   const deleting = useId();
   const [editing, setEditing] = useState(false);
   const remove = useAction(true);
@@ -70,7 +71,7 @@ export function MessageView({
         <div className="flex items-start gap-2">
           <MessageMeta message={message} className="flex-1" />
           <div className="flex shrink-0 gap-0.5">
-            <IconButton icon={FaceSmileIcon} label="Add reaction" expanded={picking} onClick={() => setPicking((p) => !p)} />
+            <ReactionPicker onPick={(name) => void react(name, false)} />
             {canDelete && (
               <Menu
                 label="Message actions"
@@ -90,12 +91,9 @@ export function MessageView({
             Couldn't send to GitHub: {message.syncError}
           </p>
         )}
-        {(showsLabels(message.labels) || message.reactions.length > 0 || picking) && (
+        {(showsLabels(message.labels) || message.reactions.length > 0) && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <Reactions message={message} me={me} picking={picking} onPick={(name) => {
-                setPicking(false);
-                void react(name, false);
-              }} onToggle={react} />
+            <Reactions message={message} me={me} onToggle={react} />
             <Labels labels={message.labels} />
           </div>
         )}
@@ -145,19 +143,39 @@ function MessageMeta({ message, className }: { message: Message; className?: str
 }
 
 /** Reaction counts you can toggle, and the quick picker while it's open. */
-function Reactions({
-  message,
-  me,
-  picking,
-  onPick,
-  onToggle,
-}: {
-  message: Message;
-  me: Actor | undefined;
-  picking: boolean;
-  onPick: (name: string) => void;
-  onToggle: (name: string, remove: boolean) => void;
-}) {
+/** The reaction button and its quick reactions, a `popover` under it: picking one closes it. */
+function ReactionPicker({ onPick }: { onPick: (name: string) => void }) {
+  const { trigger, panel } = useAnchored();
+  return (
+    <>
+      <IconButton icon={FaceSmileIcon} label="Add reaction" {...trigger} />
+      <div
+        {...panel}
+        role="group"
+        aria-label="Quick reactions"
+        onToggle={(e) => e.newState === "open" && e.currentTarget.querySelector("button")?.focus()}
+        className={cx(ANCHORED, "gap-1 rounded-full bg-white p-1 shadow-lg ring-1 ring-zinc-950/10 open:flex dark:bg-zinc-800 dark:shadow-none dark:ring-white/10")}
+      >
+        {QUICK_REACTIONS.map((name) => (
+          <button
+            type="button"
+            key={name}
+            aria-label={`React with ${name.replace(/_/g, " ")}`}
+            popoverTarget={panel.id}
+            popoverTargetAction="hide"
+            onClick={() => onPick(name)}
+            className="relative grid size-8 place-items-center rounded-full text-base/6 hover:bg-zinc-950/5 focus:outline-none focus-visible:bg-zinc-950/5 dark:hover:bg-white/10 dark:focus-visible:bg-white/10"
+          >
+            <TouchTarget />
+            {emoji(name)}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function Reactions({ message, me, onToggle }: { message: Message; me: Actor | undefined; onToggle: (name: string, remove: boolean) => void }) {
   return (
     <>
       {message.reactions.map((r) => {
@@ -182,19 +200,6 @@ function Reactions({
           </button>
         );
       })}
-      {picking &&
-        QUICK_REACTIONS.map((name) => (
-          <button
-            type="button"
-            key={name}
-            aria-label={`React with ${name.replace(/_/g, " ")}`}
-            onClick={() => onPick(name)}
-            className="relative grid h-7 w-9 place-items-center rounded-full bg-white text-sm/6 ring-1 ring-zinc-950/10 hover:bg-zinc-50 dark:bg-white/5 dark:ring-white/10 dark:hover:bg-white/10"
-          >
-            <TouchTarget />
-            {emoji(name)}
-          </button>
-        ))}
     </>
   );
 }

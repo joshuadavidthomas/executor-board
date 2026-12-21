@@ -1,12 +1,13 @@
 import { Bars3Icon, Cog6ToothIcon, InboxIcon, LockClosedIcon, PlusIcon, QueueListIcon, XMarkIcon } from "@heroicons/react/16/solid";
 import { Link, useRouter } from "@tanstack/react-router";
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useId, type CSSProperties, type ReactNode } from "react";
 import { live, useLive, write } from "./live.ts";
 import { useAction } from "./toasts.ts";
 import type { Actor } from "./types.ts";
 import { TouchTarget } from "./buttons.tsx";
 import { cx } from "./cx.ts";
 import { Modal, useDialog } from "./dialog.tsx";
+import { ANCHORED, useAnchored } from "./popover.ts";
 
 export function Logo() {
   return (
@@ -147,50 +148,72 @@ function ChannelItem({ node: n }: { node: Node }) {
   );
 }
 
-function NewChannelForm({ onClose }: { onClose: () => void }) {
+/**
+ * The + button and the new-channel form, a `popover` under it: Escape or a
+ * click outside closes it, and closing it clears it.
+ */
+function NewChannel() {
   const router = useRouter();
-  const [name, setName] = useState("");
+  const { trigger, panel } = useAnchored();
   const create = useAction(true);
-  const hint = "new-channel-hint";
+  const input = useId();
+  const hint = useId();
   return (
-    <form
-      className="grid grid-cols-1 gap-1.5 px-2 pb-2"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        const target = name.trim().replace(/^#/, "");
-        if (!target) return;
-        const made = await create.run(() => write("channels.create", { path: target }));
-        if (!made) return;
-        onClose();
-        void router.navigate({ to: `/c/${made.path}` });
-      }}
-    >
-      <label htmlFor="new-channel" className="sr-only">
-        New channel name
-      </label>
-      <input
-        id="new-channel"
-        autoFocus
-        name="channel"
-        autoCapitalize="none"
-        autoCorrect="off"
-        spellCheck={false}
-        aria-describedby={hint}
-        aria-invalid={create.error ? true : undefined}
-        disabled={create.busy}
-        className="w-full rounded-lg bg-white p-2.5 font-mono text-base/6 text-zinc-950 ring-1 ring-zinc-950/10 placeholder:text-zinc-400 focus:outline-2 focus:-outline-offset-1 focus:outline-blue-500 aria-invalid:ring-rose-500 sm:text-sm/6 sm:pointer-fine:py-1.5 dark:bg-white/5 dark:text-white dark:ring-white/10 dark:placeholder:text-zinc-500"
-        placeholder="team/topic"
-        value={name}
-        onChange={(e) => {
-          setName(e.target.value);
+    <>
+      <button
+        type="button"
+        {...trigger}
+        className="relative grid size-7 place-items-center rounded-md hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500 has-[+:popover-open]:bg-zinc-950/5 dark:hover:bg-white/10 dark:has-[+:popover-open]:bg-white/10"
+        aria-label="New channel"
+        title="New channel"
+      >
+        <TouchTarget />
+        <PlusIcon className="size-4 fill-zinc-500 dark:fill-zinc-400" />
+      </button>
+      <div
+        {...panel}
+        onToggle={(e) => {
+          if (e.newState === "open") return e.currentTarget.querySelector("input")?.focus();
+          e.currentTarget.querySelector("form")?.reset();
           create.reset();
         }}
-        onKeyDown={(e) => e.key === "Escape" && onClose()}
-      />
-      <p id={hint} className={cx("px-0.5 text-sm/5", create.error ? "text-rose-700 dark:text-rose-400" : "text-zinc-500 dark:text-zinc-400")}>
-        {create.busy ? "Creating…" : create.error ? create.error : "Press Enter to create. Use / to nest."}
-      </p>
-    </form>
+        className={cx(ANCHORED, "w-60 rounded-xl bg-white p-2 shadow-lg ring-1 ring-zinc-950/10 dark:bg-zinc-800 dark:shadow-none dark:ring-white/10")}
+      >
+        <form
+          className="grid grid-cols-1 gap-1.5"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const form = e.currentTarget;
+            const target = String(new FormData(form).get("channel") ?? "").trim().replace(/^#/, "");
+            if (!target) return;
+            const made = await create.run(() => write("channels.create", { path: target }));
+            if (!made) return;
+            form.closest<HTMLElement>("[popover]")?.hidePopover();
+            void router.navigate({ to: `/c/${made.path}` });
+          }}
+        >
+          <label htmlFor={input} className="sr-only">
+            New channel name
+          </label>
+          <input
+            id={input}
+            name="channel"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            aria-describedby={hint}
+            aria-invalid={create.error ? true : undefined}
+            disabled={create.busy}
+            className="w-full rounded-lg bg-white p-2.5 font-mono text-base/6 text-zinc-950 ring-1 ring-zinc-950/10 placeholder:text-zinc-400 focus:outline-2 focus:-outline-offset-1 focus:outline-blue-500 aria-invalid:ring-rose-500 sm:text-sm/6 sm:pointer-fine:py-1.5 dark:bg-white/5 dark:text-white dark:ring-white/10 dark:placeholder:text-zinc-500"
+            placeholder="team/topic"
+            onChange={() => create.reset()}
+          />
+          <p id={hint} className={cx("px-0.5 text-sm/5", create.error ? "text-rose-700 dark:text-rose-400" : "text-zinc-500 dark:text-zinc-400")}>
+            {create.busy ? "Creating…" : create.error ? create.error : "Press Enter to create. Use / to nest."}
+          </p>
+        </form>
+      </div>
+    </>
   );
 }
 
@@ -209,7 +232,6 @@ export function Sidebar({ me }: { me: Actor | undefined }) {
 /** What the sidebar and the drawer show; `close` is the drawer's close button. */
 function SidebarContents({ me, close }: { me: Actor | undefined; close?: ReactNode }) {
   const overview = useLive(live.overview());
-  const [adding, setAdding] = useState(false);
   const nodes = channelTree(overview.data?.channels ?? []);
   const counts = overview.data?.tasks ?? {};
   const actionable = (counts.ready ?? 0) + (counts.blocked ?? 0);
@@ -233,19 +255,8 @@ function SidebarContents({ me, close }: { me: Actor | undefined; close?: ReactNo
       </div>
       <div className="flex items-center justify-between py-1 pr-2 pl-4 lg:pt-4">
         <h2 className="text-sm/5 font-medium text-zinc-500 sm:text-xs/5 dark:text-zinc-400">Channels</h2>
-        <button
-          type="button"
-          className="relative grid size-7 place-items-center rounded-md hover:bg-zinc-950/5 focus-visible:outline-2 focus-visible:outline-blue-500 aria-expanded:bg-zinc-950/5 dark:hover:bg-white/10 dark:aria-expanded:bg-white/10"
-          onClick={() => setAdding((a) => !a)}
-          aria-label="New channel"
-          title="New channel"
-          aria-expanded={adding}
-        >
-          <TouchTarget />
-          <PlusIcon className="size-4 fill-zinc-500 dark:fill-zinc-400" />
-        </button>
+        <NewChannel />
       </div>
-      {adding && <NewChannelForm onClose={() => setAdding(false)} />}
       <ul role="list" className="grid flex-1 grid-cols-1 content-start gap-0.5 overflow-y-auto px-2 pb-6">
         {nodes.map((n) => (
           <ChannelItem key={n.path} node={n} />

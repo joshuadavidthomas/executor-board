@@ -8,6 +8,7 @@
  * write can't leave the page behind, and a burst of changes costs one refresh.
  */
 import type { QueryClient } from "@tanstack/react-query";
+import { refreshes } from "./cache.ts";
 
 const CHANGES_PATH = "/_executor/changes";
 
@@ -27,7 +28,7 @@ let tracker: { begin: () => EndWrite } | undefined;
  * if none comes); one that wasn't refetches at once.
  */
 export function beginWrite(client: QueryClient): EndWrite {
-  return tracker?.begin() ?? (() => void client.invalidateQueries());
+  return tracker?.begin() ?? (() => void client.invalidateQueries({ predicate: refreshes }));
 }
 
 export function followChanges(client: QueryClient): () => void {
@@ -39,7 +40,7 @@ export function followChanges(client: QueryClient): () => void {
   const flush = () => {
     if (!owed || client.isFetching() > 0) return;
     owed = false;
-    void client.invalidateQueries();
+    void client.invalidateQueries({ predicate: refreshes });
   };
   const settle = () => {
     clearTimeout(waiting);

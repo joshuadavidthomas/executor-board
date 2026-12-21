@@ -3,8 +3,7 @@ import { useId, useState } from "react";
 import { live, useLive, write } from "./live.ts";
 import { useAction } from "./toasts.ts";
 import { Button, TouchTarget } from "./buttons.tsx";
-import { cx } from "./cx.ts";
-import { ConfirmDialog } from "./dialog.tsx";
+import { ConfirmDialog, Modal, useDialog } from "./dialog.tsx";
 import { Input, Select } from "./forms.tsx";
 import { Avatar, Who } from "./format.tsx";
 
@@ -29,8 +28,19 @@ function roleOf(perms: string[]): string {
 
 type Grant = { handle: string; scope: string; perms: string[] };
 
-/** Who can see and write in a channel, for people who manage it. */
-export function AccessPanel({ channel, className }: { channel: string; className?: string | undefined }) {
+/** Who can see and write in a channel, for people who manage it, in a dialog that the button with `opens={id}` shows. */
+export function AccessDialog({ channel, id }: { channel: string; id: string }) {
+  const titleId = useId();
+  return (
+    <Modal id={id} label={titleId} wide>
+      <AccessPanel channel={channel} titleId={titleId} />
+    </Modal>
+  );
+}
+
+/** Mounted while the dialog is open, so its reads run then. */
+function AccessPanel({ channel, titleId }: { channel: string; titleId: string }) {
+  const dialog = useDialog();
   const { data, pending } = useLive(live.access(channel));
   const check = useLive(live.check(channel));
   const isPrivate = check.data?.private ?? false;
@@ -46,11 +56,11 @@ export function AccessPanel({ channel, className }: { channel: string; className
   }
 
   return (
-    <section aria-labelledby="access-title" className={cx("rounded-xl bg-zinc-50 p-4 ring-1 ring-zinc-950/5 dark:bg-white/2.5 dark:ring-white/10", className)}>
+    <div className="p-5 sm:p-6">
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
         <div className="min-w-0 flex-1 basis-64">
-          <h2 id="access-title" className="text-base/7 font-semibold text-zinc-950 sm:text-sm/6 dark:text-white">
-            Access
+          <h2 id={titleId} className="text-lg font-semibold text-balance sm:text-base">
+            Access to #{channel}
           </h2>
           <p className="text-base/6 text-pretty text-zinc-500 sm:text-sm/6 dark:text-zinc-400">
             {isPrivate
@@ -75,7 +85,10 @@ export function AccessPanel({ channel, className }: { channel: string; className
         </ul>
       )}
       <GrantForm channel={channel} />
-    </section>
+      <div className="mt-6 flex justify-end">
+        <Button onClick={dialog.close}>Done</Button>
+      </div>
+    </div>
   );
 }
 

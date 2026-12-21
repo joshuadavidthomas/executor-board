@@ -5,8 +5,8 @@
  * The board's writes return what they changed: a message (`post`, `reply`,
  * `edit`, `remove`, `react`, `label`), a task with its root message (the task
  * tools), an inbox item (`inbox.mark`, `snooze`, `unsnooze`), and a few
- * smaller results (a follow, a new channel, your actor). Each is applied the
- * way the server's reads would show it:
+ * smaller results (a follow, a new or deleted channel, your actor, a settings
+ * read). Each is applied the way the server's reads would show it:
  *
  * - a message is put in place wherever it's cached, and its thread moves to
  *   the top of its channel (a channel lists threads by latest activity, and
@@ -21,7 +21,7 @@
  * of things not cached) is left to Executor's change notice for the write,
  * which refetches what's shown once (`changes.ts`).
  */
-import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import type { Input, Output, ToolName } from "./call.ts";
 import type { Actor, InboxItem, Message, Task, ThreadSummary } from "./types.ts";
 
@@ -36,7 +36,7 @@ type Follows = {
 type Filter = Readonly<Record<string, unknown>>;
 
 /** The writes that add something to a list: a new thread, a reply, a task's new thread. */
-const ADDS = new Set<ToolName>(["post", "reply", "tasks.create"]);
+const ADDS = new Set<ToolName>(["post", "reply", "tasks.create", "tasks.createMany"]);
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
 const isMessage = (v: unknown): v is Message =>
@@ -344,6 +344,81 @@ function addChannel(client: QueryClient, channel: OverviewChannel) {
   );
 }
 
+// Deleted channels -----------------------------------------------------------
+
+const isRemoved = (v: unknown): v is { channels: readonly string[] } =>
+  isObject(v) && Array.isArray(v["channels"]) && isObject(v["removed"]);
+
+/** The channel a cached query is about: a thread's read by its messages, any other by its target, channel or scope. */
+function channelOf(key: QueryKey, data: unknown): string | undefined {
+  const read = data as Read | undefined;
+  const thread = read?.messages?.[0]?.channel ?? read?.task?.channel;
+  if (thread) return thread;
+  const filter = filterOf(key);
+  const named = [filter["target"], filter["channel"], filter["scope"]].find((v) => typeof v === "string") as string | undefined;
+  return named?.replace(/\/$/, "");
+}
+
+const orphaned = new WeakSet<Query>();
+
+/** Whether a refresh should refetch this query: not one of a deleted channel, which would only fail. */
+export const refreshes = (query: Query) => !orphaned.has(query);
+
+/**
+ * Deleted channels leave every cached read: the sidebar, the task lists and
+ * the inbox (with their counts), your follows and the threads of a subtree.
+ * Their own reads (the channel, its threads, its settings) are dropped once
+ * nothing shows them, so a page still open on one doesn't fetch a channel
+ * that's gone.
+ */
+function removeChannels(client: QueryClient, paths: readonly string[]) {
+  const gone = new Set(paths);
+  const now = Date.now();
+  const tasks = new Map<string, Task>();
+  for (const [key, list] of cached<readonly Task[]>(client, "tasks.list")) {
+    if (!Array.isArray(list)) continue;
+    for (const t of list) if (gone.has(t.channel)) tasks.set(t.id, t);
+    const next = list.filter((t) => !gone.has(t.channel));
+    if (next.length !== list.length) client.setQueryData(key, next);
+  }
+  const unread = new Set<string>();
+  for (const [key, data] of cached<Items>(client, "inbox.list")) {
+    if (!data) continue;
+    for (const i of data.items) if (gone.has(i.channel) && countsUnread(i, now)) unread.add(i.item);
+    const items = data.items.filter((i) => !gone.has(i.channel));
+    if (items.length !== data.items.length) client.setQueryData<Items>(key, { ...data, items });
+  }
+  client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => {
+    if (!o) return o;
+    const counts: Record<string, number> = { ...o.tasks };
+    for (const t of tasks.values()) counts[t.state] = (counts[t.state] ?? 0) - 1;
+    for (const [state, n] of Object.entries(counts)) if (n <= 0) delete counts[state];
+    return { ...o, channels: o.channels.filter((c) => !gone.has(c.path)), tasks: counts, unread: Math.max(0, o.unread - unread.size) };
+  });
+  client.setQueriesData<Follows>({ queryKey: ["inbox.follows"] }, (f) =>
+    f && { ...f, channels: f.channels.filter((c) => !gone.has(c.channel)), threads: f.threads.filter((t) => !t.root || !gone.has(t.root.channel)) },
+  );
+  for (const [key, data] of cached<Read>(client, "read")) {
+    if (!data?.threads) continue;
+    const threads = data.threads.filter((t) => !gone.has(t.root.channel));
+    if (threads.length !== data.threads.length) client.setQueryData<Read>(key, { ...data, threads });
+  }
+  const cache = client.getQueryCache();
+  for (const query of cache.findAll({ predicate: (q) => gone.has(channelOf(q.queryKey, q.state.data) ?? "") })) {
+    if (query.getObserversCount() === 0) {
+      cache.remove(query);
+      continue;
+    }
+    // Still shown (the page or dialog it was deleted from, until it leaves): it isn't refreshed, only dropped.
+    orphaned.add(query);
+    const stop = cache.subscribe((event) => {
+      if (event.query !== query || event.type !== "observerRemoved" || query.getObserversCount() > 0) return;
+      stop();
+      cache.remove(query);
+    });
+  }
+}
+
 // Settings ---------------------------------------------------------------------
 
 /**
@@ -392,12 +467,16 @@ export function applyWrite<N extends ToolName>(client: QueryClient, name: N, inp
     applyMessage(client, name, message);
     return true;
   }
-  if (isTask(r)) {
-    const created = name === "tasks.create";
-    if (created) addThread(client, r.message);
-    applyTask(client, r, findTask(client, (t) => t.id === r.id), created);
-    client.setQueriesData({}, (data: unknown) => withMessage(data, r.message));
-    bumpThread(client, r.message.id);
+  // `tasks.createMany` returns its plan's tasks, in order.
+  const tasks = isTask(r) ? [r] : Array.isArray(r) && r.length > 0 && r.every(isTask) ? r : undefined;
+  if (tasks) {
+    const created = name === "tasks.create" || name === "tasks.createMany";
+    for (const t of tasks) {
+      if (created) addThread(client, t.message);
+      applyTask(client, t, findTask(client, (x) => x.id === t.id), created);
+      client.setQueriesData({}, (data: unknown) => withMessage(data, t.message));
+      bumpThread(client, t.message.id);
+    }
     return true;
   }
   if (isInboxItem(r)) {
@@ -419,6 +498,10 @@ export function applyWrite<N extends ToolName>(client: QueryClient, name: N, inp
   }
   if (name === "handle.set" && isActor(r)) {
     client.setQueriesData<Overview>({ queryKey: ["overview"] }, (o) => (o && o.me.id === r.id ? { ...o, me: r } : o));
+    return true;
+  }
+  if (name === "channels.remove" && isRemoved(r)) {
+    removeChannels(client, r.channels);
     return true;
   }
   const setting = SETTINGS[name];

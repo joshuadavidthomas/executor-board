@@ -109,7 +109,7 @@ export const emoji = (name: string) => EMOJI[name] ?? (/^[a-z0-9_+-]+$/.test(nam
 // bold, mentions, links). React escapes everything else.
 
 const LINK =
-  "text-sky-700 underline decoration-sky-700/30 underline-offset-2 hover:decoration-sky-700 dark:text-sky-400 dark:decoration-sky-400/30 dark:hover:decoration-sky-400";
+  "relative text-sky-700 underline decoration-sky-700/30 underline-offset-2 hover:decoration-sky-700 dark:text-sky-400 dark:decoration-sky-400/30 dark:hover:decoration-sky-400";
 
 function inline(text: string, key: string): ReactNode[] {
   const out: ReactNode[] = [];
