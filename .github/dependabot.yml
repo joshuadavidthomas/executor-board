@@ -8,8 +8,10 @@ updates:
     cooldown:
       default-days: 7
     ignore:
-      # Executor apps 2 pins `apps` to the `next` tag (`2.0.0-next.4`).
+      # Executor apps 2 pins `apps` to the `next` tag (`2.0.0-next.4`) and exact `effect@4.1.6`.
       - dependency-name: "apps"
+      - dependency-name: "effect"
+      - dependency-name: "@effect/*"
     groups:
       npm:
         patterns:
