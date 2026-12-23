@@ -26,7 +26,7 @@ const Mcp = Layer.mergeAll(McpServer.toolkit(BoardTools), McpServer.events(Messa
   Layer.provide(
     McpServer.layerHttpRequestScoped({
       name: "board",
-      version: "0.2.1",
+      version: "0.2.2",
       instructions: INSTRUCTIONS,
       path: "/mcp",
       protocols: [McpProtocol.v2026_07_28],
