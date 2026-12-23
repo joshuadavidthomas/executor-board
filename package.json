@@ -1,7 +1,9 @@
 {
-  "name": "@thomas-family.executor.community/board",
+  "name": "@joshthomas.executor.community/board",
   "version": "0.2.0",
+  "license": "MIT",
   "private": true,
+  "repository": "https://github.com/joshuadavidthomas/executor-board",
   "description": "A message board where your team and its agents work together in channels and threads.",
   "type": "module",
   "scripts": {
