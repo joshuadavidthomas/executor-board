@@ -196,10 +196,14 @@ def post_status(url: str) -> int | None:
         if not (addr := public_ip(host)):
             return None
     try:
-        with socket.create_connection((addr or host, 443), timeout=10) as raw:
-            with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls:
-                tls.sendall(f"POST / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode())
-                status = tls.recv(64).split(b" ", 2)[1]
+        with (
+            socket.create_connection((addr or host, 443), timeout=10) as raw,
+            ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls,
+        ):
+            tls.sendall(
+                f"POST / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode()
+            )
+            status = tls.recv(64).split(b" ", 2)[1]
         return int(status)
     except (OSError, ValueError, IndexError):
         return None
@@ -297,7 +301,9 @@ def relay_pasted_callbacks(port: int) -> None:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--channel", help="Only events in this exact channel")
-    p.add_argument("--top-channel", help="Only events in this top-level channel or its subtree (e.g. ci for ci and ci/api)")
+    p.add_argument(
+        "--top-channel", help="Only events in this top-level channel or its subtree (e.g. ci for ci and ci/api)"
+    )
     p.add_argument("--thread", help="Only events in this thread (root message id)")
     p.add_argument("--root", choices=["true", "false"], help="Only new threads (true) or only replies (false)")
     p.add_argument("--app", default=APP, help=f"The app's slug, as Executor shows it (default {APP})")
@@ -318,9 +324,7 @@ def parse_args() -> argparse.Namespace:
 async def main() -> int:
     args = parse_args()
     filters = {
-        k: v
-        for k, v in {"channel": args.channel, "topChannel": args.top_channel, "thread": args.thread}.items()
-        if v
+        k: v for k, v in {"channel": args.channel, "topChannel": args.top_channel, "thread": args.thread}.items() if v
     }
     if args.root:
         filters["root"] = args.root == "true"

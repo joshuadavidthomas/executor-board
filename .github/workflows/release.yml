@@ -1,0 +1,92 @@
+name: release
+
+# Pushing an annotated vX.Y.Z or vX.Y.Z-rcN tag on main runs lint and test
+# uncached, deploys and publishes @joshthomas.executor.community/board on
+# Executor Cloud, and creates the GitHub release with the tag's message, the
+# published package's DID/CID/integrity, and this run's jobs.
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check tag, branch, and package.json version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: tools/release.sh check "$TAG"
+
+  lint:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: $/.github/workflows/lint.yml
+    with:
+      no_cache: true
+
+  test:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: $/.github/workflows/test.yml
+    with:
+      no_cache: true
+
+  publish:
+    name: Publish
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write # gh release create
+      actions: read # this run's jobs, for the release body
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install dependencies and build UI
+        run: |
+          npm ci
+          npm run build
+
+      - name: Deploy and publish to Executor
+        env:
+          EXECUTOR_ACCESS_TOKEN: ${{ secrets.EXECUTOR_ACCESS_TOKEN }}
+          EXECUTOR_HOST: ${{ vars.EXECUTOR_HOST || 'https://api.executor.sh' }}
+          EXECUTOR_ORG: ${{ vars.EXECUTOR_ORG || 'c65595a4-2c92-4457-aad6-a7e9ae52a790' }}
+          EXECUTOR_APP: ${{ vars.EXECUTOR_APP || 'app_e898fb25-565f-43a3-ba11-6aa3441df92b' }}
+          PUBLISHED_JSON: ${{ runner.temp }}/published.json
+        run: tools/release.sh executor "$TAG"
+
+      - name: Create GitHub release
+        env:
+          PUBLISHED_JSON: ${{ runner.temp }}/published.json
+        run: tools/release.sh publish "$TAG" "$PUBLISHED_JSON"
