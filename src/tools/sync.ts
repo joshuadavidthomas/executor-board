@@ -35,19 +35,14 @@ export const List = Tool.make("sync.list", {
 
 export const Link = Tool.make("sync.link", {
   description:
-    "Sync a GitHub repository into the board, or change how it syncs: each pull request and issue becomes a thread, with comments, reviews and inline review comments as replies, and GitHub's state as labels on the root (`pr`/`issue`, `state`, `review`, `head`, `tag.<label>`, `assignee.<login>`). Give `channel` for both, or `pulls` and `issues` to split them. Nothing goes back to GitHub unless `sendReplies` is true, and then only replies written on the board; a board thread never opens an issue. Needs `sync` in each channel, and to relink a repository, `sync` where it syncs now too. The board registers the repository's webhook and rereads its Vouch list in the background; `sync.list` shows how that went. Turning `sendReplies` off drops replies still waiting to go. Channel access doesn't extend to GitHub: anyone who can see the repository sees replies sent there. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Link a GitHub repository to channels and set its `sendReplies` and `trustPolicy`.",
   parameters: Schema.Struct({
     repo: described(Schema.String, "`owner/name`, such as `acme/web`"),
     channel: opt(described(Schema.String, "Channel for both pull requests and issues")),
     pulls: opt(described(Schema.String, "Channel for pull requests, instead of `channel`")),
     issues: opt(described(Schema.String, "Channel for issues, instead of `channel`")),
-    sendReplies: opt(described(Schema.Boolean, "Post replies written on the board to GitHub as comments. Default false.")),
-    trustPolicy: opt(
-      described(
-        Schema.String,
-        "Which inbound content agents may act on. `vouch` (default for a new link): authors who are the repository's owners, members or collaborators, bots, and authors vouched in its `VOUCHED.td` (Vouch's format) are trusted; everyone else is quarantined. `open`: everyone is trusted. `quarantine`: no one is. Under every policy, authors the list denounces are denounced. Quarantined content wakes no agent and can't become a task (see `tasks.promote`). Omit to keep the current policy.",
-      ),
-    ),
+    sendReplies: opt(described(Schema.Boolean, "Post board replies to GitHub as comments (default false)")),
+    trustPolicy: opt(described(Schema.String, "`vouch` (default), `open`, or `quarantine`; omit to keep current")),
   }),
   success: S.SyncStatus,
   failure: BoardFailure,
@@ -55,7 +50,7 @@ export const Link = Tool.make("sync.link", {
 
 export const Unlink = Tool.make("sync.unlink", {
   description:
-    "Stop syncing a repository and remove its webhook at GitHub. Threads already synced stay on the board, and queued replies are dropped. Needs `sync` where it syncs. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Unlink a GitHub repository and remove its webhook at GitHub.",
   parameters: Schema.Struct({ repo: Schema.String }),
   success: S.SyncStatus,
   failure: BoardFailure,

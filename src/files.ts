@@ -4,7 +4,7 @@
  * who may read it are in SQL (`files`, `file_parts`), so attaching and access
  * checks stay inside transactions. Bytes are written before the transaction
  * that records them and read after the one that checks access: a transaction
- * never waits on storage (see docs/apps2-port.md, "Files").
+ * never waits on storage (see AGENTS.md, "Transactions").
  */
 import { Effect } from "effect";
 import type { Db } from "./db.ts";

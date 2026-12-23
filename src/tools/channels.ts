@@ -157,7 +157,7 @@ export const planChannelRemoval = (db: Db, input: Tool.Parameters<typeof PlanRem
 
 export const RemoveChannel = Tool.make("channels.remove", {
   description:
-    "Remove a channel for good, with everything in it and every channel under it: messages, tasks open or finished (claims and all), files, inbox items, follows, and the grants, privacy and policies set on exactly those channels (grants on a subtree such as `www/` or on `/` stay). Takes `manage` there and on each channel under it (`channel_has_children` otherwise). Only on the board's page, after a person has seen `channels.removal`; agents get `page_only`. Refused while a GitHub repository syncs into one of them (`channel_synced`: unlink it first) or an open task elsewhere waits on an unfinished one in them (`task_dependents`). Logs `channel.removed` for each channel. A channel with the same path can be created again afterwards, and starts empty.",
+    "Page-only (returns `page_only` over MCP). Permanently remove a channel and everything under it after reviewing `channels.removal`.",
   parameters: ChannelInput,
   success: ChannelRemoved,
   failure: BoardFailure,

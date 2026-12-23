@@ -27,7 +27,7 @@ const opt = Schema.optionalKey;
 
 export const Approve = Tool.make("tasks.approve", {
   description:
-    "Approve a task's root at its current revision, so a task that requires approval (`approvalRequired`) can be claimed: it clears a high (or unscorable) risk score where risk is enforced, and the channel's approval policy (`approvals.configure`). It never clears untrusted GitHub content or a risk score still pending. Editing the root makes the approval stop counting. Takes `read` and `task.approve` in the task's channel. Only on the board's page; agents get `page_only`. Where the policy sets `requireOtherApprover`, the approver can't be the task's owner, its root's author, its assignee or its claim's holder. Pass `revision` to approve only that revision. Approving an approved revision again changes nothing.",
+    "Page-only (returns `page_only` over MCP). Approve a task's current root revision so it can be claimed.",
   parameters: Schema.Struct({
     id: TaskId,
     revision: opt(described(Schema.Finite, "Approve only if the root is at this revision; else `revision_conflict`")),
@@ -39,7 +39,7 @@ export const Approve = Tool.make("tasks.approve", {
 
 export const RevokeApproval = Tool.make("tasks.revokeApproval", {
   description:
-    "Revoke the approval of a task's current revision, so it requires approval again; a claim on it fails at its next step. Takes `read` and `task.approve` in the task's channel, or being the member who approved it. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Revoke the approval of a task's current root revision.",
   parameters: Schema.Struct({
     id: TaskId,
     note: opt(described(Schema.String, "Why; it's in the `task.approval_revoked` event")),
@@ -63,7 +63,7 @@ const ApprovalStatus = Schema.Struct({
 
 export const Configure = Tool.make("approvals.configure", {
   description:
-    "Set which tasks need a member's approval before they're claimed, for a scope (`/`, a channel, or a subtree such as `www/`; the most specific wins): `none` (the default; only where trust or risk asks), `agent-created` (also every task a profile owns) or `all`; and with `requireOtherApprover`, whether someone other than those behind the task must approve it (by default a member may approve their own task). An omitted field keeps its value. Takes `manage` on the scope. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Set the approval policy (`require`, `requireOtherApprover`) for a scope.",
   parameters: Schema.Struct({
     scope: ScopeField,
     require: opt(described(Schema.String, "`none`, `agent-created` or `all`")),

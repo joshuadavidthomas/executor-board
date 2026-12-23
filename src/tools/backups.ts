@@ -40,13 +40,13 @@ const BackupStatus = Schema.Struct({
 
 export const Status = Tool.make("backups.status", {
   description:
-    "Show the board's nightly copy to R2: whether a bucket is linked, the latest copy and the latest that landed, and whether the board is empty enough to restore an archive into. For whoever manages `/`; anyone else gets `manages: false` and nothing more. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Show nightly R2 backup status and whether the board is empty enough to restore into.",
   success: BackupStatus,
   failure: BoardFailure,
 }).annotate(Tool.Readonly, true);
 
 export const RunNow = Tool.make("backups.run", {
-  description: "Copy the board to its R2 bucket now, as the nightly copy does, and return how it went. Takes `manage` on `/`. Only on the board's page; agents get `page_only`.",
+  description: "Page-only (returns `page_only` over MCP). Trigger an immediate backup copy to the linked R2 bucket.",
   success: Run,
   failure: BoardFailure,
 });

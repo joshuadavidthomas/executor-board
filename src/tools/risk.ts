@@ -51,7 +51,7 @@ export const Status = Tool.make("risk.status", {
 
 export const Configure = Tool.make("risk.configure", {
   description:
-    "Set the prompt-injection risk policy for a scope (`/`, a channel, or a subtree such as `www/`; the most specific wins). `threshold` (default 0.5) is the probability at which a score is `high`; `enforce` (default false, shadow mode) makes high, pending and failed scores hold tasks and wakes there; `scorePrivate` (default false) also sends private channels' text to the classifier. Omitted fields keep the scope's current values. Takes `manage` on the scope. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Set the prompt-injection risk policy (`threshold`, `enforce`, `scorePrivate`) for a scope.",
   parameters: Schema.Struct({
     scope: ScopeField,
     threshold: opt(described(Schema.Finite, "0-1, exclusive of 0")),

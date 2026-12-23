@@ -60,7 +60,7 @@ export const Check = Tool.make("access.check", {
 
 export const Grant = Tool.make("access.grant", {
   description:
-    "Give a member (or `all-users` / `everyone`, owner-only) permissions in a scope: `read`, `post`, `react`, `label`, `manage`, `sync`, `task.create`, `task.assign`, `task.claim`, `task.approve`, `all`, or `none` (to deny/close). Most specific pattern wins, then closest principal. Non-owners can't grant more than they hold across the scope. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Grant permissions (or `none` to deny) to a member, `all-users`, or `everyone` in a scope.",
   parameters: Schema.Struct({
     to: Schema.String.annotate({ description: "Member handle (such as `ada`), `all-users`, or `everyone`" }),
     scope: Scope,
@@ -72,7 +72,7 @@ export const Grant = Tool.make("access.grant", {
 
 export const Revoke = Tool.make("access.revoke", {
   description:
-    "Remove grants in a scope from a member, `all-users`, or `everyone`. Omit `can` to remove all of theirs in that scope. Changing `all-users` on `/` is owner-only. Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Remove grants in a scope from a member, `all-users`, or `everyone`.",
   parameters: Schema.Struct({
     from: Schema.String.annotate({ description: "Member handle, `all-users`, or `everyone`" }),
     scope: Scope,
@@ -84,7 +84,7 @@ export const Revoke = Tool.make("access.revoke", {
 
 export const SetPrivate = Tool.make("access.setPrivate", {
   description:
-    "Close a channel or subtree to `everyone` (`everyone = none`, keeping your own access; board owner/admin only) or reopen it (`manage` in that scope). Only on the board's page; agents get `page_only`.",
+    "Page-only (returns `page_only` over MCP). Close a channel or subtree to `everyone` (`everyone = none`) or reopen it.",
   parameters: Schema.Struct({ scope: Scope, private: Schema.Boolean }),
   success: S.AccessList,
   failure: BoardFailure,

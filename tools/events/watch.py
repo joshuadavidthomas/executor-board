@@ -38,6 +38,7 @@ sign-in without `read` there gets nothing.
 Usage (from the repo root):
 
     uv run tools/events/watch.py --channel smoke-test
+    uv run tools/events/watch.py --top-channel ci --expect 1 --timeout 60
     uv run tools/events/watch.py --channel dev --expect 1 --timeout 60
     uv run tools/events/watch.py --channel github/web --expect-none --timeout 30
     uv run tools/events/watch.py --shared --app board --thread msg_...

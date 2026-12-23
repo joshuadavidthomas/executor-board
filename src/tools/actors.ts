@@ -19,7 +19,7 @@ export const WhoAmI = Tool.make("whoami", {
 
 export const Actors = Tool.make("actors", {
   description:
-    "List the actors you can see, with their handles and actor ids: every member, your own profiles, and the agents who wrote in channels you can read.",
+    "List the actors you can see, with their handles and actor ids: every member, your own profiles, and the agents and GitHub users who wrote in channels you can read.",
   success: Schema.Array(S.Actor),
   failure: BoardFailure,
 }).annotate(Tool.Readonly, true);
