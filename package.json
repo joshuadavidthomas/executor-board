@@ -17,7 +17,7 @@
     "@fontsource-variable/inter": "5.3.2",
     "@heroicons/react": "2.2.0",
     "@tanstack/react-query": "5.108.9",
-    "@tanstack/react-router": "1.171.0",
+    "@tanstack/react-router": "1.172.1",
     "apps": "2.0.0-next.4",
     "effect": "4.1.6",
     "react": "19.3.1",
@@ -31,8 +31,8 @@
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "tailwindcss": "4.3.5",
-    "typescript": "7.0.2",
-    "vite": "8.4.4",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
     "vitest": "5.1.2"
   }
 }
